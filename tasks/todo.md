@@ -1,0 +1,25 @@
+# Tasks
+
+- [x] Prove Blood boots under UEFI (ADR 0001)
+- [ ] 1 rt + build: `make` gives BOOTX64.EFI, boot test asserts on serial output
+- [ ] 2 common, with its Rust tests ported
+- [ ] 3 fs parsers (pure), with tests; audit findings fixed
+- [ ] 4 user: ELF loader and rights (pure), with tests; audit findings fixed
+- [ ] 5 boot: GOP framebuffer, memory map, ExitBootServices
+- [ ] 6 memory: frames, paging, heap
+- [ ] 7 interrupts: GDT/IDT, exceptions, timer
+- [ ] Checkpoint: own kernel running after ExitBootServices with a timer tick
+- [ ] 8 utils: ACPI, AML, CMOS, logs
+- [ ] 9 storage: PCI, ATA, AHCI, NVMe
+- [ ] 10 fs on real block devices, BOOT.LOG written
+- [ ] 11 input: PS/2, HID core
+- [ ] 12 console
+- [ ] Checkpoint: recovery console usable in QEMU
+- [ ] 13 user processes, syscalls, scheduler, SMP, KPTI
+- [ ] 14 usb
+- [ ] 15 i2c hid
+- [ ] 16 mindlm, token parity with Rust
+- [ ] 17 programs
+- [ ] 18 install
+- [ ] 19 cutover: build, CI, docs, remove Rust
+- [ ] 20 final review and security audit

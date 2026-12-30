@@ -1,0 +1,48 @@
+namespace common.style
+
+@derive(Copy, Eq, Show)
+pub enum Style {
+    Text
+    Dir
+    Error
+    Success
+    Title
+    Hint
+    Accent
+    Muted
+    Command
+    White
+}
+
+pub fn Style.tag(this: Style) -> u64 {
+    match this {
+        .Text => 0
+        .Dir => 1
+        .Error => 2
+        .Success => 3
+        .Title => 4
+        .Hint => 5
+        .Accent => 6
+        .Muted => 7
+        .Command => 8
+        .White => 9
+    }
+}
+
+pub fn Style.from_u8(value: u8) -> Option<Style> {
+    match value {
+        0 => .Some(Style.Text)
+        1 => .Some(Style.Dir)
+        2 => .Some(Style.Error)
+        3 => .Some(Style.Success)
+        4 => .Some(Style.Title)
+        5 => .Some(Style.Hint)
+        6 => .Some(Style.Accent)
+        7 => .Some(Style.Muted)
+        8 => .Some(Style.Command)
+        9 => .Some(Style.White)
+        _ => .None
+    }
+}
+
+

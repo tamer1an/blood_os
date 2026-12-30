@@ -1,0 +1,61 @@
+// Number, size and uptime formatting for the interface.
+namespace common.format
+
+pub fn format_u32(value: u32) -> str {
+    "${value}"
+}
+
+/// At least two digits.
+pub fn format_u32_padded(value: u32) -> str {
+    rs.zero_pad(value.to_u64(), 2)
+}
+
+pub fn format_size_into(bytes: u64) -> str {
+    let units: [(u64, str); 4] = [
+        (1024u64 * 1024 * 1024 * 1024, "TB"),
+        (1024u64 * 1024 * 1024, "GB"),
+        (1024u64 * 1024, "MB"),
+        (1024, "KB"),
+    ]
+    for (divisor, unit) in units {
+        if bytes >= divisor {
+            let whole = bytes / divisor
+            // `remainder * 10` cannot overflow: the largest divisor is 2^40.
+            let tenth = (bytes % divisor * 10 + divisor / 2) / divisor
+            if tenth >= 10 {
+                whole += 1
+                tenth = 0
+            }
+            if whole < 10 && tenth > 0 {
+                return "${whole}.${tenth} ${unit}"
+            }
+            return "${whole} ${unit}"
+        }
+    }
+    "${bytes} B"
+}
+
+pub struct UptimeUnits {
+    pub days: str
+    pub hours: str
+    pub minutes: str
+    pub seconds: str
+}
+
+pub fn format_uptime_into(total_secs: u64, units: UptimeUnits) -> str {
+    let days = total_secs / 86400
+    let hours = total_secs % 86400 / 3600
+    let minutes = total_secs % 3600 / 60
+    let out: str = ""
+    if days > 0 {
+        out.push("${days}${units.days}")
+    }
+    if days > 0 || hours > 0 {
+        out.push("${hours}${units.hours}")
+    }
+    if days > 0 || hours > 0 || minutes > 0 {
+        out.push("${minutes}${units.minutes}")
+    }
+    out.push("${total_secs % 60}${units.seconds}")
+    out
+}

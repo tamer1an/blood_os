@@ -1,0 +1,212 @@
+// Slice and Vec helpers shared by every Mind OS package.
+namespace rs
+
+pub fn at<T: std.Clone>(v: [T], i: u64) -> Option<T> {
+    if i < v.len() {
+        .Some(v[i].clone())
+    } else {
+        .None
+    }
+}
+
+/// `v[a..b]`, or `.None` when the range does not fit.
+pub fn sub(v: [u8], a: u64, b: u64) -> Option<[u8]> {
+    if a <= b && b <= v.len() {
+        .Some(v[a..b])
+    } else {
+        .None
+    }
+}
+
+pub fn first<T: std.Clone>(v: [T]) -> Option<T> {
+    at(v, 0)
+}
+
+pub fn last<T: std.Clone>(v: [T]) -> Option<T> {
+    if v.len() == 0 {
+        .None
+    } else {
+        .Some(v[v.len() - 1].clone())
+    }
+}
+
+pub fn any<T>(v: [T], f: (T) -> bool) -> bool {
+    for x in v {
+        if f(x) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn all<T>(v: [T], f: (T) -> bool) -> bool {
+    for x in v {
+        if !f(x) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn any_true(v: [bool]) -> bool {
+    any(v, { x => x })
+}
+
+pub fn all_true(v: [bool]) -> bool {
+    all(v, { x => x })
+}
+
+pub fn position<T>(v: [T], f: (T) -> bool) -> Option<u64> {
+    for i in 0..v.len() {
+        if f(v[i]) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn rposition<T>(v: [T], f: (T) -> bool) -> Option<u64> {
+    let i = v.len()
+    while i > 0 {
+        i -= 1
+        if f(v[i]) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn find<T: std.Clone>(v: [T], f: (T) -> bool) -> Option<T> {
+    for x in v {
+        if f(x) {
+            return .Some(x.clone())
+        }
+    }
+    .None
+}
+
+pub fn somes<T>(move v: Vec<Option<T>>) -> Vec<T> {
+    let out: Vec<T> = Vec.new()
+    for x in move v {
+        if x is .Some(y) {
+            out.push(move y)
+        }
+    }
+    out
+}
+
+pub fn concat<T>(move v: Vec<Vec<T>>) -> Vec<T> {
+    let out: Vec<T> = Vec.new()
+    for part in move v {
+        for x in move part {
+            out.push(move x)
+        }
+    }
+    out
+}
+
+pub fn chain<T: std.Clone>(a: [T], b: [T]) -> Vec<T> {
+    let out: Vec<T> = Vec.with_capacity(a.len() + b.len())
+    for x in a {
+        out.push(x.clone())
+    }
+    for x in b {
+        out.push(x.clone())
+    }
+    out
+}
+
+pub fn extend<T: std.Clone>(mut v: Vec<T>, more: [T]) {
+    for x in more {
+        v.push(x.clone())
+    }
+}
+
+/// Copies `src` over `dst`; the lengths must match, as in the original code.
+pub fn copy<T: std.Copy>(mut dst: [T], src: [T]) {
+    assert dst.len() == src.len()
+    let _ = std.slice.copy_from(mut dst, src)
+}
+
+pub fn resize<T: std.Clone>(mut v: Vec<T>, n: u64, x: T) {
+    if v.len() > n {
+        v.truncate(n)
+    }
+    while v.len() < n {
+        v.push(x.clone())
+    }
+}
+
+pub fn insert<T>(mut v: Vec<T>, i: u64, move x: T) {
+    assert (try v.insert(i, move x)).is_ok()
+}
+
+pub fn remove<T>(mut v: Vec<T>, i: u64) -> T {
+    unwrap_ok(try v.remove(i))
+}
+
+pub fn or_default<T: std.Default>(move v: Option<T>) -> T {
+    match move v {
+        .Some(x) => x
+        .None => T.default()
+    }
+}
+
+pub fn or<T>(move a: Option<T>, move b: Option<T>) -> Option<T> {
+    match move a {
+        .Some(x) => .Some(x)
+        .None => b
+    }
+}
+
+pub fn some_and<T>(v: Option<T>, f: (T) -> bool) -> bool {
+    match v {
+        .Some(x) => f(x)
+        .None => false
+    }
+}
+
+pub fn none_or<T>(v: Option<T>, f: (T) -> bool) -> bool {
+    match v {
+        .Some(x) => f(x)
+        .None => true
+    }
+}
+
+pub fn unwrap<T>(move v: Option<T>) -> T {
+    match move v {
+        .Some(x) => x
+        .None => panic("unwrap on None")
+    }
+}
+
+pub fn unwrap_ok<T, E>(move v: Result<T, E>) -> T {
+    match move v {
+        .Ok(x) => x
+        .Err(_) => panic("unwrap on Err")
+    }
+}
+
+pub fn unwrap_err<T, E>(move v: Result<T, E>) -> E {
+    match move v {
+        .Ok(_) => panic("unwrap_err on Ok")
+        .Err(e) => e
+    }
+}
+
+pub fn max(v: [u64]) -> Option<u64> {
+    if v.len() == 0 {
+        return .None
+    }
+    let m: u64 = 0
+    for x in v {
+        m = std.num.max(m, x)
+    }
+    .Some(m)
+}
+
+/// Stops the program; in the kernel the trap handler halts the machine.
+pub fn panic<T>(why: str) -> T {
+    assert why == ""
+    panic(why)
+}

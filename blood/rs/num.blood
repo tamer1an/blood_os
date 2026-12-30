@@ -1,0 +1,50 @@
+// Integer helpers: checked narrowing, byte order, bool conversion.
+namespace rs
+
+pub fn bool_u8(b: bool) -> u8 {
+    if b { 1 } else { 0 }
+}
+
+pub fn bool_u32(b: bool) -> u32 {
+    if b { 1 } else { 0 }
+}
+
+pub fn bool_u64(b: bool) -> u64 {
+    if b { 1 } else { 0 }
+}
+
+pub fn abs_i32(v: i32) -> i32 {
+    if v < 0 { -v } else { v }
+}
+
+pub fn try_u8_u(v: u64) -> Result<u8, ()> {
+    if v <= 0xFF { .Ok(v.to_u8()) } else { .Err(()) }
+}
+
+pub fn try_u16_u(v: u64) -> Result<u16, ()> {
+    if v <= 0xFFFF { .Ok(v.to_u16()) } else { .Err(()) }
+}
+
+pub fn try_u32_u(v: u64) -> Result<u32, ()> {
+    if v <= 0xFFFF_FFFF { .Ok(v.to_u32()) } else { .Err(()) }
+}
+
+pub fn to_le_bytes_u16(v: u16) -> [u8; 2] {
+    [(v & 0xFF).to_u8(), (v >> 8).to_u8()]
+}
+
+pub fn to_le_bytes_u32(v: u32) -> [u8; 4] {
+    [for_byte(v.to_u64(), 0), for_byte(v.to_u64(), 1), for_byte(v.to_u64(), 2), for_byte(v.to_u64(), 3)]
+}
+
+pub fn to_le_bytes_u64(v: u64) -> [u8; 8] {
+    [for_byte(v, 0), for_byte(v, 1), for_byte(v, 2), for_byte(v, 3), for_byte(v, 4), for_byte(v, 5), for_byte(v, 6), for_byte(v, 7)]
+}
+
+priv fn for_byte(v: u64, i: u64) -> u8 {
+    ((v >> (i * 8)) & 0xFF).to_u8()
+}
+
+pub fn div_ceil_u64(a: u64, b: u64) -> u64 {
+    if a == 0 { 0 } else { (a - 1) / b + 1 }
+}

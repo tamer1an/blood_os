@@ -1,0 +1,7 @@
+namespace common.version
+
+test "label carries the app version and stamp" {
+    let text = label("chat", "7.8.9")
+    assert text == "chat 7.8.9 (${BUILD_STAMP})"
+}
+

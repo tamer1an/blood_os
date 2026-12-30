@@ -1,0 +1,250 @@
+namespace common.listing
+
+pub const MIN_COL_CHARS: u64 = 30
+
+pub const MAX_COLUMNS: u64 = 3
+
+pub const SEPARATOR: str = " | "
+
+pub const ROW_LIMIT: u64 = 2048
+
+priv const DIR_PREFIX: str = "[DIR] "
+
+priv const FILE_INDENT: u64 = 2
+
+@derive(Copy, Eq, Show)
+pub enum RowKind {
+    Dir
+    File
+}
+
+pub struct Item {
+    pub name: str
+    pub is_dir: bool
+    pub size: u64
+}
+
+pub trait Items {
+    fn len(this: Self) -> u64
+    fn item(this: Self, index: u64) -> Item
+}
+
+impl Items for [Item] {
+    fn len(this: [Item]) -> u64 {
+        let slice: [Item] = this
+        slice.len()
+    }
+    fn item(this: [Item], index: u64) -> Item {
+        this[index].clone()
+    }
+}
+
+pub fn columns(total_chars: u64) -> u64 {
+    std.num.clamp((total_chars / MIN_COL_CHARS), 1, MAX_COLUMNS)
+}
+
+pub fn layout_rows<D: Items>(items: D, total_chars: u64, emit: (str, RowKind) -> ()) {
+    if items.len() == 0 {
+        return
+    }
+    let total_chars = std.num.max(total_chars, 1)
+    let columns = columns(total_chars)
+    let v1 = rs.str_chars(SEPARATOR)
+    let separator_len = v1.len()
+    let usable = total_chars.saturating_sub(separator_len * columns.saturating_sub(1))
+    let cell = std.num.max((usable / columns), 1)
+    let row = RowBuffer.new()
+    let scratch = RowBuffer.new()
+    let start: u64 = 0
+    while start < items.len() {
+        let is_dir = items.item(start).is_dir
+        let end = start
+        while end < items.len() && end - start < columns && items.item(end).is_dir == is_dir {
+            end += 1
+        }
+        let height: u64 = 1
+        for index in start..end {
+            height = std.num.max(height, cell_line_count(items.item(index), cell, mut scratch))
+        }
+        for line in 0..height {
+            row.clear()
+            for index in start..end {
+                if index > start {
+                    row.push_str(SEPARATOR)
+                }
+                let item = items.item(index)
+                let used = write_cell_line(item, cell, line, mut row, mut scratch)
+                for _ in used..cell {
+                    row.push_char(' ')
+                }
+            }
+            row.trim_end()
+            emit(row.text, if is_dir {
+                RowKind.Dir
+            } else {
+                RowKind.File
+            })
+        }
+        start = end
+    }
+}
+
+priv fn cell_line_count(item: Item, cell: u64, mut scratch: RowBuffer) -> u64 {
+    let count: u64 = 0
+    for_each_cell_line(item, cell, mut scratch, { _ => count += 1 })
+    count
+}
+
+priv fn write_cell_line(item: Item, cell: u64, target: u64, mut out: RowBuffer, mut scratch: RowBuffer) -> u64 {
+    let index: u64 = 0
+    let used: u64 = 0
+    for_each_cell_line(item, cell, mut scratch, { text =>
+        if index == target {
+            out.push_str(text)
+            let v1 = rs.str_chars(text)
+            used = v1.len()
+        }
+        index += 1
+    })
+    used
+}
+
+priv fn for_each_cell_line(item: Item, cell: u64, mut scratch: RowBuffer, emit: (str) -> ()) {
+    let prefix: str = if item.is_dir {
+        DIR_PREFIX
+    } else {
+        ""
+    }
+    let v1 = rs.str_chars(prefix)
+    let prefix_len = v1.len()
+    let indent_len: u64 = if item.is_dir {
+        prefix_len
+    } else {
+        FILE_INDENT
+    }
+    let first_width = std.num.max(cell.saturating_sub(prefix_len), 1)
+    let next_width = std.num.max(cell.saturating_sub(indent_len), 1)
+    let size_text: str = if item.is_dir {
+        ""
+    } else {
+        common.format.format_size_into(item.size)
+    }
+    let suffix_len: u64 = if item.is_dir {
+        0
+    } else {
+        let v2 = rs.str_chars(size_text)
+        v2.len() + 3
+    }
+    let v3 = rs.str_chars(item.name)
+    let name_len = v3.len()
+    let start: u64 = 0
+    loop {
+        let width: u64 = if start == 0 {
+            first_width
+        } else {
+            next_width
+        }
+        let end = std.num.min((start + width), name_len)
+        scratch.clear()
+        if start == 0 {
+            scratch.push_str(prefix)
+        } else {
+            for _ in 0..indent_len {
+                scratch.push_char(' ')
+            }
+        }
+        let v4 = rs.str_chars(item.name)
+        for index in 0..v4.len() {
+            let ch = v4[index]
+            if index >= end {
+                break
+            }
+            if index >= start {
+                scratch.push_char(ch)
+            }
+        }
+        if end == name_len {
+            if suffix_len == 0 {
+                emit(scratch.text)
+                return
+            }
+            if scratch.chars() + suffix_len <= cell {
+                scratch.push_str(" (")
+                scratch.push_str(size_text)
+                scratch.push_char(')')
+                emit(scratch.text)
+            } else {
+                emit(scratch.text)
+                scratch.clear()
+                for _ in 0..indent_len {
+                    scratch.push_char(' ')
+                }
+                let available = std.num.max(cell.saturating_sub(indent_len), 1)
+                let used: u64 = 0
+                let v5 = rs.str_chars("(")
+                let v6 = rs.str_chars(size_text)
+                let v7 = rs.chain(v5, v6)
+                let v8 = rs.str_chars(")")
+                let v9 = rs.chain(v7, v8)
+                for ch in v9 {
+                    if used >= available {
+                        break
+                    }
+                    scratch.push_char(ch)
+                    used += 1
+                }
+                emit(scratch.text)
+            }
+            return
+        }
+        emit(scratch.text)
+        start = end
+    }
+}
+
+/// One output row, capped at ROW_LIMIT bytes.
+pub struct RowBuffer {
+    pub text: str
+    pub chars: u64
+}
+
+pub fn RowBuffer.new() -> RowBuffer {
+    RowBuffer { text: "", chars: 0 }
+}
+
+pub fn RowBuffer.clear(mut this: RowBuffer) {
+    this.text.clear()
+    this.chars = 0
+}
+
+pub fn RowBuffer.push_str(mut this: RowBuffer, text: str) {
+    for ch in text.chars() {
+        this.push_char(ch)
+    }
+}
+
+pub fn RowBuffer.push_char(mut this: RowBuffer, ch: u32) {
+    if this.text.len() + rs.char_len_utf8(ch) > ROW_LIMIT {
+        return
+    }
+    this.text.push_scalar(ch)
+    this.chars += 1
+}
+
+pub fn RowBuffer.chars(this: RowBuffer) -> u64 {
+    this.chars
+}
+
+pub fn RowBuffer.trim_end(mut this: RowBuffer) {
+    let n = this.text.len()
+    while n > 0 && this.text.byte(n - 1) == ' ' {
+        n -= 1
+        this.chars -= 1
+    }
+    let kept: str = this.text[0..n].clone()
+    this.text = kept
+}
+
+pub fn RowBuffer.as_str(this: RowBuffer) -> view str {
+    this.text[0..]
+}

@@ -1,0 +1,37 @@
+namespace common.math
+
+test "interpolated sine hits quarter turns" {
+    assert sin_q16(0) == 0
+    assert sin_q16(16_384) == 1024
+    assert sin_q16(32_768) == 0
+    assert sin_q16(49_152) == -1024
+    assert cos_q16(0) == 1024
+    assert cos_q16(32_768) == -1024
+}
+
+test "interpolated sine stays in range" {
+    for angle in 0..=std.u16.MAX {
+        let value = sin_q16(angle)
+        assert (value >= -1024 && value <= 1024)
+    }
+}
+
+test "interpolation is continuous at wrap" {
+    assert rs.abs_i32(sin_q16(std.u16.MAX)) <= 25
+    assert rs.abs_i32((sin_q16(16_383) - 1024)) <= 4
+    assert rs.abs_i32((sin_q16(16_385) - 1024)) <= 4
+}
+
+test "weekday matches known dates" {
+    assert weekday(2026, 11, 27) == 5
+    assert weekday(2024, 2, 29) == 4
+    assert weekday(2000, 1, 1) == 6
+    assert weekday(2026, 1, 4) == 0
+}
+
+test "weekday rejects invalid dates" {
+    assert weekday(2026, 0, 10) == 0
+    assert weekday(2026, 13, 10) == 0
+    assert weekday(2026, 5, 0) == 0
+}
+

@@ -1,0 +1,9 @@
+namespace common.progress
+
+test "shows unload progress for large address spaces" {
+    assert !should_show_unload(0)
+    assert !should_show_unload(UNLOAD_NOTICE_PAGES - 1)
+    assert should_show_unload(UNLOAD_NOTICE_PAGES)
+    assert should_show_unload(4_000_000)
+}
+

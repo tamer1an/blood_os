@@ -1,0 +1,56 @@
+namespace common.budget
+
+@derive(Copy)
+pub struct YieldBudget {
+    pub limit: u64
+    pub interval_ms: u64
+    pub bytes: u64
+    pub last_ms: u64
+}
+
+pub fn YieldBudget.new(limit: u64, interval_ms: u64) -> YieldBudget {
+    YieldBudget { limit, interval_ms, bytes: 0, last_ms: 0 }
+}
+
+pub fn YieldBudget.start(mut this: YieldBudget, now_ms: u64) {
+    this.bytes = 0
+    this.last_ms = now_ms
+}
+
+pub fn YieldBudget.tick(mut this: YieldBudget, now_ms: u64, bytes: u64) -> bool {
+    this.bytes = this.bytes.saturating_add(bytes)
+    let time_due = this.interval_ms != 0 && now_ms.saturating_sub(this.last_ms) >= this.interval_ms
+    if this.bytes >= this.limit || time_due {
+        this.bytes = 0
+        this.last_ms = now_ms
+        true
+    } else {
+        false
+    }
+}
+
+
+@derive(Copy)
+pub struct ChunkSize {
+    pub size: u64
+    pub min: u64
+    pub max: u64
+}
+
+pub fn ChunkSize.new(min: u64, max: u64) -> ChunkSize {
+    ChunkSize { size: min, min, max }
+}
+
+pub fn ChunkSize.size(this: ChunkSize) -> u64 {
+    this.size
+}
+
+pub fn ChunkSize.settle(mut this: ChunkSize, elapsed_ms: u64, target_ms: u64) {
+    if elapsed_ms > target_ms {
+        this.size = std.num.max((this.size / 2), this.min)
+    } else if elapsed_ms.saturating_mul(2) <= target_ms {
+        this.size = std.num.min(this.size.saturating_mul(2), this.max)
+    }
+}
+
+

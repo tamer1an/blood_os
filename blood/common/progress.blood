@@ -1,0 +1,20 @@
+namespace common.progress
+
+pub const SCAN: u64 = 0
+
+pub const LOAD: u64 = 1
+
+pub const THINK: u64 = 2
+
+pub const COPY: u64 = 3
+
+pub const PREPARE: u64 = 4
+
+pub const UNLOAD: u64 = 5
+
+pub const UNLOAD_NOTICE_PAGES: u64 = 32u64 * 1024
+
+pub fn should_show_unload(small_pages: u64) -> bool {
+    small_pages >= UNLOAD_NOTICE_PAGES
+}
+

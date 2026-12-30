@@ -1,0 +1,47 @@
+namespace common.command
+
+test "every command has a help entry" {
+    for entry in HELP {
+        assert (allowed(entry.command, Target.Kernel) || allowed(entry.command, Target.Shell))
+    }
+}
+
+test "filesystem commands exist in both targets" {
+    let v1 = [
+        Command.Ls, Command.Cd, Command.Pwd, Command.Cat, Command.Write, Command.Rm,
+        Command.Mkdir, Command.Rmdir, Command.Echo,
+    ]
+    for command in v1 {
+        assert allowed(command, Target.Kernel)
+        assert allowed(command, Target.Shell)
+    }
+    assert !allowed(Command.Exit, Target.Kernel)
+    assert allowed(Command.Exit, Target.Shell)
+}
+
+test "run programs only from ring3" {
+    assert allowed(Command.Run, Target.Shell)
+    assert !allowed(Command.Run, Target.Kernel)
+    assert allowed(Command.Chat, Target.Shell)
+    assert !allowed(Command.Chat, Target.Kernel)
+}
+
+test "recovery owns start and not ring3" {
+    assert allowed(Command.Start, Target.Kernel)
+    assert !allowed(Command.Start, Target.Shell)
+    let v2 = help_entries(Target.Kernel)
+    assert !rs.any(v2, { entry => entry.usage == "ring3" })
+}
+
+test "shared system commands exist in both targets" {
+    let v3 = [
+        Command.Help, Command.Uptime, Command.Lang, Command.Info, Command.About,
+        Command.Keys, Command.Theme, Command.Reboot, Command.Shutdown, Command.Clear,
+        Command.Drives, Command.Drive, Command.Mem, Command.Cpu,
+    ]
+    for command in v3 {
+        assert allowed(command, Target.Kernel)
+        assert allowed(command, Target.Shell)
+    }
+}
+

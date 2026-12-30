@@ -1,0 +1,23 @@
+/// COM1 output, the boot test's view of the kernel.
+namespace serial
+
+const DATA: u16 = 0x3F8
+const LINE_STATUS: u16 = 0x3FD
+const SPIN_LIMIT: u64 = 100000
+
+/// Waits a bounded time: a machine without a UART never reports an empty transmitter.
+pub fn write_byte(b: u8) needs { cpu.Port } {
+    for _ in 0..SPIN_LIMIT {
+        if cpu.Port.inb(LINE_STATUS) & 0x20 != 0 { break }
+    }
+    cpu.Port.outb(DATA, b)
+}
+
+pub fn write(s: str) needs { cpu.Port } {
+    for i in 0..s.len() { write_byte(s.byte(i)) }
+}
+
+pub fn line(s: str) needs { cpu.Port } {
+    write(s)
+    write("\n")
+}

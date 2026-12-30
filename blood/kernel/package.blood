@@ -1,0 +1,5 @@
+Package {
+    name: "kernel"
+    version: "1.1.0"
+    ffi: Ffi { symbols: ["hw_*", "rt_*", "kernel_*", "@indirect"] }
+}

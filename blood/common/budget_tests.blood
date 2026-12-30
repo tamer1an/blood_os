@@ -1,0 +1,77 @@
+namespace common.budget
+
+test "budget yields after the byte limit" {
+    let budget = YieldBudget.new(8, 20)
+    budget.start(0)
+    assert !budget.tick(1, 4)
+    assert budget.tick(2, 4)
+    assert !budget.tick(3, 4)
+}
+
+test "budget yields after the interval" {
+    let budget = YieldBudget.new(1024, 20)
+    budget.start(100)
+    assert !budget.tick(110, 8)
+    assert !budget.tick(119, 8)
+    assert budget.tick(120, 8)
+    assert !budget.tick(121, 8)
+}
+
+test "budget keeps counting bytes after a time yield" {
+    let budget = YieldBudget.new(100, 20)
+    budget.start(0)
+    assert budget.tick(25, 10)
+    assert !budget.tick(26, 10)
+    assert budget.tick(27, 90)
+}
+
+test "budget survives a clock that does not move" {
+    let budget = YieldBudget.new(4, 0)
+    budget.start(7)
+    assert !budget.tick(7, 1)
+    assert budget.tick(7, 3)
+}
+
+test "chunk starts at the minimum and grows when fast" {
+    let chunk = ChunkSize.new(64, 4096)
+    assert chunk.size() == 64
+    chunk.settle(1, 16)
+    assert chunk.size() == 128
+    chunk.settle(0, 16)
+    assert chunk.size() == 256
+}
+
+test "chunk stops growing at the maximum" {
+    let chunk = ChunkSize.new(1024, 4096)
+    for _ in 0..8 {
+        chunk.settle(1, 16)
+    }
+    assert chunk.size() == 4096
+}
+
+test "chunk shrinks when a unit takes too long" {
+    let chunk = ChunkSize.new(64, 4096)
+    chunk.settle(1, 16)
+    chunk.settle(1, 16)
+    assert chunk.size() == 256
+    chunk.settle(17, 16)
+    assert chunk.size() == 128
+    chunk.settle(40, 16)
+    chunk.settle(40, 16)
+    assert chunk.size() == 64
+    chunk.settle(40, 16)
+    assert chunk.size() == 64
+}
+
+test "chunk holds steady inside the target" {
+    let chunk = ChunkSize.new(64, 4096)
+    chunk.settle(4, 10)
+    assert chunk.size() == 128
+    chunk.settle(6, 10)
+    assert chunk.size() == 128
+    chunk.settle(9, 10)
+    assert chunk.size() == 128
+    chunk.settle(11, 10)
+    assert chunk.size() == 64
+}
+

@@ -1,0 +1,42 @@
+namespace common.theme
+
+@derive(Copy, Eq, Show)
+pub enum ThemeKind {
+    Hud
+    Classic
+}
+
+pub fn ThemeKind.parse(value: str) -> Option<ThemeKind> {
+    let text = value.trim()
+    if rs.str_eq_ignore_ascii_case(text, "hud") {
+        .Some(ThemeKind.Hud)
+    } else if rs.str_eq_ignore_ascii_case(text, "classic") {
+        .Some(ThemeKind.Classic)
+    } else {
+        .None
+    }
+}
+
+pub fn ThemeKind.name(this: ThemeKind) -> str {
+    match this {
+        ThemeKind.Hud => "hud"
+        ThemeKind.Classic => "classic"
+    }
+}
+
+pub fn ThemeKind.id(this: ThemeKind) -> u64 {
+    match this {
+        ThemeKind.Hud => 0
+        ThemeKind.Classic => 1
+    }
+}
+
+pub fn ThemeKind.from_id(value: u64) -> Option<ThemeKind> {
+    match value {
+        0 => .Some(ThemeKind.Hud)
+        1 => .Some(ThemeKind.Classic)
+        _ => .None
+    }
+}
+
+

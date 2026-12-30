@@ -1,0 +1,16 @@
+namespace common.display
+
+pub fn fallback(ch: u32) -> Option<str> {
+    match ch {
+        0x2014 => .Some(" - ")
+        0x2013 => .Some("-")
+        0x2018 | 0x2019 => .Some("'")
+        0x201C | 0x201D => .Some("\"")
+        0x2026 => .Some("...")
+        0xB1 => .Some("+/-")
+        0xA0 | 0x202F => .Some(" ")
+        0x2212 => .Some("-")
+        _ => .None
+    }
+}
+

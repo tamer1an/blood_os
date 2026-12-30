@@ -1,0 +1,68 @@
+// Styled text records passed from the kernel to programs.
+// Record: style u8, three zero bytes, length u32 LE, UTF-8 text.
+namespace common.report
+
+pub const RECORD_HEADER: u64 = 8
+
+pub struct Writer {
+    pub out: Vec<u8>
+    pub limit: u64
+}
+
+/// A writer that refuses records past `limit` bytes.
+pub fn Writer.new(limit: u64) -> Writer {
+    Writer { out: Vec.new(), limit }
+}
+
+pub fn Writer.push(mut this: Writer, style: common.style.Style, text: str) -> bool {
+    let .Ok(len) = rs.try_u32_u(text.len()) else {
+        return false
+    }
+    if RECORD_HEADER + text.len() > this.limit - this.out.len() {
+        return false
+    }
+    this.out.push(style.tag().to_u8())
+    this.out.push_bytes([0u8, 0u8, 0u8])
+    this.out.push_bytes(rs.to_le_bytes_u32(len))
+    this.out.push_bytes(text)
+    true
+}
+
+pub fn Writer.len(this: Writer) -> u64 {
+    this.out.len()
+}
+
+pub fn Writer.is_empty(this: Writer) -> bool {
+    this.out.len() == 0
+}
+
+pub struct Decoder {
+    pub data: view [u8]
+    pub pos: u64
+}
+
+pub fn Decoder.new(data: [u8]) -> Decoder {
+    Decoder { data, pos: 0 }
+}
+
+/// The next record, or `.None` at the end or at the first malformed record.
+pub fn Decoder.next(mut this: Decoder) -> Option<(common.style.Style, str)> {
+    let (style, text) = record_at(this.data, this.pos)?
+    this.pos += RECORD_HEADER + text.len()
+    .Some((style, text))
+}
+
+priv fn record_at(data: [u8], at: u64) -> Option<(common.style.Style, str)> {
+    if at > data.len() || data.len() - at < RECORD_HEADER {
+        return .None
+    }
+    let room = data.len() - at - RECORD_HEADER
+    let len = std.bytes.load_u32_le(data, at + 4).to_u64()
+    if len > room {
+        return .None
+    }
+    let start = at + RECORD_HEADER
+    let style = common.style.Style.from_u8(data[at])?
+    let text = rs.from_utf8(data[start..start + len]).ok()?
+    .Some((style, text))
+}

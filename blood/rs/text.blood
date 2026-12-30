@@ -1,0 +1,294 @@
+// Text helpers: scalar iteration, padding and number formatting.
+namespace rs
+
+pub fn empty_str() -> str {
+    ""
+}
+
+/// A checked copy; Blood has no borrowed `[u8]` to `str` cast.
+pub fn from_utf8(b: [u8]) -> Result<str, ()> {
+    match try std.text.from_utf8_slice(b) {
+        .Ok(s) => .Ok(s)
+        .Err(_) => .Err(())
+    }
+}
+
+/// Encodes one scalar into `buf` and returns the bytes used.
+pub fn char_encode_utf8(c: u32, mut buf_: [u8]) -> [u8] from { buf_ } {
+    let n: u64 = char_len_utf8(c)
+    if n == 1 {
+        buf_[0] = c.to_u8()
+    } else if n == 2 {
+        buf_[0] = (0xC0 | (c >> 6)).to_u8()
+        buf_[1] = (0x80 | (c & 0x3F)).to_u8()
+    } else if n == 3 {
+        buf_[0] = (0xE0 | (c >> 12)).to_u8()
+        buf_[1] = (0x80 | ((c >> 6) & 0x3F)).to_u8()
+        buf_[2] = (0x80 | (c & 0x3F)).to_u8()
+    } else {
+        buf_[0] = (0xF0 | (c >> 18)).to_u8()
+        buf_[1] = (0x80 | ((c >> 12) & 0x3F)).to_u8()
+        buf_[2] = (0x80 | ((c >> 6) & 0x3F)).to_u8()
+        buf_[3] = (0x80 | (c & 0x3F)).to_u8()
+    }
+    buf_[..n]
+}
+
+pub fn char_len_utf8(c: u32) -> u64 {
+    if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+}
+
+/// Byte offset of the first scalar for which `f` holds.
+pub fn str_find_by(s: str, f: (u32) -> bool) -> Option<u64> {
+    let at: u64 = 0
+    for c in s.chars() {
+        if f(c) {
+            return .Some(at)
+        }
+        at += char_len_utf8(c)
+    }
+    .None
+}
+
+pub fn str_chars(s: str) -> Vec<u32> {
+    chars_of(s)
+}
+
+pub fn char_count(s: str) -> u64 {
+    let n: u64 = 0
+    for _ in s.chars() {
+        n += 1
+    }
+    n
+}
+
+pub fn first_char(s: str) -> Option<u32> {
+    for c in s.chars() {
+        let u: u32 = c
+        return .Some(u)
+    }
+    .None
+}
+
+pub fn collect_str(chars: [u32]) -> str {
+    let out: str = ""
+    for c in chars {
+        out.push_scalar(c)
+    }
+    out
+}
+
+pub fn str_split_whitespace(s: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let cur: str = ""
+    for c in s.chars() {
+        if char_is_whitespace(c) {
+            if cur.len() > 0 {
+                out.push(cur.clone())
+                cur.clear()
+            }
+        } else {
+            cur.push_scalar(c)
+        }
+    }
+    if cur.len() > 0 {
+        out.push(move cur)
+    }
+    out
+}
+
+/// The Unicode White_Space set.
+pub fn char_is_whitespace(c: u32) -> bool {
+    c == 32 || (c >= 9 && c <= 13) || c == 0x85 || c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000
+}
+
+pub fn to_ascii_lowercase_u8(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' {
+        c + 32
+    } else {
+        c
+    }
+}
+
+pub fn to_ascii_uppercase_u8(c: u8) -> u8 {
+    if c >= 'a' && c <= 'z' {
+        c - 32
+    } else {
+        c
+    }
+}
+
+pub fn is_ascii_alphabetic_u8(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+pub fn is_ascii_digit_u8(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+pub fn str_eq_ignore_ascii_case(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if to_ascii_lowercase_u8(a.byte(i)) != to_ascii_lowercase_u8(b.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn str_strip_prefix(s: str, p: str) -> Option<str> {
+    if s.starts_with(p) {
+        .Some(s[p.len()..].clone())
+    } else {
+        .None
+    }
+}
+
+pub fn str_strip_suffix(s: str, p: str) -> Option<str> {
+    if s.ends_with(p) {
+        .Some(s[0..s.len() - p.len()].clone())
+    } else {
+        .None
+    }
+}
+
+/// Decimal digits only, as `str::parse::<u64>` accepts them (one leading `+` allowed).
+pub fn parse_u64(s: str) -> Result<u64, ()> {
+    let n: u64 = 0
+    let i: u64 = if s.len() > 1 && s.byte(0) == '+' {
+        1
+    } else {
+        0
+    }
+    if s.len() == 0 {
+        return .Err(())
+    }
+    while i < s.len() {
+        let c = s.byte(i)
+        if !is_ascii_digit_u8(c) {
+            return .Err(())
+        }
+        let .Ok(m) = try n.checked_mul(10) else { return .Err(()) }
+        let .Ok(a) = try m.checked_add((c - '0').to_u64()) else { return .Err(()) }
+        n = a
+        i += 1
+    }
+    .Ok(n)
+}
+
+priv fn digits(v0: u64, base: u64, upper: bool, width: u64) -> str {
+    let v: u64 = v0
+    let tmp: [u8; 64] = [0u8; 64]
+    let i: u64 = 64
+    loop {
+        let d = (v % base).to_u8()
+        i -= 1
+        tmp[i] = if d < 10 {
+            '0' + d
+        } else if upper {
+            'A' + (d - 10)
+        } else {
+            'a' + (d - 10)
+        }
+        v /= base
+        if v == 0 {
+            break
+        }
+    }
+    while 64 - i < width && i > 0 {
+        i -= 1
+        tmp[i] = '0'
+    }
+    std.text.from_utf8_lossy(tmp[i..])
+}
+
+pub fn hex(v: u64, width: u64) -> str {
+    digits(v, 16, false, width)
+}
+
+pub fn hex_upper(v: u64, width: u64) -> str {
+    digits(v, 16, true, width)
+}
+
+pub fn zero_pad(v: u64, width: u64) -> str {
+    digits(v, 10, false, width)
+}
+
+pub fn pad_left(s: str, width: u64) -> str {
+    let out: str = ""
+    let n = char_count(s)
+    while n < width {
+        out.push(" ")
+        n += 1
+    }
+    out.push(s)
+    out
+}
+
+pub fn pad_right(s: str, width: u64) -> str {
+    let out: str = s.clone()
+    let n = char_count(s)
+    while n < width {
+        out.push(" ")
+        n += 1
+    }
+    out
+}
+
+/// `{:.d}` for finite values; rounds half to even like the original formatter.
+pub fn fixed(x: f32, d: u64) -> str {
+    fixed64(x.to_f64(), d)
+}
+
+pub fn fixed64(x: f64, d: u64) -> str {
+    let scale: f64 = 1.0
+    for _ in 0..d {
+        scale *= 10.0
+    }
+    let neg = x < 0.0
+    let a: f64 = if neg {
+        -x
+    } else {
+        x
+    }
+    let scaled = a * scale
+    let whole = scaled.floor()
+    let frac = scaled - whole
+    let n = whole.to_u64()
+    if frac > 0.5 || (frac == 0.5 && n % 2 == 1) {
+        n += 1
+    }
+    let unit = scale.to_u64()
+    let sign = if neg {
+        "-"
+    } else {
+        ""
+    }
+    if d == 0 {
+        return "${sign}${n}"
+    }
+    "${sign}${n / unit}.${zero_pad(n % unit, d)}"
+}
+
+priv fn chars_of(s: str) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(s.len())
+    for c in s.chars() {
+        let u: u32 = c
+        out.push(u)
+    }
+    out
+}
+
+pub fn parse_u8(s: str) -> Result<u8, ()> {
+    try_u8_u(parse_u64(s)?)
+}
+
+pub fn parse_u16(s: str) -> Result<u16, ()> {
+    try_u16_u(parse_u64(s)?)
+}
+
+pub fn parse_u32(s: str) -> Result<u32, ()> {
+    try_u32_u(parse_u64(s)?)
+}

@@ -1,0 +1,78 @@
+namespace common.errno
+
+pub const EPERM: u64 = 1
+
+pub const ENOENT: u64 = 2
+
+pub const EIO: u64 = 5
+
+pub const EBADF: u64 = 9
+
+pub const ECHILD: u64 = 10
+
+pub const EAGAIN: u64 = 11
+
+pub const ENOMEM: u64 = 12
+
+pub const EACCES: u64 = 13
+
+pub const EFAULT: u64 = 14
+
+pub const EBUSY: u64 = 16
+
+pub const EEXIST: u64 = 17
+
+pub const ENODEV: u64 = 19
+
+pub const ENOTDIR: u64 = 20
+
+pub const EISDIR: u64 = 21
+
+pub const EINVAL: u64 = 22
+
+pub const EMFILE: u64 = 24
+
+pub const EFBIG: u64 = 27
+
+pub const ENOSPC: u64 = 28
+
+pub const EROFS: u64 = 30
+
+pub const ERANGE: u64 = 34
+
+pub const ENAMETOOLONG: u64 = 36
+
+pub const ENOSYS: u64 = 38
+
+pub const ENOTEMPTY: u64 = 39
+
+pub fn text_for(code: i64, lang: common.i18n.Lang) -> str {
+    let message = match (-code).to_u64() {
+        ENOENT => common.i18n.Msg.ErrNotFound
+        EPERM => common.i18n.Msg.ErrPermission
+        EIO => common.i18n.Msg.ErrIo
+        EBADF => common.i18n.Msg.ErrBadFd
+        ECHILD => common.i18n.Msg.ErrNotFound
+        EAGAIN => common.i18n.Msg.ErrBusy
+        ENOMEM => common.i18n.Msg.ErrNoMemory
+        EACCES => common.i18n.Msg.ErrAccess
+        EFAULT => common.i18n.Msg.ErrAccess
+        EBUSY => common.i18n.Msg.ErrBusy
+        EEXIST => common.i18n.Msg.ErrExists
+        ENODEV => common.i18n.Msg.ErrDevice
+        ENOTDIR => common.i18n.Msg.ErrNotDir
+        EISDIR => common.i18n.Msg.ErrIsDir
+        EINVAL => common.i18n.Msg.ErrInvalidArg
+        EMFILE => common.i18n.Msg.ErrTooManyFiles
+        EFBIG => common.i18n.Msg.ErrBufferTooSmall
+        ENOSPC => common.i18n.Msg.ErrNoSpace
+        EROFS => common.i18n.Msg.ErrReadOnlyFs
+        ERANGE => common.i18n.Msg.ErrBufferTooSmall
+        ENAMETOOLONG => common.i18n.Msg.ErrInvalidName
+        ENOSYS => common.i18n.Msg.ErrUnsupportedFeature
+        ENOTEMPTY => common.i18n.Msg.ErrDirNotEmpty
+        _ => common.i18n.Msg.ErrOperation
+    }
+    common.i18n.text(message, lang)
+}
+

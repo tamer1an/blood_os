@@ -1,0 +1,33 @@
+namespace common.credits
+
+pub struct Credit {
+    pub name_en: str
+    pub name_uk: str
+    pub role_en: str
+    pub role_uk: str
+}
+
+pub fn Credit.name(this: Credit, lang: common.i18n.Lang) -> str {
+    match lang {
+        common.i18n.Lang.En => this.name_en.clone()
+        common.i18n.Lang.Uk => this.name_uk.clone()
+    }
+}
+
+pub fn Credit.role(this: Credit, lang: common.i18n.Lang) -> str {
+    match lang {
+        common.i18n.Lang.En => this.role_en.clone()
+        common.i18n.Lang.Uk => this.role_uk.clone()
+    }
+}
+
+
+pub const THANKS: [Credit; 1] = [
+    Credit {
+    name_en: "Andrii Diakun",
+    name_uk: "Андрій Дякун",
+    role_en: "Creator, architect and sole developer",
+    role_uk: "творець, архітектор і єдиний розробник",
+},
+]
+

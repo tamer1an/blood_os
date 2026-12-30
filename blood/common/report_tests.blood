@@ -1,0 +1,29 @@
+namespace common.report
+
+test "records round trip" {
+    let writer = Writer.new(64)
+    assert writer.push(common.style.Style.Title, "Storage")
+    assert writer.push(common.style.Style.Dir, "  [A] Disk")
+    assert !writer.is_empty()
+    let count = writer.len()
+    let decoder = Decoder.new(writer.out[..count])
+    assert decoder.next() == .Some((common.style.Style.Title, "Storage"))
+    assert decoder.next() == .Some((common.style.Style.Dir, "  [A] Disk"))
+    assert decoder.next() == .None
+}
+
+test "writer rejects an overflow" {
+    let writer = Writer.new(10)
+    assert writer.push(common.style.Style.Text, "ab")
+    assert !writer.push(common.style.Style.Text, "cd")
+    assert writer.len() == RECORD_HEADER + 2
+}
+
+test "decoder stops on a truncated record" {
+    let writer = Writer.new(32)
+    assert writer.push(common.style.Style.Success, "done")
+    let count = writer.len()
+    let decoder = Decoder.new(writer.out[..count - 2])
+    assert decoder.next() == .None
+}
+

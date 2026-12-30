@@ -1,0 +1,20 @@
+#!/bin/sh
+# BLOOD_CC for the kernel. Blood has no bare-metal target, so it is asked for a Windows DLL (COFF
+# objects, the calling convention UEFI uses, no red zone) and this wrapper archives the objects
+# instead of linking them. See docs/adr/0001-blood-on-bare-metal.md.
+out= rsp= compile=0 prev=
+for arg in "$@"; do
+  [ "$prev" = -o ] && out=$arg
+  case "$arg" in
+    -c) compile=1 ;;
+    @*) rsp=${arg#@} ;;
+  esac
+  prev=$arg
+done
+if [ -n "$rsp" ] && [ -n "$out" ]; then
+  exec llvm-lib-19 /nologo /machine:x64 "/out:$out" "@$rsp"
+fi
+if [ "$compile" = 1 ]; then
+  exec clang-19 -femulated-tls -msoft-float -mno-mmx -mno-sse "$@"
+fi
+exec clang-19 "$@"

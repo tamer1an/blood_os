@@ -1,0 +1,95 @@
+namespace common.chat_log
+
+pub struct TurnLog {
+    pub prompt: str
+    pub response: str
+    pub prefill_tokens: u64
+    pub prefill_ms: u64
+    pub generated: u64
+    pub elapsed_ms: u64
+    pub context_used: u64
+    pub context_capacity: u64
+    pub ids: [u32]
+    pub show_ids: bool
+}
+
+pub struct SamplingHeader {
+    pub temperature: f32
+    pub top_p: f32
+    pub top_k: Option<u64>
+    pub seed: u64
+    pub repeat_penalty: f32
+    pub repeat_last_n: u64
+    pub profile: str
+}
+
+pub fn extract_log_option(raw: str) -> (str, Option<str>) {
+    let rest: str = rs.empty_str()
+    let log: Option<str> = .None
+    let expect: bool = false
+    let v1 = rs.str_split_whitespace(raw)
+    for token in v1 {
+        if expect {
+            log = .Some(token.clone())
+            expect = false
+            continue
+        }
+        if token == "-l" || token == "--log" {
+            expect = true
+            continue
+        }
+        if !rest.is_empty() {
+            rest.push_scalar(' ')
+        }
+        rest.push(token)
+    }
+    (rest, log)
+}
+
+pub fn format_header(
+    app: str,
+    version: str,
+    build_stamp: str,
+    path: str,
+    max_tokens: str,
+    show_ids: bool,
+    sampling: SamplingHeader,
+) -> str {
+    let top_k: str = match sampling.top_k {
+        .Some(value) => "${value}"
+        .None => "off"
+    }
+    let t1 = if show_ids {
+        "yes"
+    } else {
+        "no"
+    }
+    "MINDOS CHAT LOG\napp: ${app} ${version}\nbuild: ${build_stamp}\nmodel: ${path}\nmax_tokens: ${max_tokens}\nids: ${t1}\nsampling: temperature=${rs.fixed(sampling.temperature, 2)} top_p=${rs.fixed(sampling.top_p, 2)} top_k=${top_k} seed=${sampling.seed} repeat_penalty=${rs.fixed(sampling.repeat_penalty, 2)} repeat_last_n=${sampling.repeat_last_n} profile=${sampling.profile}\n"
+}
+
+pub fn format_turn(turn: TurnLog) -> str {
+    let out: str = rs.empty_str()
+    out.push("\n--- turn ---\n")
+    out.push("prompt: ")
+    out.push(turn.prompt)
+    out.push_scalar('\n')
+    out.push("prefill: ${turn.prefill_tokens} tokens, ${turn.prefill_ms / 1000}.${rs.zero_pad(turn.prefill_ms % 1000 / 10, 2)} s\n")
+    out.push("generated: ${turn.generated} tokens, ${turn.elapsed_ms / 1000}.${rs.zero_pad(turn.elapsed_ms % 1000 / 10, 2)} s\n")
+    if turn.generated > 0 && turn.elapsed_ms > 0 {
+        let tenths = turn.generated * 10_000 / turn.elapsed_ms
+        out.push("speed: ${tenths / 10}.${tenths % 10} tok/s\n")
+    }
+    out.push("context: ${turn.context_used} / ${turn.context_capacity} tokens\n")
+    if turn.show_ids {
+        out.push("ids:")
+        for id in turn.ids {
+            out.push(" ${id}")
+        }
+        out.push_scalar('\n')
+    }
+    out.push("response:\n")
+    out.push(turn.response)
+    out.push_scalar('\n')
+    out
+}
+

@@ -1,0 +1,24 @@
+/// CPU instructions implemented in `blood/rt/cpu.S`.
+namespace cpu
+
+pub shareable extern service Port {
+    fn outb(port: u16, value: u8) = "hw_outb"
+    fn outw(port: u16, value: u16) = "hw_outw"
+    fn outl(port: u16, value: u32) = "hw_outl"
+    fn inb(port: u16) -> u8 = "hw_inb"
+    fn inw(port: u16) -> u16 = "hw_inw"
+    fn inl(port: u16) -> u32 = "hw_inl"
+}
+
+/// One device-memory access of exactly the named width.
+pub shareable extern service Mmio {
+    fn r8(addr: u64) -> u8 = "hw_mmio_r8"
+    fn r16(addr: u64) -> u16 = "hw_mmio_r16"
+    fn r32(addr: u64) -> u32 = "hw_mmio_r32"
+    fn r64(addr: u64) -> u64 = "hw_mmio_r64"
+    fn w8(addr: u64, value: u8) = "hw_mmio_w8"
+    fn w16(addr: u64, value: u16) = "hw_mmio_w16"
+    fn w32(addr: u64, value: u32) = "hw_mmio_w32"
+    fn w64(addr: u64, value: u64) = "hw_mmio_w64"
+    fn fence() = "hw_mfence"
+}

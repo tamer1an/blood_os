@@ -1,0 +1,234 @@
+namespace common.command
+
+pub const HELP_GAP: u64 = 2
+
+@derive(Copy, Eq, Show)
+pub enum Target {
+    Kernel
+    Shell
+}
+
+@derive(Copy, Eq, Show)
+pub enum Command {
+    Help
+    Exit
+    Start
+    Ls
+    Cd
+    Pwd
+    Cat
+    Write
+    Copy
+    Move
+    Rm
+    Mkdir
+    Rmdir
+    Echo
+    Run
+    Uptime
+    Lang
+    Drives
+    Drive
+    Install
+    Uninstall
+    Keys
+    Mem
+    Paging
+    Cpu
+    Info
+    About
+    Clear
+    Reboot
+    Shutdown
+    Theme
+    Int3
+    Edit
+    Log
+    Bench
+    Gguf
+    Model
+    Chat
+    Ram
+    Usb
+    Savelog
+}
+
+pub fn Command.parse(name: str) -> Option<Command> {
+    for (alias, command) in ALIASES {
+        if rs.str_eq_ignore_ascii_case(name, alias) {
+            return .Some(command)
+        }
+    }
+    .None
+}
+
+
+@derive(Copy, Eq, Show)
+pub enum HelpGroup {
+    Files
+    System
+    Models
+    Shell
+}
+
+pub const HELP_GROUPS: [HelpGroup; 4] = [HelpGroup.Files, HelpGroup.System, HelpGroup.Models, HelpGroup.Shell]
+
+pub fn HelpGroup.title(this: HelpGroup) -> common.i18n.Msg {
+    match this {
+        HelpGroup.Files => common.i18n.Msg.HelpGroupFiles
+        HelpGroup.System => common.i18n.Msg.HelpGroupSystem
+        HelpGroup.Models => common.i18n.Msg.HelpGroupModels
+        HelpGroup.Shell => common.i18n.Msg.HelpGroupShell
+    }
+}
+
+
+pub fn group_of(command: Command) -> HelpGroup {
+    match command {
+        Command.Ls | Command.Cd | Command.Pwd | Command.Cat | Command.Write | Command.Copy | Command.Move | Command.Rm | Command.Mkdir | Command.Rmdir | Command.Edit => HelpGroup.Files
+        Command.Gguf | Command.Model | Command.Chat => HelpGroup.Models
+        Command.Help | Command.Exit | Command.Start | Command.Echo | Command.Run | Command.Lang | Command.Keys | Command.Theme | Command.Clear => HelpGroup.Shell
+        Command.Uptime | Command.Drives | Command.Drive | Command.Install | Command.Uninstall | Command.Mem | Command.Paging | Command.Cpu | Command.Info | Command.About | Command.Reboot | Command.Shutdown | Command.Int3 | Command.Log | Command.Bench | Command.Ram | Command.Usb | Command.Savelog => HelpGroup.System
+    }
+}
+
+priv const ALIASES: [(str, Command); 54] = [
+    ("help", Command.Help), ("exit", Command.Exit),
+    ("quit", Command.Exit), ("start", Command.Start),
+    ("ls", Command.Ls), ("dir", Command.Ls),
+    ("cd", Command.Cd), ("pwd", Command.Pwd),
+    ("cat", Command.Cat), ("read", Command.Cat),
+    ("type", Command.Cat), ("write", Command.Write),
+    ("cp", Command.Copy), ("copy", Command.Copy),
+    ("mv", Command.Move), ("move", Command.Move),
+    ("rm", Command.Rm), ("del", Command.Rm),
+    ("delete", Command.Rm), ("mkdir", Command.Mkdir),
+    ("md", Command.Mkdir), ("rmdir", Command.Rmdir),
+    ("rd", Command.Rmdir), ("echo", Command.Echo),
+    ("run", Command.Run), ("uptime", Command.Uptime),
+    ("lang", Command.Lang), ("theme", Command.Theme),
+    ("drives", Command.Drives), ("disks", Command.Drives),
+    ("drive", Command.Drive), ("disk", Command.Drive),
+    ("install", Command.Install), ("uninstall", Command.Uninstall),
+    ("keys", Command.Keys), ("mem", Command.Mem),
+    ("paging", Command.Paging), ("cpu", Command.Cpu),
+    ("info", Command.Info), ("about", Command.About),
+    ("clear", Command.Clear), ("reboot", Command.Reboot),
+    ("shutdown", Command.Shutdown), ("poweroff", Command.Shutdown),
+    ("int3", Command.Int3), ("edit", Command.Edit),
+    ("log", Command.Log), ("bench", Command.Bench),
+    ("gguf", Command.Gguf), ("model", Command.Model),
+    ("chat", Command.Chat), ("ram", Command.Ram),
+    ("usb", Command.Usb), ("savelog", Command.Savelog),
+]
+
+pub struct HelpEntry {
+    pub usage: str
+    pub description: common.i18n.Msg
+    pub command: Command
+    pub kernel: bool
+    pub shell: bool
+}
+
+priv fn entry(usage: str, description: common.i18n.Msg, command: Command, kernel: bool, shell: bool) -> HelpEntry {
+    HelpEntry { usage: usage.clone(), description, command, kernel, shell }
+}
+
+pub const HELP: [HelpEntry; 41] = [
+    entry("help", common.i18n.Msg.HelpHelp, Command.Help, true, true),
+    entry("exit", common.i18n.Msg.HelpExit, Command.Exit, false, true),
+    entry("start", common.i18n.Msg.HelpStart, Command.Start, true, false),
+    entry("ls [path]", common.i18n.Msg.HelpLs, Command.Ls, true, true),
+    entry("cd [path]", common.i18n.Msg.HelpCd, Command.Cd, true, true),
+    entry("pwd", common.i18n.Msg.HelpPwd, Command.Pwd, true, true),
+    entry("cat <file>", common.i18n.Msg.HelpCat, Command.Cat, true, true),
+    entry("write <file> [text]", common.i18n.Msg.HelpWrite, Command.Write, true, true),
+    entry("cp <source> <dest>", common.i18n.Msg.HelpCopy, Command.Copy, false, true),
+    entry("mv <source> <dest>", common.i18n.Msg.HelpMove, Command.Move, false, true),
+    entry("rm <file>", common.i18n.Msg.HelpRm, Command.Rm, true, true),
+    entry("mkdir <path>", common.i18n.Msg.HelpMkdir, Command.Mkdir, true, true),
+    entry("rmdir <path>", common.i18n.Msg.HelpRmdir, Command.Rmdir, true, true),
+    entry("echo <text>", common.i18n.Msg.HelpEcho, Command.Echo, true, true),
+    entry("run <file>", common.i18n.Msg.HelpRun, Command.Run, false, true),
+    entry("uptime", common.i18n.Msg.HelpUptime, Command.Uptime, true, true),
+    entry("lang [en|uk]", common.i18n.Msg.HelpLang, Command.Lang, true, true),
+    entry("theme [hud|classic]", common.i18n.Msg.HelpTheme, Command.Theme, true, true),
+    entry("info", common.i18n.Msg.HelpInfo, Command.Info, true, true),
+    entry("about", common.i18n.Msg.HelpAbout, Command.About, true, true),
+    entry("keys [eng|uk]", common.i18n.Msg.HelpKeys, Command.Keys, true, true),
+    entry("reboot [recovery]", common.i18n.Msg.HelpReboot, Command.Reboot, true, true),
+    entry("shutdown", common.i18n.Msg.HelpShutdown, Command.Shutdown, true, true),
+    entry("drives", common.i18n.Msg.HelpDrives, Command.Drives, true, true),
+    entry("drive <C|0>", common.i18n.Msg.HelpDrive, Command.Drive, true, true),
+    entry("install <drive>", common.i18n.Msg.HelpInstall, Command.Install, true, false),
+    entry("uninstall <drive>", common.i18n.Msg.HelpUninstall, Command.Uninstall, true, false),
+    entry("mem", common.i18n.Msg.HelpMem, Command.Mem, true, true),
+    entry("paging", common.i18n.Msg.HelpPaging, Command.Paging, true, false),
+    entry("cpu", common.i18n.Msg.HelpCpu, Command.Cpu, true, true),
+    entry("clear", common.i18n.Msg.HelpClear, Command.Clear, true, true),
+    entry("int3", common.i18n.Msg.HelpInt3, Command.Int3, true, false),
+    entry("edit <file>", common.i18n.Msg.HelpEdit, Command.Edit, true, true),
+    entry("log", common.i18n.Msg.HelpLog, Command.Log, true, false),
+    entry("bench [MiB]", common.i18n.Msg.HelpBench, Command.Bench, true, false),
+    entry("gguf <file> [scan]", common.i18n.Msg.HelpGguf, Command.Gguf, true, true),
+    entry("model <file>", common.i18n.Msg.HelpModel, Command.Model, false, true),
+    entry("chat <model> [--log <file>]", common.i18n.Msg.HelpChat, Command.Chat, false, true),
+    entry("ram [on|off]", common.i18n.Msg.HelpRam, Command.Ram, true, true),
+    entry("usb", common.i18n.Msg.HelpUsb, Command.Usb, true, false),
+    entry("savelog", common.i18n.Msg.HelpSavelog, Command.Savelog, true, true),
+]
+
+pub fn help_entries(target: Target) -> Vec<HelpEntry> {
+    [x1.clone() for x1 in HELP if match target {
+            Target.Kernel => (x1).kernel
+            Target.Shell => (x1).shell
+        }]
+}
+
+pub fn allowed(command: Command, target: Target) -> bool {
+    rs.any(HELP, { entry =>
+        entry.command == command && (match target {
+            Target.Kernel => entry.kernel
+            Target.Shell => entry.shell
+        })
+    })
+}
+
+pub fn usage_width(target: Target) -> u64 {
+    let v1 = help_entries(target)
+    rs.max([{
+            let v2 = rs.str_chars((x1).usage)
+            v2.len()
+        } for x1 in v1]).unwrap_or(0)
+}
+
+pub fn parse_drive_id(arg: str) -> Option<u8> {
+    let text = arg.trim()
+    let bytes: [u8] = text
+    if bytes.len() == 1 && rs.is_ascii_alphabetic_u8(bytes[0]) {
+        return .Some(rs.to_ascii_uppercase_u8(bytes[0]) - 'A')
+    }
+    rs.parse_u8(text).ok()
+}
+
+pub fn split_command(line: str) -> (str, str) {
+    match rs.str_find_by(line, rs.char_is_whitespace) {
+        .Some(index) => (line[..index].clone(), line[index..].trim())
+        .None => (line.clone(), "")
+    }
+}
+
+pub fn split_quoted(rest: str) -> (str, str) {
+    let rest = rest.trim_start()
+    if rs.str_strip_prefix(rest, std.text.from_scalar('"')) is .Some(after) {
+        if (try after.find(std.text.from_scalar('"'))).ok() is .Some(end) {
+            let tail = after[end + 1..].trim()
+            return (after[..end].clone(), tail)
+        }
+    }
+    match rs.str_find_by(rest, rs.char_is_whitespace) {
+        .Some(index) => (rest[..index].clone(), rest[index..].trim())
+        .None => (rest.clone(), "")
+    }
+}
+

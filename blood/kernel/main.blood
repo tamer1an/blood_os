@@ -1,0 +1,15 @@
+/// Kernel entry, called by `efi_main` in `blood/rt/host.c`.
+namespace kernel
+
+@export("kernel_main")
+pub fn kernel_main(image: u64, systab: u64) -> u64 {
+    provide { cpu.Port } {
+        serial.line("mind_os: blood kernel entered")
+        if image == 0 || systab == 0 {
+            serial.line("mind_os: no firmware tables")
+            return 1
+        }
+        serial.line("mind_os: boot ok")
+    }
+    0
+}

@@ -1,0 +1,10 @@
+#!/bin/sh
+# Run a command inside the toolchain container, from the repository root.
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+mkdir -p "$root/target/blood-home"
+kvm=
+[ -w /dev/kvm ] && kvm="--device /dev/kvm --group-add $(stat -c %g /dev/kvm)"
+# shellcheck disable=SC2086
+exec docker run --rm $kvm -u "$(id -u):$(id -g)" -v "$root:$root" -w "$root" \
+  -e HOME="$root/target/blood-home" -e BLOOD_CPU=generic mindos-blood-dev "$@"

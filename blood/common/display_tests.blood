@@ -1,0 +1,11 @@
+namespace common.display
+
+test "maps unsupported typographic punctuation" {
+    assert fallback(0x2014) == .Some(" - ")
+    assert fallback(0x2019) == .Some("'")
+    assert fallback(0x2026) == .Some("...")
+    assert fallback(0xB1) == .Some("+/-")
+    assert fallback('a') == .None
+    assert fallback(0x457) == .None
+}
+
