@@ -1,0 +1,65 @@
+// A file as memory. The kernel hands out the address range; the file is read into it piece by
+// piece, so that the screen can show how far it got and the user can stop it.
+namespace user.mapping
+
+priv const CHUNK_MIN: u64 = 64 * 1024
+priv const CHUNK_MAX: u64 = 4 * 1024 * 1024
+priv const CHUNK_TARGET_MS: u64 = 16
+
+@derive(Copy)
+pub struct Mapped {
+    pub at: u64
+    pub len: u64
+}
+
+pub enum MapError {
+    Cancelled
+    Code(i64)
+}
+
+pub fn map(path: str) -> Result<Mapped, MapError> needs { user.sys.Sys } {
+    if user.sys.cancel() != 0 {
+        return .Err(MapError.Cancelled)
+    }
+    let file = user.files.open(path).map_err({ move code => MapError.Code(code) })?
+    let at = user.sys.mmap_file(file.fd, 0, file.len)
+    if at < 0 {
+        let _ = user.sys.close(file.fd)
+        return .Err(MapError.Code(at))
+    }
+    let mapped = Mapped { at: at.to_u64(), len: file.len }
+    let result = fill(file, mapped.at)
+    user.sys.progress_end(common.progress.LOAD)
+    let _ = user.sys.close(file.fd)
+    if result is .Err(error) {
+        unmap(mapped)
+        return .Err(error)
+    }
+    .Ok(mapped)
+}
+
+priv fn fill(file: user.files.Opened, at: u64) -> Result<(), MapError> needs { user.sys.Sys } {
+    let done: u64 = 0
+    let shown: u64 = 0
+    let step = common.budget.ChunkSize.new(CHUNK_MIN, CHUNK_MAX)
+    user.sys.progress(0, file.len, common.progress.LOAD)
+    while done < file.len {
+        if user.sys.cancel() != 0 {
+            return .Err(MapError.Cancelled)
+        }
+        let mark = user.sys.uptime_ms()
+        let filled = user.sys.map_fill(file.fd, done, at + done, std.num.min(file.len - done, step.size()))
+        if filled <= 0 {
+            return .Err(MapError.Code(if filled == 0 { -(common.errno.EIO.to_i64()) } else { filled }))
+        }
+        step.settle(user.sys.uptime_ms().saturating_sub(mark), CHUNK_TARGET_MS)
+        done += filled.to_u64()
+        user.shell.copy.show_progress(done, file.len, common.progress.LOAD, mut shown)
+        user.sys.yield_now()
+    }
+    .Ok(())
+}
+
+pub fn unmap(mapped: Mapped) needs { user.sys.Sys } {
+    let _ = user.sys.munmap(mapped.at, mapped.len)
+}

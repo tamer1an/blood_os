@@ -1,0 +1,24 @@
+namespace user.shell.listing
+
+priv fn record(name: str, claimed: u32) -> Vec<u8> {
+    let bytes: Vec<u8> = Vec.filled(64, 0u8)
+    rs.copy(mut bytes[0..4], rs.to_le_bytes_u32(claimed))
+    bytes[4] = 1
+    rs.copy(mut bytes[8..16], rs.to_le_bytes_u64(77))
+    let text = rs.bytes_of(name)
+    rs.copy(mut bytes[16..16 + text.len()], text)
+    bytes
+}
+
+test "a directory record" {
+    let item = rs.unwrap(parse(record("APPS", 4), 20))
+    assert item.name == "APPS" && item.is_dir && item.size == 77
+}
+
+test "a record that is not all there" {
+    assert parse(record("APPS", 4), 0).is_none()
+    assert parse(record("APPS", 4), 15).is_none()
+    assert parse(record("APPS", 5), 20).is_none()
+    assert parse(record("APPS", u32.MAX), 20).is_none()
+    assert parse(record("APPS", 4), 65).is_none()
+}

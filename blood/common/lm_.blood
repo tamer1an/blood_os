@@ -20,8 +20,10 @@ pub struct Scan {
 }
 
 pub fn summarize<S: lm.source.TensorSource>(move source: S) -> Result<Summary, lm.gguf.GgufError> {
-    let file_len = source.len()
-    let gguf = lm.gguf.Gguf.open(move source)?
+    .Ok(summary_of(lm.gguf.Gguf.open(move source)?))
+}
+
+pub fn summary_of<S: lm.source.TensorSource>(gguf: lm.gguf.Gguf<S>) -> Summary {
     let types: Vec<(lm.gguf.types.TensorType, u64)> = Vec.new()
     for tensor in gguf.tensors {
         let known = false
@@ -39,16 +41,16 @@ pub fn summarize<S: lm.source.TensorSource>(move source: S) -> Result<Summary, l
         let (kind, _) = p3
         kind.name()
     })
-    .Ok(Summary {
+    Summary {
         version: gguf.version(),
         alignment: gguf.alignment(),
         metadata: gguf.metadata().len(),
         tensors: gguf.tensors().len(),
         types,
-        file_len,
+        file_len: gguf.source().len(),
         data_offset: gguf.data_offset(),
         data_len: gguf.data_len(),
-    })
+    }
 }
 
 /// Reads all of a file through `read` and takes its checksum.

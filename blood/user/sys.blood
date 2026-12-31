@@ -1,0 +1,344 @@
+// What a program may ask of the kernel. Numbers and flags match `os.user.abi`.
+namespace user.sys
+
+/// One stub in `rt/start.S` under several names: a number, then the arguments. A slice takes two.
+pub extern service Sys {
+    fn plain(n: u64, a: u64, b: u64, c: u64, d: u64) -> i64 = "sys_plain"
+    fn path(n: u64, path: [u8], a: u64) -> i64 = "sys_path"
+    fn pair(n: u64, first: [u8], second: [u8]) -> i64 = "sys_pair"
+    fn out(n: u64, a: u64, bytes: [u8]) -> i64 = "sys_out"
+    fn into(n: u64, a: u64, mut bytes: [u8]) -> i64 = "sys_in"
+    fn into_first(n: u64, mut bytes: [u8]) -> i64 = "sys_in_first"
+    fn into_last(n: u64, a: u64, b: u64, mut bytes: [u8]) -> i64 = "sys_in_last"
+    /// Writes one byte to an address the kernel gave out.
+    fn poke(at: u64, value: u8) = "mem_poke"
+    /// How much more the heap may grow, whatever the machine has.
+    fn heap_left() -> u64 = "rt_heap_left"
+    /// Puts the program's own build stamp into the buffer and returns its length.
+    fn stamp(mut out: [u8]) -> u64 = "rt_stamp"
+    /// Calls `user.chat.chat_session` with a view of a mapped file.
+    fn chat_on_image(at: u64, len: u64, raw: [u8], path: [u8]) -> u64 = "chat_on_image"
+}
+
+priv const SYS_READ: u64 = 0
+priv const SYS_WRITE: u64 = 1
+priv const SYS_YIELD: u64 = 3
+priv const SYS_UPTIME: u64 = 4
+priv const SYS_OPEN: u64 = 5
+priv const SYS_CLOSE: u64 = 6
+priv const SYS_MMAP: u64 = 7
+priv const SYS_MUNMAP: u64 = 8
+priv const SYS_BRK: u64 = 9
+priv const SYS_GETCWD: u64 = 10
+priv const SYS_CHDIR: u64 = 11
+priv const SYS_READDIR: u64 = 12
+priv const SYS_MKDIR: u64 = 13
+priv const SYS_UNLINK: u64 = 14
+priv const SYS_LANG: u64 = 15
+priv const SYS_STYLE: u64 = 16
+priv const SYS_TERM: u64 = 17
+priv const SYS_SET_LANG: u64 = 18
+priv const SYS_REBOOT: u64 = 19
+priv const SYS_KEYS: u64 = 20
+priv const SYS_BUILD: u64 = 21
+priv const SYS_INFO: u64 = 22
+priv const SYS_DRIVE: u64 = 23
+priv const SYS_RMDIR: u64 = 24
+priv const SYS_SPAWN: u64 = 26
+priv const SYS_WAIT: u64 = 27
+priv const SYS_CAP_DROP: u64 = 29
+priv const SYS_CAP_GET: u64 = 30
+priv const SYS_EDIT: u64 = 32
+priv const SYS_LSEEK: u64 = 33
+priv const SYS_PROGRESS: u64 = 34
+priv const SYS_MMAP_FILE: u64 = 35
+priv const SYS_MAP_FILL: u64 = 36
+priv const SYS_ARGS: u64 = 37
+priv const SYS_PROMPT: u64 = 38
+priv const SYS_BUSY: u64 = 39
+priv const SYS_CANCEL: u64 = 40
+priv const SYS_SAVELOG: u64 = 41
+priv const SYS_RESERVE: u64 = 42
+priv const SYS_AVAIL: u64 = 43
+priv const SYS_THEME: u64 = 44
+priv const SYS_PAGER: u64 = 45
+
+pub const CAP_SYS_BOOT: u64 = 1
+
+pub const INFO_DRIVES: u64 = 0
+pub const INFO_MEM: u64 = 1
+pub const INFO_CPU: u64 = 2
+
+pub const LANG_EN: u64 = 0
+pub const LANG_UK: u64 = 1
+
+/// A directory entry: name length, kind, size, then the name.
+pub const DIRENT_HEADER: u64 = 16
+
+pub const O_RDONLY: u64 = 0
+pub const O_WRONLY: u64 = 1
+pub const O_RDWR: u64 = 2
+pub const O_CREAT: u64 = 0x40
+pub const O_TRUNC: u64 = 0x200
+pub const O_STREAM: u64 = 0x400
+
+pub const PROT_READ: u64 = 1
+pub const PROT_WRITE: u64 = 2
+
+pub fn write(fd: u64, bytes: [u8]) -> i64 needs { Sys } {
+    Sys.out(SYS_WRITE, fd, bytes)
+}
+
+pub fn read(fd: u64, mut bytes: [u8]) -> i64 needs { Sys } {
+    Sys.into(SYS_READ, fd, mut bytes)
+}
+
+pub fn yield_now() needs { Sys } {
+    let _ = Sys.plain(SYS_YIELD, 0, 0, 0, 0)
+}
+
+pub fn uptime_ms() -> u64 needs { Sys } {
+    Sys.plain(SYS_UPTIME, 0, 0, 0, 0).to_u64()
+}
+
+pub fn available_bytes() -> u64 needs { Sys } {
+    Sys.plain(SYS_AVAIL, 0, 0, 0, 0).to_u64()
+}
+
+pub fn open(path: str, flags: u64) -> i64 needs { Sys } {
+    Sys.path(SYS_OPEN, std.bytes.of_str(path), flags)
+}
+
+pub fn close(fd: u64) -> i64 needs { Sys } {
+    Sys.plain(SYS_CLOSE, fd, 0, 0, 0)
+}
+
+pub fn mmap(hint: u64, len: u64, prot: u64) -> i64 needs { Sys } {
+    Sys.plain(SYS_MMAP, hint, len, prot, 0)
+}
+
+pub fn munmap(at: u64, len: u64) -> i64 needs { Sys } {
+    Sys.plain(SYS_MUNMAP, at, len, 0, 0)
+}
+
+pub fn mmap_file(fd: u64, offset: u64, len: u64) -> i64 needs { Sys } {
+    Sys.plain(SYS_MMAP_FILE, fd, offset, len, 0)
+}
+
+pub fn map_fill(fd: u64, offset: u64, at: u64, len: u64) -> i64 needs { Sys } {
+    Sys.plain(SYS_MAP_FILL, fd, offset, at, len)
+}
+
+pub fn brk(at: u64) -> i64 needs { Sys } {
+    Sys.plain(SYS_BRK, at, 0, 0, 0)
+}
+
+pub fn getcwd(mut buffer: [u8]) -> i64 needs { Sys } {
+    Sys.into_first(SYS_GETCWD, mut buffer)
+}
+
+pub fn chdir(path: str) -> i64 needs { Sys } {
+    Sys.path(SYS_CHDIR, std.bytes.of_str(path), 0)
+}
+
+pub fn readdir(fd: u64, mut buffer: [u8]) -> i64 needs { Sys } {
+    Sys.into(SYS_READDIR, fd, mut buffer)
+}
+
+pub fn mkdir(path: str) -> i64 needs { Sys } {
+    Sys.path(SYS_MKDIR, std.bytes.of_str(path), 0)
+}
+
+pub fn unlink(path: str) -> i64 needs { Sys } {
+    Sys.path(SYS_UNLINK, std.bytes.of_str(path), 0)
+}
+
+pub fn rmdir(path: str) -> i64 needs { Sys } {
+    Sys.path(SYS_RMDIR, std.bytes.of_str(path), 0)
+}
+
+pub fn info(op: u64, mut buffer: [u8]) -> i64 needs { Sys } {
+    Sys.into(SYS_INFO, op, mut buffer)
+}
+
+pub fn drive(id: u8, partition: Option<u32>, mut buffer: [u8]) -> i64 needs { Sys } {
+    let part = match partition {
+        .Some(number) => number.to_u64()
+        .None => u64.MAX
+    }
+    Sys.into_last(SYS_DRIVE, id.to_u64(), part, mut buffer)
+}
+
+pub fn set_style(style: common.style.Style) needs { Sys } {
+    let _ = Sys.plain(SYS_STYLE, style.tag(), 0, 0, 0)
+}
+
+pub fn term_columns() -> u64 needs { Sys } {
+    Sys.plain(SYS_TERM, 0, 0, 0, 0).to_u64()
+}
+
+pub fn clear_screen() needs { Sys } {
+    let _ = Sys.plain(SYS_TERM, 1, 0, 0, 0)
+}
+
+pub fn ram_indicator(value: u64) -> i64 needs { Sys } {
+    Sys.plain(SYS_TERM, 2, value, 0, 0)
+}
+
+pub fn set_lang(language: u64) needs { Sys } {
+    let _ = Sys.plain(SYS_SET_LANG, language, 0, 0, 0)
+}
+
+pub fn theme_get() -> i64 needs { Sys } {
+    Sys.plain(SYS_THEME, 0, 0, 0, 0)
+}
+
+pub fn theme_set(kind: u64) -> i64 needs { Sys } {
+    Sys.plain(SYS_THEME, 1, kind, 0, 0)
+}
+
+pub fn reboot(mode: u64) -> i64 needs { Sys } {
+    Sys.plain(SYS_REBOOT, mode, 0, 0, 0)
+}
+
+pub fn keys(mode: u64, layout: u64) -> i64 needs { Sys } {
+    Sys.plain(SYS_KEYS, mode, layout, 0, 0)
+}
+
+pub fn build_info(mut buffer: [u8]) -> i64 needs { Sys } {
+    Sys.into_first(SYS_BUILD, mut buffer)
+}
+
+pub fn spawn(path: str, args: str) -> i64 needs { Sys } {
+    Sys.pair(SYS_SPAWN, std.bytes.of_str(path), std.bytes.of_str(args))
+}
+
+pub fn wait(pid: u64) -> i64 needs { Sys } {
+    Sys.plain(SYS_WAIT, pid, 0, 0, 0)
+}
+
+pub fn args(mut buffer: [u8]) -> i64 needs { Sys } {
+    Sys.into_first(SYS_ARGS, mut buffer)
+}
+
+pub fn set_prompt(prompt: str, hint: str) needs { Sys } {
+    let _ = Sys.pair(SYS_PROMPT, std.bytes.of_str(prompt), std.bytes.of_str(hint))
+}
+
+pub fn set_busy(busy: bool) needs { Sys } {
+    let _ = Sys.plain(SYS_BUSY, rs.bool_u64(busy), 0, 0, 0)
+}
+
+pub fn cancel() -> u64 needs { Sys } {
+    Sys.plain(SYS_CANCEL, 0, 0, 0, 0).to_u64()
+}
+
+pub fn edit(path: str) -> i64 needs { Sys } {
+    Sys.path(SYS_EDIT, std.bytes.of_str(path), 0)
+}
+
+pub fn pager(path: str) -> i64 needs { Sys } {
+    Sys.path(SYS_PAGER, std.bytes.of_str(path), 0)
+}
+
+pub fn cap_get() -> u64 needs { Sys } {
+    Sys.plain(SYS_CAP_GET, 0, 0, 0, 0).to_u64()
+}
+
+pub fn cap_drop(mask: u64) -> i64 needs { Sys } {
+    Sys.plain(SYS_CAP_DROP, mask, 0, 0, 0)
+}
+
+pub fn seek_start(fd: u64, offset: u64) -> i64 needs { Sys } {
+    Sys.plain(SYS_LSEEK, fd, offset, 0, 0)
+}
+
+pub fn seek_end(fd: u64) -> i64 needs { Sys } {
+    Sys.plain(SYS_LSEEK, fd, 0, 2, 0)
+}
+
+pub fn progress(done: u64, total: u64, kind: u64) needs { Sys } {
+    let _ = Sys.plain(SYS_PROGRESS, done, total, kind, 0)
+}
+
+pub fn progress_wait(kind: u64) needs { Sys } {
+    let _ = Sys.plain(SYS_PROGRESS, 0, u64.MAX, kind, 0)
+}
+
+pub fn progress_end(kind: u64) needs { Sys } {
+    let _ = Sys.plain(SYS_PROGRESS, 0, 0, kind, 0)
+}
+
+pub fn savelog() -> i64 needs { Sys } {
+    Sys.plain(SYS_SAVELOG, 0, 0, 0, 0)
+}
+
+pub fn reserve(fd: u64, size: u64) -> i64 needs { Sys } {
+    Sys.plain(SYS_RESERVE, fd, size, 0, 0)
+}
+
+pub fn poke(at: u64, value: u8) needs { Sys } {
+    Sys.poke(at, value)
+}
+
+pub fn heap_left() -> u64 needs { Sys } {
+    Sys.heap_left()
+}
+
+pub fn build_stamp() -> str needs { Sys } {
+    let buffer: Vec<u8> = Vec.filled(64, 0u8)
+    let count = Sys.stamp(mut buffer)
+    (text_in(buffer, count.to_i64()) ?? "?").trim()
+}
+
+pub fn print(text: str) needs { Sys } {
+    let _ = write(1, std.bytes.of_str(text))
+}
+
+pub fn println(text: str) needs { Sys } {
+    print("${text}\n")
+}
+
+pub fn lang() -> common.i18n.Lang needs { Sys } {
+    if Sys.plain(SYS_LANG, 0, 0, 0, 0).to_u64() == LANG_UK {
+        common.i18n.Lang.Uk
+    } else {
+        common.i18n.Lang.En
+    }
+}
+
+/// The bytes a call put into `buffer`, as text. `.None` when it failed or left something that is
+/// not text.
+pub fn text_in(buffer: [u8], count: i64) -> Option<str> {
+    if count < 0 {
+        return .None
+    }
+    rs.from_utf8(buffer[..std.num.min(count.to_u64(), buffer.len())]).ok()
+}
+
+pub fn current_dir() -> Result<str, i64> needs { Sys } {
+    let buffer: Vec<u8> = Vec.filled(1024, 0u8)
+    let count = getcwd(mut buffer)
+    if count < 0 {
+        return .Err(count)
+    }
+    .Ok(text_in(buffer, count) ?? "")
+}
+
+/// Waits for a line on standard input. `.None`: there will be no more.
+pub fn read_line(mut buffer: [u8]) -> Option<str> needs { Sys } {
+    loop {
+        let count = read(0, mut buffer)
+        if count > 0 {
+            return .Some(trim_line(text_in(buffer, count) ?? ""))
+        }
+        if count < 0 {
+            return .None
+        }
+        yield_now()
+    }
+}
+
+pub fn trim_line(text: str) -> str {
+    rs.str_trim_matches_by(text, { ch => ch == '\r' || ch == '\n' || ch == ' ' || ch == '\t' })
+}

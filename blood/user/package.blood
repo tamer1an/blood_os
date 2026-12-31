@@ -1,0 +1,9 @@
+Package {
+    name: "user"
+    version: "1.1.0"
+    deps: [Dep { name: "rs" }, Dep { name: "common" }, Dep { name: "lm" }]
+    ffi: Ffi {
+        symbols: ["sys_*", "mem_poke", "rt_heap_left", "rt_stamp", "chat_on_image",
+            "hello_main", "session_main", "init_main", "shell_main", "chat_main", "chat_session"]
+    }
+}

@@ -4,9 +4,12 @@ import sys
 import time
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+import test_model as tiny_model
 from vm import Machine
 
 OUT = Path(sys.argv[1])
+PROGRAMS = ["hello", "session", "chat"]
 FATAL = ["[rt] halted", "blood trap", "PANIC:", "unhandled CPU exception", "smoke test FAILED"]
 
 
@@ -34,6 +37,9 @@ def disk(name: str, megabytes: int = 64, boot: bool = True, kind: str = "fat") -
     if boot:
         run("mmd", "-i", path, "::/EFI", "::/EFI/BOOT")
         run("mcopy", "-i", path, OUT / "BOOTX64.EFI", "::/EFI/BOOT/BOOTX64.EFI")
+        run("mmd", "-i", path, "::/APPS")
+        for name in PROGRAMS:
+            run("mcopy", "-i", path, OUT / "user" / f"{name}.elf", f"::/APPS/{name.upper()}.MXE")
     return path
 
 
@@ -90,6 +96,76 @@ def test_ata():
 def test_usb_storage():
     path = disk("usb")
     files_survive("usb", ["-device", "qemu-xhci,id=xhci", *drive(path, "d0"), "-device", "usb-storage,bus=xhci.0,drive=d0"], path)
+
+
+def test_programs():
+    """Programs from disk, and the shell commands that use more than one call."""
+    path = disk("programs")
+    model = path.with_suffix(".gguf")
+    model.write_bytes(tiny_model.build())
+    run("mcopy", "-i", path, model, "::/tiny.gguf")
+    with Machine(OUT, "programs", [*drive(path, "d0"), "-device", "nvme,serial=A,drive=d0"]) as m:
+        m.wait("USER: prompt")
+        time.sleep(0.5)
+        command(m, "hello", 1)
+        m.shot("hello")
+        command(m, "clear")
+        command(m, "run session")
+        command(m, "some words")
+        command(m, "exit")
+        command(m, 'write "two words.txt" "kept text"')
+        command(m, 'cp "two words.txt" target.txt')
+        command(m, 'write target.txt other')
+        command(m, 'cp "two words.txt" target.txt')
+        m.shot("overwrite")
+        command(m, "n")
+        command(m, "cp target.txt apps/../TARGET.TXT -y")
+        m.shot("copies")
+        for line in ["lang uk", "theme classic", "info", "lang en", "theme hud", "about", "cp none.txt x.txt",
+                     "rmdir apps", "drive 9", "uptime", "ram on", "nonsense"]:
+            command(m, line)
+        m.shot("answers")
+        command(m, "gguf tiny.gguf")
+        command(m, "gguf tiny.gguf scan", 1.5)
+        command(m, "gguf note.txt")
+        command(m, "model tiny.gguf", 1.5)
+        m.shot("model")
+        healthy(m)
+        command(m, "shutdown", 0)
+        m.process.wait(20)
+    run("fsck.vfat", "-n", path)
+    listing = run("mdir", "-b", "-/", "-i", path)
+    assert "HELLO_DIR" in listing, listing
+    assert run("mtype", "-i", path, "::/USER.TXT") == "mind os file io\n"
+    assert run("mtype", "-i", path, "::/two words.txt") == "kept text\n"
+    assert run("mtype", "-i", path, "::/target.txt") == "other\n"
+
+
+def test_chat():
+    """Two turns with a generated model; the log says what was made."""
+    path = disk("chat")
+    model = path.with_suffix(".gguf")
+    model.write_bytes(tiny_model.build())
+    run("mcopy", "-i", path, model, "::/tiny.gguf")
+    with Machine(OUT, "chat", [*drive(path, "d0"), "-device", "nvme,serial=A,drive=d0"]) as m:
+        m.wait("USER: prompt")
+        time.sleep(0.5)
+        command(m, "chat")
+        command(m, "tiny --temp x")
+        command(m, "chat note.txt", 1)
+        command(m, "chat tiny -v -i --bench -n 12 -l chat.log", 2)
+        m.shot("ready")
+        command(m, "Hi", 2)
+        command(m, "And", 2)
+        m.shot("turns")
+        command(m, "exit", 1)
+        m.shot("left")
+        healthy(m)
+        command(m, "shutdown", 0)
+        m.process.wait(20)
+    log = run("mtype", "-i", path, "::/chat.log")
+    assert log.startswith("MINDOS CHAT LOG\napp: chat 0.1.11\n"), log
+    assert log.count("--- turn ---") == 2 and log.count("generated: 12 tokens") == 2, log
 
 
 def test_usb_input():

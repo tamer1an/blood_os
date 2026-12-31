@@ -1,6 +1,6 @@
 namespace lm.model.forward
 
-pub fn run(image: [u8], net: lm.model.Net, mut st: lm.model.State, token: u32) -> Result<(), lm.model.error.ModelError> {
+pub fn run(image: [u8], net: lm.model.Net, mut st: lm.model.State, token: u32, stop: () -> bool) -> Result<(), lm.model.error.ModelError> {
     let config = net.config
     if st.position >= st.capacity {
         return .Err(lm.model.error.ModelError.Capacity(st.capacity))
@@ -18,10 +18,9 @@ pub fn run(image: [u8], net: lm.model.Net, mut st: lm.model.State, token: u32) -
             value *= config.embedding_scale
         }
     }
-    let abort = st.abort
     for index in 0..net.layers.len() {
         let layer_ = net.layers[index]
-        if lm.model.cancelled(abort) {
+        if stop() {
             return .Err(lm.model.error.ModelError.Cancelled)
         }
         lm.model.rope.rms_norm(st.x, layer_.attn_norm, config.rms_epsilon, mut st.norm)

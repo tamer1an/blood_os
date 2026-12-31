@@ -190,3 +190,41 @@ test "corrupted volumes never trap" {
         assert mounted > 300 / 4
     }
 }
+
+test "reads a file in pieces from any offset" {
+    provide { hw.Hw } {
+        let disk = image()
+        // 2, 3, 4, then 9, 10, then 6: runs of three, two and one cluster.
+        let chain: [u32; 6] = [2, 3, 4, 9, 10, 6]
+        let size: u64 = 5 * 512 + 100
+        let root: [u8; 512] = [0u8; 512]
+        put_root_entry(mut root, 0, short_entry(b"PIECES  BIN", 0x20, 2, size.to_u32()))
+        disk.put(ROOT_LBA.to_u64() * 512, root)
+        let expected: Vec<u8> = Vec.new()
+        for i in 0..chain.len() {
+            let cluster: Vec<u8> = Vec.filled(512, 0u8)
+            for at in 0..512 {
+                cluster[at] = ((i * 512 + at) % 251).to_u8()
+            }
+            disk.put((ROOT_LBA + 1 + chain[i] - 2).to_u64() * 512, cluster)
+            rs.extend(mut expected, cluster)
+            set_fat16(mut disk, chain[i], if i + 1 < chain.len() { chain[i + 1].to_u16() } else { 0xFFFF })
+        }
+        let fs = rs.unwrap_ok(os.fs.fat.FatFs.open_at(disk, 0, TOTAL_SECTORS))
+        let entry = os.fs.entry.FsEntry.new("PIECES.BIN", "PIECES.BIN", false, size, os.fs.entry.file_node(2))
+        let offsets: [u64; 9] = [0, 1, 511, 512, 1500, 1536, 2047, 2560, size - 1]
+        for offset in offsets {
+            let reader = rs.unwrap_ok(os.fs.fat.fs.open(mut fs, disk, entry))
+            let got: Vec<u8> = Vec.new()
+            let piece: Vec<u8> = Vec.filled(300, 0u8)
+            loop {
+                let count = rs.unwrap_ok(reader.read_at(disk, offset + got.len(), mut piece))
+                if count == 0 {
+                    break
+                }
+                rs.extend(mut got, piece[..count])
+            }
+            assert std.slice.eq(got, expected[offset..size])
+        }
+    }
+}

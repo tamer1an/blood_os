@@ -96,7 +96,6 @@ pub struct State {
     pub prepared: lm.quant.prepared.PreparedInput
     pub capacity: u64
     pub position: u64
-    pub abort: Option<fn() -> bool>
 }
 
 pub struct Model {
@@ -104,12 +103,13 @@ pub struct Model {
     pub state: State
 }
 
-pub fn Model.forward(mut this: Model, image: [u8], token: u32) -> Result<(), lm.model.error.ModelError> {
-    lm.model.forward.run(image, this.net, mut this.state, token)
+/// `stop` is asked before every layer; its yes ends the work with `Cancelled`.
+pub fn Model.forward(mut this: Model, image: [u8], token: u32, stop: () -> bool) -> Result<(), lm.model.error.ModelError> {
+    lm.model.forward.run(image, this.net, mut this.state, token, stop)
 }
 
-pub fn Model.forward_batch(mut this: Model, image: [u8], tokens: [u32]) -> Result<(), lm.model.error.ModelError> {
-    lm.model.batch.run(image, this.net, mut this.state, tokens)
+pub fn Model.forward_batch(mut this: Model, image: [u8], tokens: [u32], stop: () -> bool) -> Result<(), lm.model.error.ModelError> {
+    lm.model.batch.run(image, this.net, mut this.state, tokens, stop)
 }
 
 pub fn Model.logits(this: Model, image: [u8], mut out: [f32]) -> Result<(), lm.model.error.ModelError> {
@@ -175,13 +175,8 @@ pub fn Model.with_weights(image: [u8], config: lm.model.config.Config, move weig
         prepared: lm.quant.prepared.PreparedInput.default(),
         capacity,
         position: 0,
-        abort: .None,
     }
     .Ok(Model { net: Net { config, weights, layers, embedding, output, output_norm }, state })
-}
-
-pub fn Model.set_abort_hook(mut this: Model, hook: Option<fn() -> bool>) {
-    this.state.abort = hook
 }
 
 pub fn Model.config(this: Model) -> lm.model.config.Config {
@@ -218,10 +213,3 @@ priv fn build_rope(
     }
 }
 
-
-pub fn cancelled(hook: Option<fn() -> bool>) -> bool {
-    match hook {
-        .Some(stop) => stop()
-        .None => false
-    }
-}

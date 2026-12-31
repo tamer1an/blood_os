@@ -46,7 +46,7 @@ pub fn Scratch.new(config: lm.model.config.Config, tokens: u64) -> Option<Scratc
 }
 
 
-pub fn run(image: [u8], net: lm.model.Net, mut st: lm.model.State, tokens: [u32]) -> Result<(), lm.model.error.ModelError> {
+pub fn run(image: [u8], net: lm.model.Net, mut st: lm.model.State, tokens: [u32], stop: () -> bool) -> Result<(), lm.model.error.ModelError> {
     if tokens.is_empty() {
         return .Ok(())
     }
@@ -58,7 +58,7 @@ pub fn run(image: [u8], net: lm.model.Net, mut st: lm.model.State, tokens: [u32]
             return .Err(lm.model.error.ModelError.Shape("token ${token}"))
         }
     }
-    if lm.model.cancelled(st.abort) {
+    if stop() {
         return .Err(lm.model.error.ModelError.Cancelled)
     }
     let scratch: Scratch = Scratch.new(net.config, std.num.min(tokens.len(), BATCH_TOKENS)).ok_or(move lm.model.error.ModelError.Memory)?
@@ -68,7 +68,7 @@ pub fn run(image: [u8], net: lm.model.Net, mut st: lm.model.State, tokens: [u32]
     while !rest.is_empty() {
         let take = std.num.min(rest.len(), BATCH_TOKENS)
         let (chunk, remaining) = rs.split_at(rest, take)
-        run_chunk(image, net, mut st, chunk, base, mut scratch)?
+        run_chunk(image, net, mut st, chunk, base, mut scratch, stop)?
         base += take
         last = take
         rest = remaining
@@ -83,7 +83,7 @@ pub fn run(image: [u8], net: lm.model.Net, mut st: lm.model.State, tokens: [u32]
     .Ok(())
 }
 
-priv fn run_chunk(image: [u8], net: lm.model.Net, mut st: lm.model.State, tokens: [u32], base: u64, mut scratch: Scratch) -> Result<(), lm.model.error.ModelError> {
+priv fn run_chunk(image: [u8], net: lm.model.Net, mut st: lm.model.State, tokens: [u32], base: u64, mut scratch: Scratch, stop: () -> bool) -> Result<(), lm.model.error.ModelError> {
     let config = net.config
     let hidden = config.hidden
     let head_dim = config.head_dim
@@ -92,7 +92,6 @@ priv fn run_chunk(image: [u8], net: lm.model.Net, mut st: lm.model.State, tokens
     let feed_forward = config.feed_forward
     let count = tokens.len()
     let weights: view lm.tensor.Weights = net.weights
-    let abort = st.abort
     let embedding: view lm.tensor.Tensor = weights.get(net.embedding).map_err({ move e => lm.model.error.ModelError.from_TensorError(move e) })?
     for index in 0..tokens.len() {
         let token = tokens[index]
@@ -105,7 +104,7 @@ priv fn run_chunk(image: [u8], net: lm.model.Net, mut st: lm.model.State, tokens
     }
     for layer_index in 0..net.layers.len() {
         let layer_ = net.layers[layer_index]
-        if lm.model.cancelled(abort) {
+        if stop() {
             return .Err(lm.model.error.ModelError.Cancelled)
         }
         norm_rows(scratch.x, layer_.attn_norm, config.rms_epsilon, count, hidden, mut scratch.norm)

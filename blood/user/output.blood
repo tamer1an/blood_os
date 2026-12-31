@@ -1,0 +1,22 @@
+namespace user.output
+
+pub fn line(style: common.style.Style, text: str) needs { user.sys.Sys } {
+    user.sys.set_style(style)
+    user.sys.println(text)
+}
+
+pub fn message(style: common.style.Style, msg: common.i18n.Msg, lang: common.i18n.Lang) needs { user.sys.Sys } {
+    line(style, common.i18n.text(msg, lang))
+}
+
+pub fn prefixed(style: common.style.Style, prefix: common.i18n.Msg, suffix: str, lang: common.i18n.Lang) needs { user.sys.Sys } {
+    line(style, "${common.i18n.text(prefix, lang)}${suffix}")
+}
+
+pub fn error(context: str, code: i64, lang: common.i18n.Lang) needs { user.sys.Sys } {
+    line(common.style.Style.Error, "${context}: ${common.errno.text_for(code, lang)} (${code})")
+}
+
+pub fn status(prefix: common.i18n.Msg, code: i64, lang: common.i18n.Lang) needs { user.sys.Sys } {
+    line(common.style.Style.Muted, "${common.i18n.text(prefix, lang)} 0x${rs.hex(code.to_u64(), 0)}")
+}

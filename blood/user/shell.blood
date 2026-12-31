@@ -1,0 +1,120 @@
+// The command line: one line in, one command done. `init` is the same without a greeting.
+namespace user.shell
+
+priv const LINE_LIMIT: u64 = 256
+
+priv fn print_help(lang: common.i18n.Lang) needs { user.sys.Sys } {
+    user.output.message(common.style.Style.Title, common.i18n.Msg.HelpShellTitle, lang)
+    let width = common.command.usage_width(common.command.Target.Shell) + common.command.HELP_GAP
+    let entries = common.command.help_entries(common.command.Target.Shell)
+    for group in common.command.HELP_GROUPS {
+        let started = false
+        for entry in entries {
+            if common.command.group_of(entry.command) != group {
+                continue
+            }
+            if !started {
+                started = true
+                user.output.message(common.style.Style.Title, group.title(), lang)
+                user.output.line(common.style.Style.Muted, "  ${std.text.repeat("-", width)}")
+            }
+            user.output.line(common.style.Style.Muted, "  ${rs.pad_right(entry.usage, width)}- ${common.i18n.text(entry.description, lang)}")
+        }
+    }
+}
+
+/// Does what a line says. False when it says to leave.
+priv fn execute(line: str, mut lang: common.i18n.Lang, app: str, version: str) -> bool needs { user.sys.Sys } {
+    let (name, rest) = common.command.split_command(line)
+    let .Some(command) = common.command.Command.parse(name) else {
+        // Not a command: perhaps a program.
+        if user.shell.launch.launch(name, "") < 0 {
+            user.output.message(common.style.Style.Error, common.i18n.Msg.UnknownCommand, lang)
+        }
+        return true
+    }
+    if !common.command.allowed(command, common.command.Target.Shell) {
+        user.output.message(common.style.Style.Error, common.i18n.Msg.UnknownCommand, lang)
+        return true
+    }
+    match command {
+        .Help => print_help(lang)
+        .Exit => return false
+        .Ls => user.shell.listing.ls(rest, lang)
+        .Cd => user.shell.commands.cd(rest, lang)
+        .Pwd => user.shell.commands.pwd(lang)
+        .Cat => user.shell.commands.cat(rest, lang)
+        .Copy => user.shell.copy.copy(rest, lang)
+        .Move => user.shell.copy.move_file(rest, lang)
+        .Write => user.shell.commands.write(rest, lang)
+        .Rm => user.shell.commands.rm(rest, lang)
+        .Mkdir => user.shell.commands.mkdir(rest, lang)
+        .Rmdir => user.shell.commands.rmdir(rest, lang)
+        .Echo => user.output.line(common.style.Style.Text, rest)
+        .Run => user.shell.launch.run(rest, lang)
+        .Edit => user.shell.commands.edit(rest, lang)
+        .Gguf => user.shell.model.gguf(rest, lang)
+        .Model => user.shell.model.model(rest, lang)
+        .Chat => user.shell.launch.chat(rest, lang)
+        .Ram => user.shell.commands.ram(rest, lang)
+        .Drives => user.shell.commands.report("drives", user.sys.INFO_DRIVES, lang)
+        .Drive => user.shell.commands.drive(rest, lang)
+        .Mem => user.shell.commands.report("mem", user.sys.INFO_MEM, lang)
+        .Cpu => user.shell.commands.report("cpu", user.sys.INFO_CPU, lang)
+        .Savelog => user.shell.commands.savelog(lang)
+        .Uptime => user.shell.commands.uptime(lang)
+        .Lang => user.shell.commands.set_language(rest, mut lang)
+        .Theme => user.shell.system.theme(rest, lang)
+        .Info => user.shell.system.info(lang, app, version)
+        .About => user.shell.system.about(lang, app, version)
+        .Keys => user.shell.system.keys(rest, lang)
+        .Reboot => user.shell.system.reboot(rest, lang)
+        .Shutdown => user.shell.system.shutdown(rest, lang)
+        .Clear => user.sys.clear_screen()
+        _ => user.output.message(common.style.Style.Error, common.i18n.Msg.UnknownCommand, lang)
+    }
+    true
+}
+
+pub fn run(welcome: bool, app: str, version: str) needs { user.sys.Sys } {
+    let lang = user.sys.lang()
+    if welcome {
+        user.output.message(common.style.Style.Hint, common.i18n.Msg.ShellWelcome, lang)
+    }
+    let buffer: Vec<u8> = Vec.filled(LINE_LIMIT, 0u8)
+    loop {
+        user.sys.set_prompt("mind> ", "")
+        let .Some(line) = user.sys.read_line(mut buffer) else {
+            user.output.message(common.style.Style.Error, common.i18n.Msg.ShellInputFailed, lang)
+            break
+        }
+        if line.is_empty() {
+            continue
+        }
+        if !execute(line, mut lang, app, version) {
+            break
+        }
+        let (name, _) = common.command.split_command(line)
+        if common.command.Command.parse(name) != .Some(common.command.Command.Clear) {
+            user.sys.print("\n")
+        }
+    }
+    user.output.message(common.style.Style.Hint, common.i18n.Msg.SessionEnded, lang)
+    user.sys.set_prompt("", "")
+}
+
+@export("init_main")
+pub fn init_main() -> u64 {
+    provide { user.sys.Sys } {
+        run(false, "init", user.versions.INIT)
+    }
+    0
+}
+
+@export("shell_main")
+pub fn shell_main() -> u64 {
+    provide { user.sys.Sys } {
+        run(true, "shell", user.versions.SHELL)
+    }
+    0
+}

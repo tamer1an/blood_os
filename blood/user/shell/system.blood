@@ -1,0 +1,114 @@
+// About the system: versions, theme, keyboard, restart.
+namespace user.shell.system
+
+/// The kernel's version and the moment it was built.
+priv fn build() -> (str, str) needs { user.sys.Sys } {
+    let buffer: Vec<u8> = Vec.filled(128, 0u8)
+    let count = user.sys.build_info(mut buffer)
+    let text = user.sys.text_in(buffer, count) ?? ""
+    rs.str_split_once(text, "\n") ?? ("?", "?")
+}
+
+pub fn info(lang: common.i18n.Lang, app: str, version: str) needs { user.sys.Sys } {
+    let (kernel, stamp) = build()
+    user.output.prefixed(common.style.Style.Success, common.i18n.Msg.InfoTitlePrefix, kernel, lang)
+    user.output.prefixed(common.style.Style.Text, common.i18n.Msg.InfoBuildPrefix, stamp, lang)
+    user.output.prefixed(common.style.Style.Text, common.i18n.Msg.InfoAppPrefix, common.version.label(app, version, user.sys.build_stamp()), lang)
+    user.output.message(common.style.Style.Text, common.i18n.Msg.InfoArch, lang)
+    user.output.message(common.style.Style.Text, common.i18n.Msg.InfoStorage, lang)
+    user.output.message(common.style.Style.Text, common.i18n.Msg.InfoInput, lang)
+    user.output.message(common.style.Style.Text, common.i18n.Msg.InfoLicense, lang)
+}
+
+pub fn about(lang: common.i18n.Lang, app: str, version: str) needs { user.sys.Sys } {
+    user.output.message(common.style.Style.Success, common.i18n.Msg.AboutTagline, lang)
+    user.output.message(common.style.Style.Text, common.i18n.Msg.AboutCopyright, lang)
+    user.output.message(common.style.Style.Text, common.i18n.Msg.AboutLicense, lang)
+    user.output.message(common.style.Style.Text, common.i18n.Msg.AboutWarranty, lang)
+    user.output.message(common.style.Style.Muted, common.i18n.Msg.AboutLicenseFile, lang)
+    user.output.message(common.style.Style.Accent, common.i18n.Msg.AboutThanksHeader, lang)
+    for credit in common.credits.THANKS {
+        user.output.line(common.style.Style.Text, "  ${credit.name(lang)} - ${credit.role(lang)}")
+    }
+    user.output.prefixed(common.style.Style.Accent, common.i18n.Msg.AboutSourcePrefix, "https://github.com/AndriiDiakun/mind_os", lang)
+    let (_, stamp) = build()
+    user.output.prefixed(common.style.Style.Text, common.i18n.Msg.AboutBuildPrefix, stamp, lang)
+    user.output.prefixed(common.style.Style.Text, common.i18n.Msg.AboutAppPrefix, common.version.label(app, version, user.sys.build_stamp()), lang)
+}
+
+pub fn theme(rest: str, lang: common.i18n.Lang) needs { user.sys.Sys } {
+    if rest.trim().is_empty() {
+        let id = std.num.max(user.sys.theme_get(), 0).to_u64()
+        let current = common.theme.ThemeKind.from_id(id) ?? common.theme.ThemeKind.Hud
+        user.output.prefixed(common.style.Style.Text, common.i18n.Msg.ThemeNowPrefix, current.name(), lang)
+        return
+    }
+    let .Some(kind) = common.theme.ThemeKind.parse(rest) else {
+        user.output.message(common.style.Style.Error, common.i18n.Msg.BadTheme, lang)
+        return
+    }
+    let result = user.sys.theme_set(kind.id())
+    if result < 0 {
+        user.output.error("theme", result, lang)
+        return
+    }
+    user.output.prefixed(common.style.Style.Success, common.i18n.Msg.ThemeNowPrefix, kind.name(), lang)
+}
+
+priv fn layout_label(id: u64) -> str {
+    if id == 1 { "UK" } else { "EN" }
+}
+
+/// Which layout a name means.
+pub fn layout_named(name: str) -> Option<u64> {
+    let known: [(str, u64); 6] = [("eng", 0), ("en", 0), ("english", 0), ("uk", 1), ("ua", 1), ("ukrainian", 1)]
+    for (alias, id) in known {
+        if rs.str_eq_ignore_ascii_case(name, alias) {
+            return .Some(id)
+        }
+    }
+    .None
+}
+
+pub fn keys(rest: str, lang: common.i18n.Lang) needs { user.sys.Sys } {
+    let name = rest.trim()
+    if name.is_empty() {
+        let current = std.num.max(user.sys.keys(0, 0), 0).to_u64()
+        user.output.prefixed(common.style.Style.Accent, common.i18n.Msg.KeysNowPrefix, layout_label(current), lang)
+        return
+    }
+    let .Some(layout) = layout_named(name) else {
+        user.output.message(common.style.Style.Error, common.i18n.Msg.BadKeys, lang)
+        return
+    }
+    let _ = user.sys.keys(1, layout)
+    user.output.prefixed(common.style.Style.Success, common.i18n.Msg.KeysNowPrefix, layout_label(layout), lang)
+}
+
+/// Asks for a restart; it only returns when the kernel would not.
+priv fn leave(command: str, message: common.i18n.Msg, mode: u64, lang: common.i18n.Lang) needs { user.sys.Sys } {
+    user.output.message(common.style.Style.Error, message, lang)
+    let result = user.sys.reboot(mode)
+    if result < 0 {
+        user.output.error(command, result, lang)
+    }
+}
+
+pub fn reboot(rest: str, lang: common.i18n.Lang) needs { user.sys.Sys } {
+    let argument = rest.trim()
+    if argument.is_empty() {
+        leave("reboot", common.i18n.Msg.RebootMsg, 0, lang)
+    } else if rs.str_eq_ignore_ascii_case(argument, "recovery") {
+        leave("reboot", common.i18n.Msg.RebootRecoveryMsg, 1, lang)
+    } else {
+        user.output.message(common.style.Style.Error, common.i18n.Msg.UsageReboot, lang)
+    }
+}
+
+pub fn shutdown(rest: str, lang: common.i18n.Lang) needs { user.sys.Sys } {
+    if !rest.trim().is_empty() {
+        user.output.message(common.style.Style.Error, common.i18n.Msg.UsageShutdown, lang)
+        return
+    }
+    leave("shutdown", common.i18n.Msg.ShutdownMsg, 2, lang)
+}

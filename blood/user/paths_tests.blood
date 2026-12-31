@@ -1,0 +1,52 @@
+namespace user.paths
+
+test "one file under two spellings" {
+    let cwd = "C:\\Docs"
+    assert same_file("a.txt", "A.TXT", cwd)
+    assert same_file("a.txt", ".\\a.txt", cwd)
+    assert same_file("a.txt", "c:/docs/a.txt", cwd)
+    assert same_file("a.txt", "\\Docs\\a.txt", cwd)
+    assert same_file("a.txt", "sub\\..\\a.txt", cwd)
+    assert same_file("a.txt", "..\\Docs\\a.txt", cwd)
+    assert same_file("a.txt", "..\\..\\..\\Docs\\a.txt", cwd)
+    assert !same_file("a.txt", "b.txt", cwd)
+    assert !same_file("a.txt", "D:\\Docs\\a.txt", cwd)
+    assert !same_file("a.txt", "..\\a.txt", cwd)
+}
+
+test "paths at the root of a drive" {
+    assert canonical("a.txt", "C:\\") == "C:\\A.TXT"
+    assert canonical("..", "C:\\") == "C:"
+    assert canonical("\\", "C:\\Docs") == "C:"
+}
+
+test "the name a copy gets" {
+    assert source_name("C:\\Docs\\a.txt") == .Some("a.txt")
+    assert source_name("C:a.txt") == .Some("a.txt")
+    assert source_name("Docs/") == .Some("Docs")
+    assert source_name("\\") == .None
+    assert join("C:", "a") == "C:a"
+    assert join("C:\\", "a") == "C:\\a"
+    assert join("Docs", "a") == "Docs\\a"
+}
+
+test "extensions" {
+    assert has_extension("a.mxe")
+    assert !has_extension("dir.d\\a")
+    assert !has_extension("chat")
+}
+
+test "the force flag stands alone at the end" {
+    let (rest, force) = strip_force("b.txt -y ")
+    assert rest == "b.txt" && force
+    let (rest, force) = strip_force("b.txt --yes")
+    assert rest == "b.txt" && force
+    let (rest, force) = strip_force("b-y")
+    assert rest == "b-y" && !force
+}
+
+test "one pair of quotes comes off" {
+    assert unquote("\"a b\"") == "a b"
+    assert unquote("\"") == "\""
+    assert unquote("a b") == "a b"
+}

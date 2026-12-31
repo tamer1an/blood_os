@@ -1,0 +1,124 @@
+// What a model file says about itself: gguf and model.
+namespace user.shell.model
+
+pub fn gguf(rest: str, lang: common.i18n.Lang) needs { user.sys.Sys } {
+    let parts = rs.str_split_whitespace(rest)
+    let scan = parts.len() == 2 && rs.str_eq_ignore_ascii_case(parts[1], "scan")
+    if parts.len() != 1 && !scan {
+        user.output.message(common.style.Style.Error, common.i18n.Msg.UsageGguf, lang)
+        return
+    }
+    if scan {
+        scan_file(parts[0], lang)
+    } else {
+        describe(parts[0], lang)
+    }
+}
+
+priv fn header_failed(command: str, move error: user.files.HeaderError, lang: common.i18n.Lang) needs { user.sys.Sys } {
+    match error {
+        user.files.HeaderError.File(code) => user.output.error(command, code, lang)
+        user.files.HeaderError.Gguf(why) => {
+            user.output.line(common.style.Style.Error, "${common.i18n.text(common.i18n.Msg.GgufInvalid, lang)} ${why}")
+        }
+    }
+}
+
+priv fn describe(path: str, lang: common.i18n.Lang) needs { user.sys.Sys } {
+    match user.files.open_header(path) {
+        .Ok(gguf) => {
+            user.output.prefixed(common.style.Style.Title, common.i18n.Msg.GgufTitle, " ${path}", lang)
+            for line in common.lm_.summary_lines(lang, common.lm_.summary_of(gguf)) {
+                user.output.line(common.style.Style.Text, line)
+            }
+        }
+        .Err(error) => header_failed("gguf", move error, lang)
+    }
+}
+
+priv fn scan_file(path: str, lang: common.i18n.Lang) needs { user.sys.Sys } {
+    match user.files.open(path) {
+        .Err(code) => user.output.error("gguf", code, lang)
+        .Ok(file) => {
+            let result = common.lm_.scan_source(
+                file.len,
+                { at, mut out => user.files.read_at(file, at, mut out) },
+                { => user.sys.uptime_ms() },
+                { done, total => user.sys.progress(done, total, common.progress.SCAN) },
+            )
+            user.sys.progress_end(common.progress.SCAN)
+            let _ = user.sys.close(file.fd)
+            match result {
+                .Ok(scan) => {
+                    user.output.prefixed(common.style.Style.Title, common.i18n.Msg.GgufTitle, " ${path}", lang)
+                    for line in common.lm_.scan_lines(lang, scan) {
+                        user.output.line(common.style.Style.Text, line)
+                    }
+                }
+                .Err(_) => user.output.message(common.style.Style.Error, common.i18n.Msg.ErrRead, lang)
+            }
+        }
+    }
+}
+
+pub fn model(rest: str, lang: common.i18n.Lang) needs { user.sys.Sys } {
+    let path = rest.trim()
+    if path.is_empty() {
+        user.output.message(common.style.Style.Error, common.i18n.Msg.UsageModel, lang)
+        return
+    }
+    user.sys.progress_wait(common.progress.LOAD)
+    let opened = user.files.open_header(path)
+    match opened {
+        .Err(error) => {
+            user.sys.progress_end(common.progress.LOAD)
+            header_failed("model", move error, lang)
+        }
+        .Ok(gguf) => {
+            let lines = model_lines(gguf, lang)
+            user.sys.progress_end(common.progress.LOAD)
+            match lines {
+                .Ok(lines) => {
+                    user.output.prefixed(common.style.Style.Title, common.i18n.Msg.ModelTitle, " ${path}", lang)
+                    for line in lines {
+                        user.output.line(common.style.Style.Text, line)
+                    }
+                }
+                .Err(why) => {
+                    user.output.line(common.style.Style.Error, "${common.i18n.text(common.i18n.Msg.ModelUnsupported, lang)} ${why}")
+                }
+            }
+        }
+    }
+}
+
+/// Everything `model` prints, or why the model cannot be used.
+pub fn model_lines<S: lm.source.TensorSource>(gguf: lm.gguf.Gguf<S>, lang: common.i18n.Lang) -> Result<Vec<str>, str> {
+    let config = lm.model.config.Config.from_gguf(gguf).map_err({ move error => "${error}" })?
+    let tokenizer = lm.tokenizer.Tokenizer.from_gguf(gguf).map_err({ move error => "${error}" })?
+    let architecture = gguf.find_str("general.architecture") ?? "?"
+    let lines: Vec<str> = Vec.new()
+    lines.push("${common.i18n.text(common.i18n.Msg.ModelArchitecture, lang)}: ${architecture}")
+    lines.push(pair(common.i18n.Msg.ModelLayers, config.layers, common.i18n.Msg.ModelHidden, config.hidden, lang))
+    lines.push(pair(common.i18n.Msg.ModelFeedForward, config.feed_forward, common.i18n.Msg.ModelHeadDim, config.head_dim, lang))
+    lines.push(pair(common.i18n.Msg.ModelHeads, config.heads, common.i18n.Msg.ModelKvHeads, config.heads_kv, lang))
+    if gguf.find_u64("${architecture}.context_length") is .Some(context) {
+        lines.push(pair(common.i18n.Msg.ModelVocab, config.vocab, common.i18n.Msg.ModelContext, context, lang))
+    } else {
+        lines.push("${common.i18n.text(common.i18n.Msg.ModelVocab, lang)}: ${config.vocab}")
+    }
+    let counts = pair(common.i18n.Msg.ModelTokenizer, tokenizer.token_count(), common.i18n.Msg.ModelMerges, tokenizer.merge_count(), lang)
+    lines.push("${counts}, ${common.i18n.text(common.i18n.Msg.ModelSpecials, lang)}: ${tokenizer.special_count()}")
+    let samples: [str; 2] = ["Hello", "Привіт"]
+    for sample in samples {
+        let ids = tokenizer.encode_to_vec(sample)
+        let shown: Vec<str> = ["${id}" for id in ids]
+        lines.push("${common.i18n.text(common.i18n.Msg.ModelSample, lang)}: \"${sample}\": ${rs.join(shown, ", ")}")
+        lines.push("${common.i18n.text(common.i18n.Msg.ModelDecoded, lang)}: \"${tokenizer.decode(ids)}\"")
+    }
+    .Ok(lines)
+}
+
+priv fn pair(first: common.i18n.Msg, one: u64, second: common.i18n.Msg, two: u64, lang: common.i18n.Lang) -> str {
+    "${common.i18n.text(first, lang)}: ${one}, ${common.i18n.text(second, lang)}: ${two}"
+}

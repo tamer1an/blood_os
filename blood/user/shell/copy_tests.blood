@@ -1,0 +1,21 @@
+namespace user.shell.copy
+
+test "a quick copy says nothing about time" {
+    assert timing_lines(1 << 30, Timing { total_ms: 1999, ..Timing.default() }, common.i18n.Lang.En).is_empty()
+    assert timing_lines(0, Timing { total_ms: 9000, ..Timing.default() }, common.i18n.Lang.En).is_empty()
+}
+
+test "a slow copy names its speed" {
+    let lines = timing_lines(3 << 20, Timing { total_ms: 2000, ..Timing.default() }, common.i18n.Lang.En)
+    assert lines.len() == 1
+    assert lines[0].contains("(1.5 MB/s)")
+    assert lines[0].contains("3 MB")
+}
+
+test "a very slow copy names its stages" {
+    let timing = Timing { total_ms: 10_000, open_ms: 100, prepare_ms: 1_250, read_ms: 4_000, write_ms: 4_650 }
+    let lines = timing_lines(1 << 20, timing, common.i18n.Lang.En)
+    assert lines.len() == 2
+    assert lines[0].contains("(102 KB/s)")
+    assert lines[1].contains(" 0.1 s, ") && lines[1].contains(" 1.2 s, ") && lines[1].ends_with(" 4.6 s")
+}

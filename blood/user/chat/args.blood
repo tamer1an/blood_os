@@ -1,0 +1,141 @@
+// The words after `chat`.
+namespace user.chat.args
+
+/// What the user asked for; `.None` leaves the choice to the model.
+@derive(Default)
+pub struct Args {
+    pub model: str
+    pub verbose: bool
+    pub max_tokens: Option<u64>
+    pub ctx: Option<u64>
+    pub thinking: bool
+    pub ids: bool
+    pub log: Option<str>
+    pub temperature: Option<f32>
+    pub top_p: Option<f32>
+    pub top_k: Option<u64>
+    pub seed: Option<u64>
+    pub repeat_penalty: Option<f32>
+    pub repeat_last_n: Option<u64>
+    pub bench: bool
+}
+
+@derive(Eq, Show)
+pub enum ArgError {
+    BadOption { flag: str, value: Option<str> }
+    BenchConflict
+}
+
+/// The options that take a value, under the name messages use.
+priv fn value_flag(token: str) -> Option<str> {
+    match token {
+        "-n" | "--max-tokens" => .Some("--max-tokens")
+        "-c" | "--ctx" => .Some("--ctx")
+        "--temp" | "--top-p" | "--top-k" | "--seed" | "--repeat-penalty" | "--repeat-last-n" => .Some(token.clone())
+        _ => .None
+    }
+}
+
+pub fn parse(raw: str) -> Result<Args, ArgError> {
+    let (rest, log) = common.chat_log.extract_log_option(raw)
+    let tokens = rs.str_split_whitespace(rest)
+    let args = Args.default()
+    args.log = log
+    let index: u64 = 0
+    while index < tokens.len() {
+        let token = tokens[index].clone()
+        index += 1
+        if value_flag(token) is .Some(flag) {
+            if index == tokens.len() {
+                return .Err(ArgError.BadOption { flag, value: .None })
+            }
+            let value = tokens[index].clone()
+            index += 1
+            if !args.set(flag, value) {
+                return .Err(ArgError.BadOption { flag, value: .Some(value) })
+            }
+            continue
+        }
+        match token {
+            "-v" => { args.verbose = true }
+            "--think" => { args.thinking = true }
+            "-i" | "--ids" => { args.ids = true }
+            "--bench" => { args.bench = true }
+            _ => {
+                if !args.model.is_empty() {
+                    args.model.push(" ")
+                }
+                args.model.push(token)
+            }
+        }
+    }
+    if args.bench && args.changes_sampling() {
+        return .Err(ArgError.BenchConflict)
+    }
+    .Ok(args)
+}
+
+/// False when the value does not fit the option.
+priv fn Args.set(mut this: Args, flag: str, value: str) -> bool {
+    match flag {
+        "--max-tokens" => {
+            this.max_tokens = rs.parse_u64(value).ok()
+            this.max_tokens.is_some()
+        }
+        "--ctx" => {
+            this.ctx = rs.parse_u64(value).ok()
+            this.ctx.is_some()
+        }
+        "--seed" => {
+            this.seed = rs.parse_u64(value).ok()
+            this.seed.is_some()
+        }
+        "--repeat-last-n" => {
+            this.repeat_last_n = rs.parse_u64(value).ok()
+            this.repeat_last_n.is_some()
+        }
+        "--top-k" => {
+            this.top_k = rs.parse_u64(value).ok()
+            rs.some_and(this.top_k, { k => k > 0 })
+        }
+        "--temp" => {
+            this.temperature = finite(value)
+            rs.some_and(this.temperature, { t => t >= 0.0 })
+        }
+        "--top-p" => {
+            this.top_p = finite(value)
+            rs.some_and(this.top_p, { p => p > 0.0 && p <= 1.0 })
+        }
+        _ => {
+            this.repeat_penalty = finite(value)
+            rs.some_and(this.repeat_penalty, { p => p > 0.0 })
+        }
+    }
+}
+
+priv fn finite(text: str) -> Option<f32> {
+    let value = (try std.num.parse_f32(text)).ok()?
+    rs.then_some(value.is_finite(), value)
+}
+
+priv fn Args.changes_sampling(this: Args) -> bool {
+    this.temperature.is_some() || this.top_p.is_some() || this.top_k.is_some() || this.seed.is_some() || this.repeat_penalty.is_some() || this.repeat_last_n.is_some()
+}
+
+/// The sampling to use and its name in the log.
+pub fn Args.sampling(this: Args, format: lm.chat.ChatFormat, size_label: Option<str>) -> (lm.sampling.SamplingProfile, str) {
+    if this.bench {
+        return (lm.sampling.SamplingProfile.bench(), "bench")
+    }
+    let profile = format.sampling_profile(this.thinking, size_label)
+    if !this.changes_sampling() {
+        return (profile, format.sampling_name())
+    }
+    profile.temperature = this.temperature ?? profile.temperature
+    profile.top_p = this.top_p ?? profile.top_p
+    profile.top_k = if this.top_k is .Some(k) { Option<u64>.Some(k) } else { profile.top_k }
+    profile.seed = this.seed ?? profile.seed
+    profile.repeat_penalty = this.repeat_penalty ?? profile.repeat_penalty
+    profile.repeat_last_n = this.repeat_last_n ?? profile.repeat_last_n
+    (profile, "custom")
+}

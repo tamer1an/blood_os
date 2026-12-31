@@ -1,0 +1,60 @@
+// Text that arrives in pieces, broken into lines that fit the screen.
+namespace user.chat.stream
+
+pub struct Stream {
+    pub width: u64
+    pub column: u64
+    pub indent: u64
+    /// The last character ended a line; the next one starts at the indent.
+    pub fresh: bool
+}
+
+pub fn Stream.new(columns: u64) -> Stream {
+    Stream { width: std.num.max(columns, user.chat.AI_INDENT + 16), column: 0, indent: 0, fresh: false }
+}
+
+/// The text goes on at `column`; new lines begin at `indent`.
+pub fn Stream.start(mut this: Stream, column: u64, indent: u64) {
+    this.column = column
+    this.indent = indent
+    this.fresh = false
+}
+
+/// What to print for the next piece. Characters the font lacks are replaced.
+pub fn Stream.push(mut this: Stream, text: str) -> str {
+    let out: str = ""
+    for ch in rs.str_chars(text) {
+        if common.display.fallback(ch) is .Some(replacement) {
+            for mapped in rs.str_chars(replacement) {
+                this.glyph(mut out, mapped)
+            }
+        } else {
+            this.glyph(mut out, ch)
+        }
+    }
+    out
+}
+
+priv fn Stream.glyph(mut this: Stream, mut out: str, ch: u32) {
+    if ch == '\n' {
+        out.push("\n")
+        this.fresh = true
+        this.column = 0
+        return
+    }
+    if this.fresh {
+        out.push(std.text.repeat(" ", this.indent))
+        this.column = this.indent
+        this.fresh = false
+    }
+    if this.column >= this.width {
+        out.push("\n")
+        out.push(std.text.repeat(" ", this.indent))
+        this.column = this.indent
+        if ch == ' ' {
+            return
+        }
+    }
+    out.push_scalar(ch)
+    this.column += 1
+}

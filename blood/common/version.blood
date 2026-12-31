@@ -1,9 +1,7 @@
 namespace common.version
 
-/// Set by the build (see blood/Makefile).
-pub const BUILD_STAMP: str = "unknown"
-
-pub fn label(app: str, version: str) -> str {
-    "${app} ${version} (${BUILD_STAMP})"
+/// `stamp` names the commit and the moment of the build.
+pub fn label(app: str, version: str, stamp: str) -> str {
+    "${app} ${version} (${stamp})"
 }
 

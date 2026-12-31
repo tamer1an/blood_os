@@ -1,0 +1,114 @@
+// Whole files and the headers of model files, read through the kernel.
+namespace user.files
+
+priv const FIRST_READ: u64 = 1024 * 1024
+
+/// The header is read into memory; the largest known tokenizers take about 20 MiB.
+priv const HEAD_LIMIT: u64 = 128 * 1024 * 1024
+
+@derive(Copy)
+pub struct Opened {
+    pub fd: u64
+    pub len: u64
+}
+
+pub fn open(path: str) -> Result<Opened, i64> needs { user.sys.Sys } {
+    let fd = user.sys.open(path, user.sys.O_RDONLY)
+    if fd < 0 {
+        return .Err(fd)
+    }
+    let len = user.sys.seek_end(fd.to_u64())
+    if len < 0 {
+        let _ = user.sys.close(fd.to_u64())
+        return .Err(len)
+    }
+    .Ok(Opened { fd: fd.to_u64(), len: len.to_u64() })
+}
+
+pub fn size(path: str) -> Result<u64, i64> needs { user.sys.Sys } {
+    let file = open(path)?
+    let _ = user.sys.close(file.fd)
+    .Ok(file.len)
+}
+
+pub fn exists(path: str) -> bool needs { user.sys.Sys } {
+    let fd = user.sys.open(path, user.sys.O_RDONLY)
+    if fd < 0 {
+        return false
+    }
+    let _ = user.sys.close(fd.to_u64())
+    true
+}
+
+pub fn is_directory(path: str) -> bool needs { user.sys.Sys } {
+    if path.len() == 2 && path.ends_with(":") {
+        return true
+    }
+    let fd = user.sys.open(path, user.sys.O_RDONLY)
+    if fd < 0 {
+        return false
+    }
+    let scratch: Vec<u8> = Vec.filled(1024, 0u8)
+    let result = user.sys.readdir(fd.to_u64(), mut scratch)
+    let _ = user.sys.close(fd.to_u64())
+    result >= 0
+}
+
+pub fn read_at(file: Opened, offset: u64, mut buffer: [u8]) -> Result<(), lm.source.SourceError> needs { user.sys.Sys } {
+    if offset > file.len || buffer.len() > file.len - offset {
+        return .Err(lm.source.SourceError.OutOfBounds)
+    }
+    if user.sys.seek_start(file.fd, offset) < 0 {
+        return .Err(lm.source.SourceError.Io)
+    }
+    let done: u64 = 0
+    while done < buffer.len() {
+        let count = user.sys.read(file.fd, mut buffer[done..])
+        if count <= 0 {
+            return .Err(lm.source.SourceError.Io)
+        }
+        done += count.to_u64()
+    }
+    .Ok(())
+}
+
+pub fn write_all(fd: u64, bytes: [u8]) -> bool needs { user.sys.Sys } {
+    let done: u64 = 0
+    while done < bytes.len() {
+        let count = user.sys.write(fd, bytes[done..])
+        if count <= 0 {
+            return false
+        }
+        done += count.to_u64()
+    }
+    true
+}
+
+pub enum HeaderError {
+    File(i64)
+    Gguf(lm.gguf.GgufError)
+}
+
+/// Reads as much of a model file as its header takes. Everything before the tensor data can then
+/// be asked of the result.
+pub fn open_header(path: str) -> Result<lm.gguf.Gguf<lm.source.Head>, HeaderError> needs { user.sys.Sys } {
+    let file = open(path).map_err({ move code => HeaderError.File(code) })?
+    let result = read_header(file)
+    let _ = user.sys.close(file.fd)
+    result.map_err({ move error => HeaderError.Gguf(move error) })
+}
+
+priv fn read_header(file: Opened) -> Result<lm.gguf.Gguf<lm.source.Head>, lm.gguf.GgufError> needs { user.sys.Sys } {
+    let most = std.num.min(file.len, HEAD_LIMIT)
+    let size = std.num.min(most, FIRST_READ)
+    loop {
+        let bytes: Vec<u8> = Vec.filled(size, 0u8)
+        read_at(file, 0, mut bytes).map_err({ move _ => lm.gguf.GgufError.Source })?
+        let result = lm.gguf.Gguf.open(lm.source.Head { bytes, len: file.len })
+        // The header goes on behind what was read.
+        if !(result is .Err(lm.gguf.GgufError.Source)) || size >= most {
+            return result
+        }
+        size = std.num.min(most, size * 4)
+    }
+}

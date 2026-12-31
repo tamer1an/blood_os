@@ -1,0 +1,65 @@
+// The contents of a directory.
+namespace user.shell.listing
+
+priv const ENTRY_LIMIT: u64 = 1024
+
+/// All entries of an open directory, up to a limit.
+priv fn collect(fd: u64) -> Result<Vec<common.listing.Item>, i64> needs { user.sys.Sys } {
+    let record: Vec<u8> = Vec.filled(1024, 0u8)
+    let items: Vec<common.listing.Item> = Vec.new()
+    while items.len() < ENTRY_LIMIT {
+        let count = user.sys.readdir(fd, mut record)
+        if count < 0 {
+            return .Err(count)
+        }
+        if parse(record, count.to_u64()) is .Some(item) {
+            items.push(move item)
+        } else {
+            break
+        }
+    }
+    .Ok(items)
+}
+
+/// One record of `SYS_READDIR`. `.None` at the end and for a record that does not hold what it says.
+pub fn parse(record: [u8], length: u64) -> Option<common.listing.Item> {
+    if length < user.sys.DIRENT_HEADER || length > record.len() {
+        return .None
+    }
+    let name_len = std.bytes.load_u32_le(record, 0).to_u64()
+    if name_len > length - user.sys.DIRENT_HEADER {
+        return .None
+    }
+    let name = rs.from_utf8(record[user.sys.DIRENT_HEADER..user.sys.DIRENT_HEADER + name_len]).ok() ?? "?"
+    .Some(common.listing.Item { name, is_dir: record[4] != 0, size: std.bytes.load_u64_le(record, 8) })
+}
+
+pub fn ls(rest: str, lang: common.i18n.Lang) needs { user.sys.Sys } {
+    let target: str = if rest.is_empty() { "." } else { rest.clone() }
+    let fd = user.sys.open(target, user.sys.O_RDONLY)
+    if fd < 0 {
+        user.output.error("ls", fd, lang)
+        return
+    }
+    let shown: str = if target == "." { user.sys.current_dir().ok() ?? "." } else { target.clone() }
+    user.output.prefixed(common.style.Style.Title, common.i18n.Msg.DirTitlePrefix, shown, lang)
+    let collected = collect(fd.to_u64())
+    let _ = user.sys.close(fd.to_u64())
+    match collected {
+        .Err(code) => user.output.error("ls", code, lang)
+        .Ok(items) => {
+            if items.is_empty() {
+                user.output.message(common.style.Style.Hint, common.i18n.Msg.EmptyDir, lang)
+                return
+            }
+            let all: [common.listing.Item] = items
+            common.listing.layout_rows(all, user.sys.term_columns(), { text, kind =>
+                let style = match kind {
+                    common.listing.RowKind.Dir => common.style.Style.Dir
+                    common.listing.RowKind.File => common.style.Style.Text
+                }
+                user.output.line(style, text)
+            })
+        }
+    }
+}

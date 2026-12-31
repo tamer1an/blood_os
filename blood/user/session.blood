@@ -1,0 +1,25 @@
+// Repeats what is typed until the word exit.
+namespace user.session
+
+priv fn run() needs { user.sys.Sys } {
+    user.sys.println(common.version.label("session", user.versions.SESSION, user.sys.build_stamp()))
+    user.sys.println("user session ready")
+    user.sys.println("type text and press Enter to echo it")
+    user.sys.println("type exit or press Esc to stop")
+    let buffer: Vec<u8> = Vec.filled(256, 0u8)
+    while user.sys.read_line(mut buffer) is .Some(line) {
+        user.sys.println("echo: ${line}")
+        if rs.str_eq_ignore_ascii_case(line, "exit") {
+            break
+        }
+    }
+    user.sys.println("user session closed")
+}
+
+@export("session_main")
+pub fn session_main() -> u64 {
+    provide { user.sys.Sys } {
+        run()
+    }
+    0
+}

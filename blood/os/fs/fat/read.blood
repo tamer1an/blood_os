@@ -102,26 +102,36 @@ pub fn FatReader.fill(mut this: FatReader, drive: os.drivers.block.BlockDevice) 
     if !this.fs.valid_cluster(this.cur_cluster) {
         return .Err(os.fs.error.FsError.Corrupt)
     }
-    let in_cluster = this.fs.sectors_per_cluster.saturating_sub(this.sector_in_cluster)
-    let by_bytes = std.num.min(rs.div_ceil_u64(this.bytes_left, 512), std.u32.MAX.to_u64()).to_u32()
-    let count = std.num.min(std.num.min(in_cluster, by_bytes), READAHEAD_SECTORS)
+    let wanted = std.num.min(rs.div_ceil_u64(this.bytes_left, 512), READAHEAD_SECTORS.to_u64()).to_u32()
+    let lba: u32 = (try this.fs.cluster_to_lba(this.cur_cluster)?.checked_add(this.sector_in_cluster)).ok().ok_or(os.fs.error.FsError.Corrupt)?
+    let count: u32 = 0
+    // Clusters that lie one after another on the disk come in one read.
+    loop {
+        let take = std.num.min(this.fs.sectors_per_cluster.saturating_sub(this.sector_in_cluster), wanted - count)
+        count += take
+        this.sector_in_cluster += take
+        if this.sector_in_cluster < this.fs.sectors_per_cluster {
+            break
+        }
+        this.sector_in_cluster = 0
+        let .Some(next) = this.next_cached(drive, this.cur_cluster)? else {
+            this.finished = true
+            break
+        }
+        let follows = next == this.cur_cluster + 1
+        this.cur_cluster = next
+        if !follows || count >= wanted {
+            break
+        }
+    }
     if count == 0 {
         this.finished = true
         return .Ok(())
     }
-    let lba: u32 = (try this.fs.cluster_to_lba(this.cur_cluster)?.checked_add(this.sector_in_cluster)).ok().ok_or(os.fs.error.FsError.Corrupt)?
     rs.resize(mut this.cache, count.to_u64() * 512, 0)
     drive.read_sectors(lba, count, mut this.cache)?
     this.cache_offset = this.byte_in_sector.to_u64()
     this.byte_in_sector = 0
-    this.sector_in_cluster += count
-    if this.sector_in_cluster >= this.fs.sectors_per_cluster {
-        this.sector_in_cluster = 0
-        match this.next_cached(drive, this.cur_cluster)? {
-            .Some(next) => { this.cur_cluster = next }
-            .None => { this.finished = true }
-        }
-    }
     .Ok(())
 }
 

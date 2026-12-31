@@ -1,0 +1,172 @@
+// The commands that need no more than a call or two.
+namespace user.shell.commands
+
+priv const REPORT_SIZE: u64 = 16 * 1024
+
+pub fn cd(rest: str, lang: common.i18n.Lang) needs { user.sys.Sys } {
+    let result = user.sys.chdir(if rest.is_empty() { "\\" } else { rest.clone() })
+    if result < 0 {
+        user.output.error("cd", result, lang)
+        return
+    }
+    match user.sys.current_dir() {
+        .Ok(path) => user.output.line(common.style.Style.Dir, path)
+        .Err(code) => user.output.error("cd", code, lang)
+    }
+}
+
+pub fn pwd(lang: common.i18n.Lang) needs { user.sys.Sys } {
+    match user.sys.current_dir() {
+        .Ok(path) => user.output.prefixed(common.style.Style.Dir, common.i18n.Msg.CurrentPathPrefix, path, lang)
+        .Err(code) => user.output.error("pwd", code, lang)
+    }
+}
+
+/// Shows an error if there was one. True when there was none.
+priv fn check(command: str, result: i64, lang: common.i18n.Lang) -> bool needs { user.sys.Sys } {
+    if result < 0 {
+        user.output.error(command, result, lang)
+        return false
+    }
+    true
+}
+
+/// True when the command got its argument; says how to use it otherwise.
+priv fn given(argument: str, usage: common.i18n.Msg, lang: common.i18n.Lang) -> bool needs { user.sys.Sys } {
+    if argument.is_empty() {
+        user.output.message(common.style.Style.Error, usage, lang)
+        return false
+    }
+    true
+}
+
+pub fn cat(rest: str, lang: common.i18n.Lang) needs { user.sys.Sys } {
+    if given(rest, common.i18n.Msg.UsageCat, lang) {
+        let _ = check("cat", user.sys.pager(rest), lang)
+    }
+}
+
+pub fn edit(rest: str, lang: common.i18n.Lang) needs { user.sys.Sys } {
+    let target = rest.trim()
+    if given(target, common.i18n.Msg.UsageEdit, lang) {
+        let _ = check("edit", user.sys.edit(target), lang)
+    }
+}
+
+pub fn savelog(lang: common.i18n.Lang) needs { user.sys.Sys } {
+    if check("savelog", user.sys.savelog(), lang) {
+        user.output.message(common.style.Style.Success, common.i18n.Msg.BootLogSaved, lang)
+    }
+}
+
+pub fn ram(rest: str, lang: common.i18n.Lang) needs { user.sys.Sys } {
+    let value: u64 = match rest.trim() {
+        "" | "toggle" => 2
+        "on" => 1
+        "off" => 0
+        _ => {
+            user.output.message(common.style.Style.Error, common.i18n.Msg.UsageRam, lang)
+            return
+        }
+    }
+    let result = user.sys.ram_indicator(value)
+    if check("ram", result, lang) {
+        user.output.message(common.style.Style.Success, if result == 1 { common.i18n.Msg.RamOn } else { common.i18n.Msg.RamOff }, lang)
+    }
+}
+
+pub fn write(rest: str, lang: common.i18n.Lang) needs { user.sys.Sys } {
+    let (name, body) = common.command.split_quoted(rest)
+    if !given(name, common.i18n.Msg.UsageWrite, lang) {
+        return
+    }
+    let fd = user.sys.open(name, user.sys.O_WRONLY | user.sys.O_CREAT | user.sys.O_TRUNC)
+    if !check("write", fd, lang) {
+        return
+    }
+    let written = user.files.write_all(fd.to_u64(), rs.bytes_of("${user.paths.unquote(body)}\n"))
+    let closed = user.sys.close(fd.to_u64())
+    let result = if closed < 0 { closed } else if written { 0i64 } else { -(common.errno.EIO.to_i64()) }
+    if check("write", result, lang) {
+        user.output.prefixed(common.style.Style.Success, common.i18n.Msg.WriteOkPrefix, name, lang)
+    }
+}
+
+pub fn mkdir(rest: str, lang: common.i18n.Lang) needs { user.sys.Sys } {
+    if given(rest, common.i18n.Msg.UsageMkdir, lang) && check("mkdir", user.sys.mkdir(rest), lang) {
+        user.output.prefixed(common.style.Style.Success, common.i18n.Msg.MkdirOkPrefix, rest, lang)
+    }
+}
+
+pub fn rm(rest: str, lang: common.i18n.Lang) needs { user.sys.Sys } {
+    if given(rest, common.i18n.Msg.UsageRm, lang) && check("rm", user.sys.unlink(rest), lang) {
+        user.output.prefixed(common.style.Style.Success, common.i18n.Msg.RmOkPrefix, rest, lang)
+    }
+}
+
+pub fn rmdir(rest: str, lang: common.i18n.Lang) needs { user.sys.Sys } {
+    let target = rest.trim()
+    if given(target, common.i18n.Msg.UsageRmdir, lang) && check("rmdir", user.sys.rmdir(target), lang) {
+        user.output.prefixed(common.style.Style.Success, common.i18n.Msg.RmdirOkPrefix, target, lang)
+    }
+}
+
+/// Shows the styled lines the kernel put into the buffer.
+priv fn show_report(command: str, buffer: [u8], count: i64, lang: common.i18n.Lang) needs { user.sys.Sys } {
+    if !check(command, count, lang) {
+        return
+    }
+    let decoder = common.report.Decoder.new(buffer[..std.num.min(count.to_u64(), buffer.len())])
+    while decoder.next() is .Some((style, text)) {
+        user.output.line(style, text)
+    }
+}
+
+pub fn report(command: str, op: u64, lang: common.i18n.Lang) needs { user.sys.Sys } {
+    let buffer: Vec<u8> = Vec.filled(REPORT_SIZE, 0u8)
+    let count = user.sys.info(op, mut buffer)
+    show_report(command, buffer, count, lang)
+}
+
+pub fn drive(rest: str, lang: common.i18n.Lang) needs { user.sys.Sys } {
+    let parts = rs.str_split_whitespace(rest)
+    if parts.is_empty() || parts.len() > 2 {
+        user.output.message(common.style.Style.Error, common.i18n.Msg.UsageDrive, lang)
+        return
+    }
+    let .Some(id) = common.command.parse_drive_id(parts[0]) else {
+        user.output.message(common.style.Style.Error, common.i18n.Msg.BadDriveNumber, lang)
+        return
+    }
+    let partition: Option<u32> = .None
+    if parts.len() == 2 {
+        partition = rs.parse_u32(parts[1]).ok()
+        if partition.is_none() {
+            user.output.message(common.style.Style.Error, common.i18n.Msg.BadPartitionNumber, lang)
+            return
+        }
+    }
+    let buffer: Vec<u8> = Vec.filled(REPORT_SIZE, 0u8)
+    let count = user.sys.drive(id, partition, mut buffer)
+    show_report("drive", buffer, count, lang)
+}
+
+pub fn uptime(lang: common.i18n.Lang) needs { user.sys.Sys } {
+    let text = user.shell.copy.uptime_text(user.sys.uptime_ms() / 1000, lang)
+    user.output.prefixed(common.style.Style.Dir, common.i18n.Msg.UptimePrefix, text, lang)
+}
+
+pub fn set_language(rest: str, mut lang: common.i18n.Lang) needs { user.sys.Sys } {
+    let argument = rest.trim()
+    if rs.str_eq_ignore_ascii_case(argument, "en") {
+        user.sys.set_lang(user.sys.LANG_EN)
+        lang = common.i18n.Lang.En
+    } else if rs.str_eq_ignore_ascii_case(argument, "uk") {
+        user.sys.set_lang(user.sys.LANG_UK)
+        lang = common.i18n.Lang.Uk
+    } else if !argument.is_empty() {
+        user.output.message(common.style.Style.Error, common.i18n.Msg.BadLang, lang)
+        return
+    }
+    user.output.message(common.style.Style.Success, common.i18n.Msg.LangNow, lang)
+}

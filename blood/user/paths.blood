@@ -1,0 +1,97 @@
+// What can be said about a path without asking the kernel.
+namespace user.paths
+
+priv fn is_separator(ch: u32) -> bool {
+    ch == '\\' || ch == '/'
+}
+
+pub fn has_extension(path: str) -> bool {
+    let name = match rs.str_rfind_by(path, is_separator) {
+        .Some(at) => path[at + 1..].clone()
+        .None => path.clone()
+    }
+    name.contains(".")
+}
+
+/// The name a copy of `source` gets inside a directory.
+pub fn source_name(source: str) -> Option<str> {
+    let trimmed = source.clone()
+    while trimmed.ends_with("\\") || trimmed.ends_with("/") {
+        trimmed = trimmed[..trimmed.len() - 1].clone()
+    }
+    let name = match rs.str_rfind_by(trimmed, { ch => is_separator(ch) || ch == ':' }) {
+        .Some(at) => trimmed[at + 1..].clone()
+        .None => trimmed
+    }
+    rs.then_some(!name.is_empty(), move name)
+}
+
+pub fn join(directory: str, name: str) -> str {
+    let path = directory.clone()
+    if !path.ends_with("\\") && !path.ends_with("/") && !path.ends_with(":") {
+        path.push("\\")
+    }
+    path.push(name)
+    path
+}
+
+/// The full path in capitals, without `.` and `..`: equal for two spellings of one file.
+pub fn canonical(path: str, cwd: str) -> str {
+    let drive = path.len() >= 2 && path.byte(1) == ':'
+    let rooted = path.starts_with("\\") || path.starts_with("/")
+    let full: str = if drive {
+        path.clone()
+    } else if rooted {
+        // On the current drive, from its root.
+        "${if cwd.len() >= 2 && cwd.byte(1) == ':' { cwd[..2].clone() } else { "" }}${path}"
+    } else {
+        "${cwd}\\${path}"
+    }
+    let parts: Vec<str> = Vec.new()
+    for part in rs.str_split_by(full, is_separator) {
+        if part == ".." {
+            // The drive itself has no parent.
+            if parts.len() > 1 {
+                let _ = (try parts.pop()).ok()
+            }
+        } else if part != "." && !part.is_empty() {
+            parts.push(capitals(part))
+        }
+    }
+    rs.join(parts, "\\")
+}
+
+priv fn capitals(text: str) -> str {
+    let out: str = ""
+    for ch in rs.str_chars(text) {
+        out.push_scalar(rs.char_to_ascii_uppercase(ch))
+    }
+    out
+}
+
+pub fn same_file(first: str, second: str, cwd: str) -> bool {
+    rs.str_eq_ignore_ascii_case(first, second) || canonical(first, cwd) == canonical(second, cwd)
+}
+
+/// Takes `-y` or `--yes` off the end of a line.
+pub fn strip_force(rest: str) -> (str, bool) {
+    let text = rest.trim_end()
+    let flags: [str; 2] = ["--yes", "-y"]
+    for flag in flags {
+        if rs.str_strip_suffix(text, flag) is .Some(head) {
+            if head.ends_with(" ") || head.ends_with("\t") {
+                return (head.trim_end().clone(), true)
+            }
+        }
+    }
+    (text.clone(), false)
+}
+
+/// The text without one pair of quotes around it.
+pub fn unquote(text: str) -> str {
+    if text.len() >= 2 && text.starts_with("\"") && text.ends_with("\"") {
+        text[1..text.len() - 1].clone()
+    } else {
+        text.clone()
+    }
+}

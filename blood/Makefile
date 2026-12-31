@@ -4,7 +4,13 @@ OUT := $(ROOT)/target/blood
 CC := clang-19 --target=x86_64-unknown-windows
 CFLAGS := -O2 -ffreestanding -fno-builtin -fno-stack-protector -mno-red-zone -mno-sse -mno-mmx -msoft-float -Wall -Wextra -Werror
 KERNEL_SRC := $(shell find kernel os hw rs common lm -name '*.blood')
+USER_CC := clang-19 --target=x86_64-unknown-linux-elf
+USER_CFLAGS := -O2 -ffreestanding -fno-builtin -fno-stack-protector -fPIE -ffunction-sections -fdata-sections -Wall -Wextra -Werror
+USER_SRC := $(shell find user rs common lm -name '*.blood')
+# The kernel carries these; `smoke` and `fault` are assembly.
 PROGRAMS := smoke fault hello session init shell
+# These are read from the APPS directory of a disk.
+DISK_PROGRAMS := $(OUT)/user/hello.elf $(OUT)/user/session.elf $(OUT)/user/chat.elf
 CARRIED := $(PROGRAMS:%=$(OUT)/user/%.elf) $(OUT)/user/none
 
 .PHONY: build test boot-test vm-test clean
@@ -22,14 +28,28 @@ $(OUT)/kernel.lib: $(KERNEL_SRC) tools/clang
 $(OUT)/user/none:
 	@mkdir -p $(OUT)/user
 	touch $@
-$(OUT)/user/%.elf: $(ROOT)/target/%.elf
+$(OUT)/user/%.o: rt/%.c rt/base.h
 	@mkdir -p $(OUT)/user
-	cp $< $@
+	$(USER_CC) $(USER_CFLAGS) -c $< -o $@
+$(OUT)/user/%.o: rt/%.S
+	@mkdir -p $(OUT)/user
+	$(USER_CC) -c $< -o $@
 # Built anew every time: it names the commit and the minute.
 .PHONY: stamp
 stamp:
 	@mkdir -p $(OUT)
 	@tools/stamp.sh > $(OUT)/stamp
+$(OUT)/user/start.o: rt/start.S stamp
+	@mkdir -p $(OUT)/user
+	$(USER_CC) -I$(OUT) -c $< -o $@
+$(OUT)/user/programs.a: $(USER_SRC) tools/clang-user
+	@mkdir -p $(OUT)/user
+	cd user && BLOOD_CC=$(CURDIR)/tools/clang-user blood build user --emit staticlib --target linux-x64 -o $@
+LINK_USER := ld.lld-19 -pie --no-dynamic-linker --gc-sections --strip-all -z norelro -z noexecstack -T rt/user.ld
+$(OUT)/user/smoke.elf $(OUT)/user/fault.elf: $(OUT)/user/%.elf: $(OUT)/user/%.o rt/user.ld
+	$(LINK_USER) -o $@ $<
+$(OUT)/user/%.elf: $(OUT)/user/start.o $(OUT)/user/user.o $(OUT)/user/programs.a rt/user.ld
+	$(LINK_USER) --defsym=user_main=$*_main -o $@ $(OUT)/user/start.o $(OUT)/user/user.o $(OUT)/user/programs.a
 $(OUT)/assets.obj: rt/assets.S stamp $(CARRIED) $(wildcard assets/fonts/*)
 	$(CC) -I$(OUT) -Iassets/fonts -c $< -o $@
 $(OUT)/BOOTX64.EFI: $(OUT)/host.obj $(OUT)/cpu.obj $(OUT)/entry.obj $(OUT)/assets.obj $(OUT)/kernel.lib
@@ -39,7 +59,7 @@ test:
 	python3 tools/slots.py && blood check . && blood test .
 boot-test: build
 	python3 tools/boot_test.py $(OUT)
-vm-test: build
+vm-test: build $(DISK_PROGRAMS)
 	python3 tools/vm_test.py $(OUT)
 clean:
 	rm -rf $(OUT)

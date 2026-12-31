@@ -19,9 +19,9 @@ test "reads qwen3 config and applies qk norm" {
     let batch_logits: Vec<f32> = Vec.filled(batch.config().vocab, 0.0f32)
     let single_logits: Vec<f32> = Vec.filled(single.config().vocab, 0.0f32)
     let tokens: [u32; 6] = [3u32, 5, 2, 6, 1, 7]
-    rs.unwrap_ok(batch.forward_batch([], tokens))
+    rs.unwrap_ok(batch.forward_batch([], tokens, { => false }))
     for token in tokens {
-        rs.unwrap_ok(single.forward([], token))
+        rs.unwrap_ok(single.forward([], token, { => false }))
     }
     rs.unwrap_ok(batch.logits([], mut batch_logits))
     rs.unwrap_ok(single.logits([], mut single_logits))
@@ -56,9 +56,9 @@ test "reads phi3 fused projections and preserves batch equivalence" {
     let batch_logits: Vec<f32> = Vec.filled(batch.config().vocab, 0.0f32)
     let single_logits: Vec<f32> = Vec.filled(single.config().vocab, 0.0f32)
     let tokens: [u32; 6] = [3u32, 5, 2, 6, 1, 7]
-    rs.unwrap_ok(batch.forward_batch([], tokens))
+    rs.unwrap_ok(batch.forward_batch([], tokens, { => false }))
     for token in tokens {
-        rs.unwrap_ok(single.forward([], token))
+        rs.unwrap_ok(single.forward([], token, { => false }))
     }
     rs.unwrap_ok(batch.logits([], mut batch_logits))
     rs.unwrap_ok(single.logits([], mut single_logits))
@@ -108,9 +108,9 @@ test "reads gemma3 defaults and preserves batch equivalence" {
     let batch_logits: Vec<f32> = Vec.filled(batch.config().vocab, 0.0f32)
     let single_logits: Vec<f32> = Vec.filled(single.config().vocab, 0.0f32)
     let tokens: [u32; 6] = [3u32, 5, 2, 6, 1, 7]
-    rs.unwrap_ok(batch.forward_batch([], tokens))
+    rs.unwrap_ok(batch.forward_batch([], tokens, { => false }))
     for token in tokens {
-        rs.unwrap_ok(single.forward([], token))
+        rs.unwrap_ok(single.forward([], token, { => false }))
     }
     rs.unwrap_ok(batch.logits([], mut batch_logits))
     rs.unwrap_ok(single.logits([], mut single_logits))
@@ -138,8 +138,8 @@ test "mapped model matches the loaded model" {
     let mapped = rs.unwrap_ok(lm.model.Model.from_mapped(bytes, 4))
     let owned = lm.model.fixtures.load(bytes, 4)
     let vocab = mapped.config().vocab
-    rs.unwrap_ok(mapped.forward(bytes, 3))
-    rs.unwrap_ok(owned.forward([], 3))
+    rs.unwrap_ok(mapped.forward(bytes, 3, { => false }))
+    rs.unwrap_ok(owned.forward([], 3, { => false }))
     let mapped_logits: Vec<f32> = Vec.filled(vocab, 0.0f32)
     let owned_logits: Vec<f32> = Vec.filled(vocab, 0.0f32)
     rs.unwrap_ok(mapped.logits(bytes, mut mapped_logits))
@@ -151,16 +151,12 @@ test "mapped model matches the loaded model" {
     }
 }
 
-test "abort hook stops forward" {
+test "a wish to stop ends the work" {
     let bytes = lm.model.fixtures.model_bytes()
     let model = lm.model.fixtures.load(bytes, 4)
-    model.set_abort_hook(.Some(abort))
-    assert model.forward([], 3) == .Err(lm.model.error.ModelError.Cancelled)
-    assert model.forward_batch([], [3u32]) == .Err(lm.model.error.ModelError.Cancelled)
-}
-
-priv fn abort() -> bool {
-    true
+    assert model.forward([], 3, { => true }) == .Err(lm.model.error.ModelError.Cancelled)
+    assert model.forward_batch([], [3u32], { => true }) == .Err(lm.model.error.ModelError.Cancelled)
+    assert model.position() == 0
 }
 
 test "reads the config" {
@@ -186,7 +182,7 @@ test "reads a llama config with factors and no biases" {
     assert config.head_dim == 2
     let model = lm.model.fixtures.load(bytes, 4)
     let logits: Vec<f32> = Vec.filled(model.config().vocab, 0.0f32)
-    rs.unwrap_ok(model.forward([], 3))
+    rs.unwrap_ok(model.forward([], 3, { => false }))
     rs.unwrap_ok(model.logits([], mut logits))
     assert rs.all(logits, { value => value.is_finite() })
     assert rs.any(logits, { value => value != 0.0 })
@@ -211,7 +207,7 @@ test "reads linear rope scaling" {
     assert config.rope_scaling == lm.model.scaling.RopeScaling.Linear { factor: 8.0 }
     let model = lm.model.fixtures.load(bytes, 4)
     let logits: Vec<f32> = Vec.filled(model.config().vocab, 0.0f32)
-    rs.unwrap_ok(model.forward([], 3))
+    rs.unwrap_ok(model.forward([], 3, { => false }))
     rs.unwrap_ok(model.logits([], mut logits))
     assert rs.all(logits, { value => value.is_finite() })
 }
@@ -226,12 +222,12 @@ test "forward produces finite logits" {
     let bytes = lm.model.fixtures.model_bytes()
     let model = lm.model.fixtures.load(bytes, 4)
     let logits: Vec<f32> = Vec.filled(model.config().vocab, 0.0f32)
-    rs.unwrap_ok(model.forward([], 3))
+    rs.unwrap_ok(model.forward([], 3, { => false }))
     rs.unwrap_ok(model.logits([], mut logits))
     assert model.position() == 1
     assert rs.all(logits, { value => value.is_finite() })
     assert rs.any(logits, { value => value != 0.0 })
-    rs.unwrap_ok(model.forward([], 5))
+    rs.unwrap_ok(model.forward([], 5, { => false }))
     rs.unwrap_ok(model.logits([], mut logits))
     assert model.position() == 2
     assert rs.all(logits, { value => value.is_finite() })
@@ -241,11 +237,11 @@ test "forward is deterministic after reset" {
     let bytes = lm.model.fixtures.model_bytes()
     let model = lm.model.fixtures.load(bytes, 4)
     let logits: Vec<f32> = Vec.filled(model.config().vocab, 0.0f32)
-    rs.unwrap_ok(model.forward([], 3))
+    rs.unwrap_ok(model.forward([], 3, { => false }))
     rs.unwrap_ok(model.logits([], mut logits))
     let first = logits.clone()
     model.reset()
-    rs.unwrap_ok(model.forward([], 3))
+    rs.unwrap_ok(model.forward([], 3, { => false }))
     rs.unwrap_ok(model.logits([], mut logits))
     assert first == logits
 }
@@ -257,9 +253,9 @@ test "batch forward matches one token at a time" {
     let batch_logits: Vec<f32> = Vec.filled(batch.config().vocab, 0.0f32)
     let single_logits: Vec<f32> = Vec.filled(single.config().vocab, 0.0f32)
     let tokens: [u32; 5] = [3u32, 5, 2, 6, 1]
-    rs.unwrap_ok(batch.forward_batch([], tokens))
+    rs.unwrap_ok(batch.forward_batch([], tokens, { => false }))
     for token in tokens {
-        rs.unwrap_ok(single.forward([], token))
+        rs.unwrap_ok(single.forward([], token, { => false }))
     }
     assert batch.position() == single.position()
     rs.unwrap_ok(batch.logits([], mut batch_logits))
@@ -274,9 +270,9 @@ test "batch forward spans several chunks" {
     let batch_logits: Vec<f32> = Vec.filled(batch.config().vocab, 0.0f32)
     let single_logits: Vec<f32> = Vec.filled(single.config().vocab, 0.0f32)
     let tokens: Vec<u32> = [((x1) % 7).to_u32() + 1 for x1 in 0..130]
-    rs.unwrap_ok(batch.forward_batch([], tokens))
+    rs.unwrap_ok(batch.forward_batch([], tokens, { => false }))
     for token in tokens {
-        rs.unwrap_ok(single.forward([], token))
+        rs.unwrap_ok(single.forward([], token, { => false }))
     }
     assert batch.position() == single.position()
     rs.unwrap_ok(batch.logits([], mut batch_logits))
@@ -287,24 +283,24 @@ test "batch forward spans several chunks" {
 test "batch forward rejects context overflow" {
     let bytes = lm.model.fixtures.model_bytes()
     let model = lm.model.fixtures.load(bytes, 2)
-    assert model.forward_batch([], [1u32, 2, 3]) == .Err(lm.model.error.ModelError.Capacity(2))
+    assert model.forward_batch([], [1u32, 2, 3], { => false }) == .Err(lm.model.error.ModelError.Capacity(2))
     assert model.position() == 0
-    rs.unwrap_ok(model.forward_batch([], []))
+    rs.unwrap_ok(model.forward_batch([], [], { => false }))
     assert model.position() == 0
 }
 
 test "batch forward rejects unknown token" {
     let bytes = lm.model.fixtures.model_bytes()
     let model = lm.model.fixtures.load(bytes, 4)
-    assert model.forward_batch([], [2u32, 8]) == .Err(lm.model.error.ModelError.Shape("token 8"))
+    assert model.forward_batch([], [2u32, 8], { => false }) == .Err(lm.model.error.ModelError.Shape("token 8"))
     assert model.position() == 0
 }
 
 test "rejects context overflow" {
     let bytes = lm.model.fixtures.model_bytes()
     let model = lm.model.fixtures.load(bytes, 1)
-    rs.unwrap_ok(model.forward([], 1))
-    assert model.forward([], 1) == .Err(lm.model.error.ModelError.Capacity(1))
+    rs.unwrap_ok(model.forward([], 1, { => false }))
+    assert model.forward([], 1, { => false }) == .Err(lm.model.error.ModelError.Capacity(1))
 }
 
 test "rejects unallocatable context" {
@@ -320,8 +316,8 @@ test "new architectures reject context overflow" {
     ]
     for bytes in architectures {
         let model = lm.model.fixtures.load(bytes, 1)
-        rs.unwrap_ok(model.forward([], 1))
-        assert model.forward([], 1) == .Err(lm.model.error.ModelError.Capacity(1))
+        rs.unwrap_ok(model.forward([], 1, { => false }))
+        assert model.forward([], 1, { => false }) == .Err(lm.model.error.ModelError.Capacity(1))
     }
 }
 

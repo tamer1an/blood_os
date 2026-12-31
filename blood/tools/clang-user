@@ -1,0 +1,3 @@
+#!/bin/sh
+# BLOOD_CC for the programs: thread-local storage goes through the helper in rt/user.c.
+exec clang-19 -femulated-tls "$@"

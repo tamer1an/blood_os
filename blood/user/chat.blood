@@ -1,0 +1,530 @@
+// Talks with a language model. The model file is mapped once; `chat_session` then works on it as
+// one slice of bytes.
+namespace user.chat
+
+priv const KV_RESERVE: u64 = 32 * 1024 * 1024
+priv const LINE: u64 = 256
+priv const ARG_LINE: u64 = 1024
+pub const AI_INDENT: u64 = 4
+priv const MIN_REPLY: u64 = 16
+priv const LOAD_SLACK: u64 = 16 * 1024 * 1024
+priv const PAGE_TABLE_BYTES_PER_MIB: u64 = 2 * 1024
+
+/// What `SYS_CANCEL` answers when the user wants out of the program, not only of the reply.
+priv const LEAVE: u64 = 2
+
+priv enum Failure {
+    /// The model cannot be used, and why.
+    Load(str)
+    Log { path: str, code: i64 }
+    Cancelled
+}
+
+priv fn show(text: str) needs { user.sys.Sys } {
+    user.sys.println(text)
+}
+
+priv fn hint(text: str) needs { user.sys.Sys } {
+    user.output.line(common.style.Style.Hint, text)
+}
+
+/// Gives the screen back to the shell and says what went wrong. Returns the exit code.
+priv fn close_with(failure: Failure, lang: common.i18n.Lang) -> u64 needs { user.sys.Sys } {
+    user.sys.progress_end(common.progress.LOAD)
+    user.sys.set_busy(false)
+    user.sys.set_prompt("", "")
+    match failure {
+        Failure.Load(why) => {
+            user.output.line(common.style.Style.Error, "${common.i18n.text(common.i18n.Msg.ChatLoadFailed, lang)}: ${why}")
+            1
+        }
+        Failure.Log { path, code } => {
+            user.output.line(common.style.Style.Error, "${common.i18n.text(common.i18n.Msg.ChatLogFailed, lang)}: ${path} (${code})")
+            1
+        }
+        Failure.Cancelled => {
+            hint(common.i18n.text(common.i18n.Msg.ChatCancelled, lang))
+            0
+        }
+    }
+}
+
+priv fn file_failure(path: str, code: i64, lang: common.i18n.Lang) -> Failure {
+    Failure.Load("${path}: ${common.errno.text_for(code, lang)} (${code})")
+}
+
+/// The words after `chat`, or what the user types when there are none.
+priv fn arguments(lang: common.i18n.Lang) -> Result<str, Failure> needs { user.sys.Sys } {
+    let buffer: Vec<u8> = Vec.filled(ARG_LINE, 0u8)
+    let count = user.sys.args(mut buffer)
+    if count < 0 {
+        return .Err(Failure.Load(common.errno.text_for(count, lang)))
+    }
+    if count > 0 {
+        return .Ok(user.sys.trim_line(user.sys.text_in(buffer, count) ?? ""))
+    }
+    user.sys.print(common.i18n.text(common.i18n.Msg.ChatModelPrompt, lang))
+    match read_line(mut buffer[..LINE]) {
+        Input.Line(line) => .Ok(line)
+        _ => .Err(Failure.Load(common.i18n.text(common.i18n.Msg.ChatNoModel, lang)))
+    }
+}
+
+priv enum Input {
+    Line(str)
+    Leave
+    Closed
+}
+
+priv fn read_line(mut buffer: [u8]) -> Input needs { user.sys.Sys } {
+    loop {
+        if user.sys.cancel() == LEAVE {
+            return Input.Leave
+        }
+        let count = user.sys.read(0, mut buffer)
+        if count > 0 {
+            if user.sys.cancel() == LEAVE {
+                return Input.Leave
+            }
+            return Input.Line(user.sys.trim_line(user.sys.text_in(buffer, count) ?? ""))
+        }
+        if count < 0 {
+            return Input.Closed
+        }
+        user.sys.yield_now()
+    }
+}
+
+/// The file the user means, with `.gguf` added if that is what is there, and its size.
+priv fn find_model(requested: str) -> Result<(str, u64), i64> needs { user.sys.Sys } {
+    match user.files.size(requested) {
+        .Ok(size) => .Ok((requested.clone(), size))
+        .Err(code) => {
+            if code != -(common.errno.ENOENT.to_i64()) || user.paths.has_extension(requested) {
+                return .Err(code)
+            }
+            let path = "${requested}.gguf"
+            let size = user.files.size(path)?
+            .Ok((path, size))
+        }
+    }
+}
+
+/// Memory a mapped file of this size takes with its page tables.
+pub fn load_footprint(size: u64) -> u64 {
+    size.saturating_add(size / (1024 * 1024) * PAGE_TABLE_BYTES_PER_MIB).saturating_add(LOAD_SLACK)
+}
+
+priv fn memory_text(needed: u64, available: u64, lang: common.i18n.Lang) -> str {
+    let words = common.i18n.text(common.i18n.Msg.ChatNeedsMemory, lang)
+    let free = common.i18n.text(common.i18n.Msg.ChatAvailableMemory, lang)
+    "${words} ${common.format.format_size_into(needed)}, ${free} ${common.format.format_size_into(available)}"
+}
+
+/// A look at the header before gigabytes are read.
+priv fn check_model(path: str, lang: common.i18n.Lang) -> Result<(), Failure> needs { user.sys.Sys } {
+    let gguf = user.files.open_header(path).map_err({ move error =>
+        match error {
+            user.files.HeaderError.File(code) => file_failure(path, code, lang)
+            user.files.HeaderError.Gguf(why) => Failure.Load("${why}")
+        }
+    })?
+    let _ = lm.model.config.Config.from_gguf(gguf).map_err({ move error => Failure.Load("${error}") })?
+    lm.tokenizer.Tokenizer.check_gguf(gguf).map_err({ move error => Failure.Load("${error}") })
+}
+
+priv fn run() -> u64 needs { user.sys.Sys } {
+    let lang = user.sys.lang()
+    user.sys.set_prompt(common.i18n.text(common.i18n.Msg.ChatEnter, lang), common.i18n.text(common.i18n.Msg.ChatExit, lang))
+    let raw = match arguments(lang) {
+        .Ok(raw) => raw
+        .Err(failure) => return close_with(failure, lang)
+    }
+    let args = match user.chat.args.parse(raw) {
+        .Ok(args) => args
+        .Err(error) => return explain_arguments(error, lang)
+    }
+    if args.model == "--version" || args.model == "-V" {
+        show(common.version.label("chat", user.versions.CHAT, user.sys.build_stamp()))
+        user.sys.set_prompt("", "")
+        return 0
+    }
+    if args.model.is_empty() {
+        user.output.message(common.style.Style.Error, common.i18n.Msg.ChatNoModel, lang)
+        user.sys.set_prompt("", "")
+        return 1
+    }
+    match load(args.model, lang) {
+        .Ok((path, mapped)) => {
+            let code = user.sys.Sys.chat_on_image(mapped.at, mapped.len, std.bytes.of_str(raw), std.bytes.of_str(path))
+            user.mapping.unmap(mapped)
+            code
+        }
+        .Err(failure) => close_with(failure, lang)
+    }
+}
+
+priv fn explain_arguments(error: user.chat.args.ArgError, lang: common.i18n.Lang) -> u64 needs { user.sys.Sys } {
+    let text = match error {
+        user.chat.args.ArgError.BenchConflict => common.i18n.text(common.i18n.Msg.ChatBenchConflict, lang)
+        user.chat.args.ArgError.BadOption { flag, value } => {
+            "${common.i18n.text(common.i18n.Msg.ChatBadOption, lang)}: ${flag} ${value ?? ""}".trim_end().clone()
+        }
+    }
+    user.output.line(common.style.Style.Error, text)
+    show(common.i18n.text(common.i18n.Msg.UsageChat, lang))
+    user.sys.set_prompt("", "")
+    1
+}
+
+priv fn load(requested: str, lang: common.i18n.Lang) -> Result<(str, user.mapping.Mapped), Failure> needs { user.sys.Sys } {
+    let (path, size) = find_model(requested).map_err({ move code => file_failure(requested, code, lang) })?
+    let available = user.sys.available_bytes()
+    let needed = load_footprint(size)
+    if needed > available {
+        return .Err(Failure.Load("${path}: ${memory_text(needed, available, lang)}"))
+    }
+    user.sys.progress_wait(common.progress.LOAD)
+    check_model(path, lang)?
+    match user.mapping.map(path) {
+        .Ok(mapped) => .Ok((path, mapped))
+        .Err(user.mapping.MapError.Cancelled) => .Err(Failure.Cancelled)
+        .Err(user.mapping.MapError.Code(code)) => .Err(file_failure(path, code, lang))
+    }
+}
+
+/// Entered from `run` through `rt/start.S`, which turns the mapped range into `image`.
+@export("chat_session")
+pub fn chat_session(image: [u8], raw: [u8], path: [u8]) -> u64 {
+    provide { user.sys.Sys } {
+        let lang = user.sys.lang()
+        let raw = rs.from_utf8(raw).ok() ?? ""
+        let path = rs.from_utf8(path).ok() ?? "?"
+        // The caller read the same words before.
+        match user.chat.args.parse(raw) {
+            .Ok(args) => {
+                match talk(image, args, path, lang) {
+                    .Ok(_) => {
+                        user.sys.set_busy(false)
+                        user.sys.set_prompt("", "")
+                        0
+                    }
+                    .Err(failure) => close_with(failure, lang)
+                }
+            }
+            .Err(error) => explain_arguments(error, lang)
+        }
+    }
+}
+
+/// How many tokens the context may hold.
+priv fn choose_capacity(config: lm.model.config.Config, wanted: Option<u64>, budget: u64, path: str, lang: common.i18n.Lang) -> Result<u64, Failure> {
+    lm.model.context.resolve_capacity(config, wanted, budget).map_err({ move error =>
+        Failure.Load(match error {
+            lm.model.context.CapacityError.Invalid => common.i18n.text(common.i18n.Msg.ChatContextInvalid, lang)
+            lm.model.context.CapacityError.TooLarge { max } => {
+                "${common.i18n.text(common.i18n.Msg.ChatContextMax, lang)} ${max} ${common.i18n.text(common.i18n.Msg.ChatTokens, lang)}"
+            }
+            lm.model.context.CapacityError.NoMemory { needed, available } => "${path}: ${memory_text(needed, available, lang)}"
+            lm.model.context.CapacityError.Overflow => common.i18n.text(common.i18n.Msg.ChatContextOverflow, lang)
+        })
+    })
+}
+
+/// Keeps the last `keep` tokens for the repetition penalty.
+pub fn remember(mut recent: Vec<u32>, tokens: [u32], keep: u64) {
+    if keep == 0 {
+        return
+    }
+    rs.extend(mut recent, tokens)
+    if recent.len() > keep {
+        recent.drop_front(recent.len() - keep)
+    }
+}
+
+pub fn context_label(context: u64) -> str {
+    if context >= 1024 && context % 1024 == 0 {
+        "${context / 1024}K"
+    } else {
+        "${context}"
+    }
+}
+
+/// Seconds with two decimals.
+priv fn seconds(ms: u64) -> str {
+    "${ms / 1000}.${rs.zero_pad(ms % 1000 / 10, 2)}"
+}
+
+priv fn open_log(args: user.chat.args.Args, profile: lm.sampling.SamplingProfile, name: str, path: str) -> Result<Option<u64>, Failure> needs { user.sys.Sys } {
+    let .Some(log) = args.log else {
+        return .Ok(.None)
+    }
+    let fd = user.sys.open(log, user.sys.O_WRONLY | user.sys.O_CREAT | user.sys.O_TRUNC)
+    if fd < 0 {
+        return .Err(Failure.Log { path: log.clone(), code: fd })
+    }
+    let limit = match args.max_tokens {
+        .Some(limit) => "${limit}"
+        .None => "unlimited"
+    }
+    let header = common.chat_log.format_header("chat", user.versions.CHAT, user.sys.build_stamp(), path, limit, args.ids, common.chat_log.SamplingHeader {
+        temperature: profile.temperature,
+        top_p: profile.top_p,
+        top_k: profile.top_k,
+        seed: profile.seed,
+        repeat_penalty: profile.repeat_penalty,
+        repeat_last_n: profile.repeat_last_n,
+        profile: name.clone(),
+    })
+    write_log(fd.to_u64(), log, header)?
+    .Ok(.Some(fd.to_u64()))
+}
+
+priv fn write_log(fd: u64, path: str, text: str) -> Result<(), Failure> needs { user.sys.Sys } {
+    if user.files.write_all(fd, std.bytes.of_str(text)) {
+        return .Ok(())
+    }
+    let _ = user.sys.close(fd)
+    .Err(Failure.Log { path: path.clone(), code: -1 })
+}
+
+/// Greets with what the model is and can do.
+priv fn introduce(config: lm.model.config.Config, architecture: str, size: u64, format: lm.chat.ChatFormat, args: user.chat.args.Args, capacity: u64, budget: u64, lang: common.i18n.Lang) needs { user.sys.Sys } {
+    let tokens = common.i18n.text(common.i18n.Msg.ChatTokens, lang)
+    user.output.line(common.style.Style.Success, "${common.i18n.text(common.i18n.Msg.ChatLoadedPrefix, lang)}${architecture}${common.i18n.text(common.i18n.Msg.ChatLoadedSuffix, lang)}")
+    if config.context_length is .Some(context) {
+        if capacity < context {
+            hint("${common.i18n.text(common.i18n.Msg.ChatContextLimited, lang)} ${capacity} / ${context} ${tokens}")
+            let most = lm.model.context.maximum_capacity(config, budget).ok() ?? 0
+            if most > capacity {
+                hint("${common.i18n.text(common.i18n.Msg.ChatContextMore, lang)} chat ${args.model} -c ${most}")
+            }
+        } else {
+            hint("${common.i18n.text(common.i18n.Msg.ChatContext, lang)} ${context_label(context)} ${tokens}")
+        }
+    }
+    match format.thinking_mode() {
+        lm.chat.ThinkingMode.Optional => {
+            if args.thinking {
+                hint(common.i18n.text(common.i18n.Msg.ChatThinkingOn, lang))
+            } else {
+                hint(common.i18n.text(common.i18n.Msg.ChatThinkingOff, lang))
+                hint("${common.i18n.text(common.i18n.Msg.ChatThinkingEnable, lang)} chat ${args.model} --think")
+            }
+        }
+        lm.chat.ThinkingMode.Always => {
+            hint(common.i18n.text(common.i18n.Msg.ChatThinkingAlways, lang))
+            hint(common.i18n.text(common.i18n.Msg.ChatThinkingFixed, lang))
+        }
+        lm.chat.ThinkingMode.None => hint(common.i18n.text(common.i18n.Msg.ChatThinkingNotSupported, lang))
+    }
+    if args.verbose {
+        let size = common.format.format_size_into(size)
+        let free = common.format.format_size_into(user.sys.available_bytes())
+        hint("${indent()}${common.i18n.text(common.i18n.Msg.ChatMemory, lang)} ${common.i18n.text(common.i18n.Msg.ChatModel, lang)} ${size}, ${common.i18n.text(common.i18n.Msg.ChatFree, lang)} ${free}")
+    }
+    show("")
+}
+
+priv fn indent() -> str {
+    std.text.repeat(" ", AI_INDENT)
+}
+
+/// Loads the model and answers until the user leaves.
+priv fn talk(image: [u8], args: user.chat.args.Args, path: str, lang: common.i18n.Lang) -> Result<(), Failure> needs { user.sys.Sys } {
+    user.sys.progress_wait(common.progress.LOAD)
+    let gguf = lm.gguf.Gguf.open(image).map_err({ move error => Failure.Load("${error}") })?
+    let tokenizer = lm.tokenizer.Tokenizer.from_gguf(gguf).map_err({ move error => Failure.Load("${error}") })?
+    let format = lm.chat.ChatFormat.from_gguf(gguf).map_err({ move error => Failure.Load("${error}") })?
+    let stops = format.stop_ids(tokenizer).map_err({ move error => Failure.Load("${error}") })?
+    let (profile, name) = args.sampling(format, gguf.find_str("general.size_label"))
+    let sampler = profile.sampler().and_then({ move sampler => sampler.with_repeat_penalty(profile.repeat_penalty, profile.repeat_last_n) }).map_err({ move error => Failure.Load("${error}") })?
+    let config = lm.model.config.Config.from_gguf(gguf).map_err({ move error => Failure.Load("${error}") })?
+    let budget = std.num.min(user.sys.available_bytes(), user.sys.heap_left()).saturating_sub(KV_RESERVE)
+    let capacity = choose_capacity(config, args.ctx, budget, path, lang)?
+    let model = lm.model.Model.from_mapped(image, capacity).map_err({ move error => Failure.Load("${error}") })?
+    let logits = model.logits_buffer().map_err({ move error => Failure.Load("${error}") })?
+    let log = open_log(args, profile, name, path)?
+    user.sys.progress_end(common.progress.LOAD)
+    introduce(config, gguf.find_str("general.architecture") ?? "?", image.len(), format, args, capacity, budget, lang)
+
+    let stream = user.chat.stream.Stream.new(user.sys.term_columns())
+    let buffer: Vec<u8> = Vec.filled(LINE, 0u8)
+    let recent: Vec<u32> = Vec.new()
+    let bye = false
+    while !bye {
+        let prompt = match read_line(mut buffer) {
+            Input.Line(line) => line
+            Input.Leave => {
+                bye = true
+                break
+            }
+            Input.Closed => break
+        }
+        if prompt.is_empty() || rs.str_eq_ignore_ascii_case(prompt, "exit") {
+            break
+        }
+        if rs.str_eq_ignore_ascii_case(prompt, "reset") {
+            model.reset()
+            recent.clear()
+            user.sys.clear_screen()
+            hint(common.i18n.text(common.i18n.Msg.ChatReset, lang))
+            continue
+        }
+        let turn: str = if model.position() > 0 {
+            "${format.turn_end()}${format.continuation_with(prompt, args.thinking)}"
+        } else {
+            format.prompt_with(.None, prompt, args.thinking)
+        }
+        let tokens = tokenizer.encode_to_vec(turn)
+        if tokens.is_empty() || tokens.len() + MIN_REPLY > capacity {
+            user.output.message(common.style.Style.Error, common.i18n.Msg.ChatTooLong, lang)
+            continue
+        }
+        if model.position() + tokens.len() + MIN_REPLY > capacity {
+            user.output.message(common.style.Style.Error, common.i18n.Msg.ChatContextFull, lang)
+            continue
+        }
+        let you = common.i18n.text(common.i18n.Msg.ChatYou, lang)
+        user.sys.set_style(common.style.Style.Text)
+        user.sys.print("\n${you} ")
+        stream.start(rs.char_count(you) + 1, 0)
+        user.sys.println(stream.push(prompt))
+        user.sys.set_busy(true)
+        user.sys.progress(0, 1, common.progress.THINK)
+        user.sys.yield_now()
+
+        let started = user.sys.uptime_ms()
+        // What the user pressed while the model was working; the kernel tells it only once.
+        let pressed: u64 = 0
+        let result = model.forward_batch(image, tokens, { =>
+            pressed = std.num.max(pressed, user.sys.cancel())
+            pressed != 0
+        })
+        let prefill_ms = user.sys.uptime_ms().saturating_sub(started)
+        match result {
+            .Ok(_) => {
+                remember(mut recent, tokens, profile.repeat_last_n)
+                model.logits(image, mut logits).map_err({ move error => Failure.Load("${error}") })?
+                pressed = std.num.max(pressed, user.sys.cancel())
+            }
+            .Err(lm.model.error.ModelError.Cancelled) => {
+                model.reset()
+                recent.clear()
+            }
+            .Err(error) => return .Err(Failure.Load("${error}"))
+        }
+        user.sys.progress_end(common.progress.THINK)
+        if pressed != 0 {
+            user.sys.set_busy(false)
+            if pressed == LEAVE {
+                bye = true
+            } else {
+                hint("")
+            }
+            continue
+        }
+
+        let ai = common.i18n.text(common.i18n.Msg.ChatAi, lang)
+        user.sys.set_style(common.style.Style.Title)
+        user.sys.print("${indent()}${ai} ")
+        stream.start(AI_INDENT + rs.char_count(ai) + 1, AI_INDENT)
+        user.sys.yield_now()
+        let started = user.sys.uptime_ms()
+        let decoder = tokenizer.stream()
+        let ids: Vec<u32> = Vec.new()
+        let reply: str = ""
+        while model.position() < capacity && ids.len() < (args.max_tokens ?? u64.MAX) {
+            pressed = user.sys.cancel()
+            if pressed != 0 {
+                break
+            }
+            let next = sampler.pick_with_history(mut logits, recent).map_err({ move error => Failure.Load("${error}") })?
+            if rs.has(stops, next) {
+                break
+            }
+            remember(mut recent, [next], profile.repeat_last_n)
+            ids.push(next)
+            let piece = decoder.push(next)
+            if !piece.is_empty() {
+                reply.push(piece)
+                user.sys.print(stream.push(piece))
+            }
+            user.sys.yield_now()
+            let result = model.forward(image, next, { =>
+                pressed = std.num.max(pressed, user.sys.cancel())
+                pressed != 0
+            })
+            match result {
+                .Ok(_) => {}
+                .Err(lm.model.error.ModelError.Cancelled) => break
+                .Err(error) => return .Err(Failure.Load("${error}"))
+            }
+            model.logits(image, mut logits).map_err({ move error => Failure.Load("${error}") })?
+        }
+        let tail = decoder.finish()
+        if !tail.is_empty() {
+            reply.push(tail)
+            user.sys.print(stream.push(tail))
+        }
+        let elapsed_ms = user.sys.uptime_ms().saturating_sub(started)
+        user.sys.print("\n")
+        user.sys.set_busy(false)
+        bye = pressed == LEAVE
+        let summary = common.chat_log.TurnLog {
+            prompt,
+            response: reply,
+            prefill_tokens: tokens.len(),
+            prefill_ms,
+            generated: ids.len(),
+            elapsed_ms,
+            context_used: model.position(),
+            context_capacity: capacity,
+            ids,
+            show_ids: args.ids,
+        }
+        if args.verbose {
+            for line in statistics(summary, lang) {
+                hint(line)
+            }
+        }
+        if args.ids {
+            let shown: Vec<str> = ["${id}" for id in ids]
+            hint("ids        : ${rs.join(shown, " ")}")
+        }
+        if log is .Some(fd) {
+            write_log(fd, args.log ?? "?", common.chat_log.format_turn(summary))?
+        }
+    }
+    if bye {
+        hint("\n${common.i18n.text(common.i18n.Msg.ChatBye, lang)}")
+    }
+    if log is .Some(fd) {
+        let _ = user.sys.close(fd)
+    }
+    .Ok(())
+}
+
+/// What `-v` shows after a reply.
+pub fn statistics(turn: common.chat_log.TurnLog, lang: common.i18n.Lang) -> Vec<str> {
+    let lines: Vec<str> = Vec.new()
+    let tokens = common.i18n.text(common.i18n.Msg.ChatTokens, lang)
+    let unit = common.i18n.text(common.i18n.Msg.ChatSeconds, lang)
+    if turn.prefill_ms > 0 {
+        lines.push("${indent()}${common.i18n.text(common.i18n.Msg.ChatPrefill, lang)} ${turn.prefill_tokens} ${tokens}, ${seconds(turn.prefill_ms)} ${unit}")
+    }
+    if turn.generated > 0 && turn.elapsed_ms > 0 {
+        lines.push("${indent()}${common.i18n.text(common.i18n.Msg.ChatGenerated, lang)} ${turn.generated} ${tokens}, ${seconds(turn.elapsed_ms)} ${unit}")
+        let tenths = turn.generated * 10_000 / turn.elapsed_ms
+        lines.push("${indent()}${common.i18n.text(common.i18n.Msg.ChatSpeed, lang)} ${tenths / 10}.${tenths % 10} ${common.i18n.text(common.i18n.Msg.ChatTokPerSec, lang)}")
+    }
+    lines.push("${indent()}${common.i18n.text(common.i18n.Msg.ChatContextUsed, lang)} ${turn.context_used} / ${turn.context_capacity} ${tokens}")
+    lines
+}
+
+@export("chat_main")
+pub fn chat_main() -> u64 {
+    provide { user.sys.Sys } {
+        run()
+    }
+}

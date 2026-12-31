@@ -1,0 +1,42 @@
+namespace user.chat.args
+
+priv fn rejected(raw: str, flag: str, value: Option<str>) -> bool {
+    parse(raw) is .Err(ArgError.BadOption { flag: f, value: v }) && f == flag && v == value
+}
+
+test "a model path may hold spaces" {
+    let args = rs.unwrap_ok(parse("my models/tiny.gguf -v"))
+    assert args.model == "my models/tiny.gguf"
+    assert args.verbose && !args.thinking && !args.ids && !args.bench
+}
+
+test "every option" {
+    let args = rs.unwrap_ok(parse("m -n 5 -c 64 --think -i --temp 0.5 --top-p 0.9 --top-k 3 --seed 7 --repeat-penalty 1.1 --repeat-last-n 0 -l out.log"))
+    assert args.model == "m"
+    assert args.max_tokens == .Some(5) && args.ctx == .Some(64)
+    assert args.thinking && args.ids
+    assert args.temperature == .Some(0.5) && args.top_p == .Some(0.9) && args.top_k == .Some(3)
+    assert args.seed == .Some(7) && args.repeat_penalty == .Some(1.1) && args.repeat_last_n == .Some(0)
+    assert args.log == .Some("out.log")
+    let (profile, name) = args.sampling(lm.chat.ChatFormat.DeepSeek, .None)
+    assert name == "custom" && profile.top_k == .Some(3) && profile.seed == 7
+}
+
+test "values that do not fit" {
+    assert rejected("m -n", "--max-tokens", .None)
+    assert rejected("m -n x", "--max-tokens", .Some("x"))
+    assert rejected("m --top-k 0", "--top-k", .Some("0"))
+    assert rejected("m --top-p 0", "--top-p", .Some("0"))
+    assert rejected("m --top-p 1.5", "--top-p", .Some("1.5"))
+    assert rejected("m --temp -1", "--temp", .Some("-1"))
+    assert rejected("m --temp nan", "--temp", .Some("nan"))
+    assert rejected("m --temp inf", "--temp", .Some("inf"))
+    assert rejected("m --repeat-penalty 0", "--repeat-penalty", .Some("0"))
+}
+
+test "bench fixes the sampling" {
+    assert parse("m --bench --seed 3") is .Err(ArgError.BenchConflict)
+    let args = rs.unwrap_ok(parse("m --bench"))
+    let (_, name) = args.sampling(lm.chat.ChatFormat.DeepSeek, .None)
+    assert name == "bench"
+}

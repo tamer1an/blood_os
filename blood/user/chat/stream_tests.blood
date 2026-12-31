@@ -1,0 +1,23 @@
+namespace user.chat.stream
+
+test "long lines break at the edge" {
+    let stream = Stream.new(0)
+    assert stream.width == 20
+    stream.start(17, 4)
+    assert stream.push("abcde") == "abc\n    de"
+    assert stream.push(" f") == " f"
+}
+
+test "a space at the edge is dropped" {
+    let stream = Stream.new(20)
+    stream.start(20, 2)
+    assert stream.push(" x") == "\n  x"
+}
+
+test "new lines are indented once text follows" {
+    let stream = Stream.new(40)
+    stream.start(8, 4)
+    assert stream.push("a\n\nb") == "a\n\n    b"
+    assert stream.push("\n") == "\n"
+    assert stream.push("c") == "    c"
+}

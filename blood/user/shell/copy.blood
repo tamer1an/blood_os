@@ -1,0 +1,250 @@
+// cp and mv.
+namespace user.shell.copy
+
+priv const CHUNK: u64 = 64 * 1024
+priv const RESERVE_MIN: u64 = 1 << 20
+priv const RESERVE_MAX: u64 = 8 << 20
+priv const YIELD_BYTES: u64 = 4 * 1024 * 1024
+priv const YIELD_MS: u64 = 20
+priv const STAGE_TARGET_MS: u64 = 16
+priv const SLOW_COPY_MS: u64 = 2_000
+priv const SLOW_COPY_DETAIL_MS: u64 = 5_000
+
+priv enum Failure {
+    Cancelled
+    Code(i64)
+}
+
+@derive(Copy, Default)
+pub struct Timing {
+    pub total_ms: u64
+    pub open_ms: u64
+    pub prepare_ms: u64
+    pub read_ms: u64
+    pub write_ms: u64
+}
+
+pub fn copy(rest: str, lang: common.i18n.Lang) needs { user.sys.Sys } {
+    transfer("cp", rest, common.i18n.Msg.UsageCopy, common.i18n.Msg.CopyOk, false, lang)
+}
+
+pub fn move_file(rest: str, lang: common.i18n.Lang) needs { user.sys.Sys } {
+    transfer("mv", rest, common.i18n.Msg.UsageMove, common.i18n.Msg.MoveOk, true, lang)
+}
+
+priv fn transfer(command: str, line: str, usage: common.i18n.Msg, done: common.i18n.Msg, remove: bool, lang: common.i18n.Lang) needs { user.sys.Sys } {
+    let (source, rest) = common.command.split_quoted(line)
+    let (rest, force) = user.paths.strip_force(rest)
+    let given = user.paths.unquote(rest.trim())
+    let target = if source.is_empty() || given.is_empty() { Option<str>.None } else { destination(source, given) }
+    let .Some(target) = target else {
+        user.output.message(common.style.Style.Error, usage, lang)
+        return
+    }
+    if user.paths.same_file(source, target, user.sys.current_dir().ok() ?? "") {
+        user.output.message(common.style.Style.Error, common.i18n.Msg.SameFile, lang)
+        return
+    }
+    if !force && user.files.exists(target) && !confirm_overwrite(target, lang) {
+        user.output.message(common.style.Style.Hint, common.i18n.Msg.OverwriteDeclined, lang)
+        return
+    }
+    match copy_file(source, target) {
+        .Ok((copied, timing)) => {
+            if remove {
+                let removed = user.sys.unlink(source)
+                if removed < 0 {
+                    user.output.error(command, removed, lang)
+                    return
+                }
+            }
+            user.output.line(common.style.Style.Success, "${common.i18n.text(done, lang)} ${source} -> ${target}")
+            for line in timing_lines(copied, timing, lang) {
+                user.output.line(common.style.Style.Hint, line)
+            }
+        }
+        .Err(Failure.Cancelled) => user.output.message(common.style.Style.Hint, common.i18n.Msg.CopyCancelled, lang)
+        .Err(Failure.Code(code)) => user.output.error(command, code, lang)
+    }
+}
+
+/// A directory as target means a file of the same name inside it.
+priv fn destination(source: str, target: str) -> Option<str> needs { user.sys.Sys } {
+    let name = user.paths.source_name(source)?
+    if user.files.is_directory(target) {
+        .Some(user.paths.join(target, name))
+    } else {
+        .Some(target.clone())
+    }
+}
+
+priv fn confirm_overwrite(path: str, lang: common.i18n.Lang) -> bool needs { user.sys.Sys } {
+    user.output.message(common.style.Style.Hint, common.i18n.Msg.OverwriteAsk, lang)
+    user.output.line(common.style.Style.Hint, path)
+    user.output.message(common.style.Style.Hint, common.i18n.Msg.OverwriteChoice, lang)
+    user.sys.set_prompt("> ", "")
+    let buffer: Vec<u8> = Vec.filled(16, 0u8)
+    let answer = user.sys.read_line(mut buffer) ?? ""
+    user.sys.set_prompt("mind> ", "")
+    answer.starts_with("1") || rs.str_eq_ignore_ascii_case(answer, "y") || answer.starts_with("т") || answer.starts_with("Т")
+}
+
+priv fn copy_file(source: str, target: str) -> Result<(u64, Timing), Failure> needs { user.sys.Sys } {
+    user.sys.set_busy(true)
+    let started = user.sys.uptime_ms()
+    user.sys.progress_wait(common.progress.PREPARE)
+    let timing = Timing.default()
+    let result = copy_steps(source, target, mut timing)
+    user.sys.progress_end(common.progress.SCAN)
+    user.sys.set_busy(false)
+    timing.total_ms = user.sys.uptime_ms().saturating_sub(started)
+    result.map({ move copied => (copied, timing) })
+}
+
+priv fn copy_steps(source: str, target: str, mut timing: Timing) -> Result<u64, Failure> needs { user.sys.Sys } {
+    let mark = user.sys.uptime_ms()
+    let input = user.files.open(source).map_err({ move code => Failure.Code(code) })?
+    let _ = user.sys.seek_start(input.fd, 0)
+    timing.open_ms = user.sys.uptime_ms().saturating_sub(mark)
+    if input.len > 0 {
+        user.sys.progress(0, input.len, common.progress.PREPARE)
+    }
+    let mark = user.sys.uptime_ms()
+    let output = user.sys.open(target, user.sys.O_WRONLY | user.sys.O_CREAT | user.sys.O_TRUNC | user.sys.O_STREAM)
+    if output < 0 {
+        let _ = user.sys.close(input.fd)
+        return .Err(Failure.Code(output))
+    }
+    let cancelled = !reserve(output.to_u64(), input.len)
+    timing.prepare_ms = user.sys.uptime_ms().saturating_sub(mark)
+    let copied: Result<u64, Failure> = if cancelled { .Err(Failure.Cancelled) } else { pump(input, output.to_u64(), mut timing) }
+    let input_closed = user.sys.close(input.fd)
+    let output_closed = user.sys.close(output.to_u64())
+    if copied.is_ok() && output_closed < 0 {
+        copied = .Err(Failure.Code(output_closed))
+    }
+    if copied.is_err() {
+        // Half a file is worse than none.
+        let _ = user.sys.unlink(target)
+        return copied
+    }
+    if input_closed < 0 {
+        return .Err(Failure.Code(input_closed))
+    }
+    copied
+}
+
+/// Asks for the room step by step, so that the screen stays alive. False when the user cancelled.
+priv fn reserve(fd: u64, total: u64) -> bool needs { user.sys.Sys } {
+    let reserved: u64 = 0
+    let shown: u64 = 0
+    let step = common.budget.ChunkSize.new(RESERVE_MIN, RESERVE_MAX)
+    while reserved < total {
+        if user.sys.cancel() != 0 {
+            return false
+        }
+        let mark = user.sys.uptime_ms()
+        let next = std.num.min(reserved.saturating_add(step.size()), total)
+        if user.sys.reserve(fd, next) < 0 {
+            // Not every file system can; writing will say if there is no room.
+            break
+        }
+        reserved = next
+        step.settle(user.sys.uptime_ms().saturating_sub(mark), STAGE_TARGET_MS)
+        show_progress(reserved, total, common.progress.PREPARE, mut shown)
+        user.sys.yield_now()
+    }
+    true
+}
+
+pub fn show_progress(done: u64, total: u64, kind: u64, mut shown: u64) needs { user.sys.Sys } {
+    let percent = if total == 0 { 100u64 } else { done.saturating_mul(100) / total }
+    if percent != shown {
+        shown = percent
+        user.sys.progress(done, total, kind)
+    }
+}
+
+priv fn pump(input: user.files.Opened, output: u64, mut timing: Timing) -> Result<u64, Failure> needs { user.sys.Sys } {
+    if input.len > 0 {
+        user.sys.progress(0, input.len, common.progress.COPY)
+    }
+    let buffer: Vec<u8> = Vec.filled(CHUNK, 0u8)
+    let copied: u64 = 0
+    let shown: u64 = 0
+    let budget = common.budget.YieldBudget.new(YIELD_BYTES, YIELD_MS)
+    budget.start(user.sys.uptime_ms())
+    loop {
+        if user.sys.cancel() != 0 {
+            return .Err(Failure.Cancelled)
+        }
+        let mark = user.sys.uptime_ms()
+        let count = user.sys.read(input.fd, mut buffer)
+        timing.read_ms += user.sys.uptime_ms().saturating_sub(mark)
+        if count < 0 {
+            return .Err(Failure.Code(count))
+        }
+        if count == 0 {
+            return .Ok(copied)
+        }
+        let offset: u64 = 0
+        let mark = user.sys.uptime_ms()
+        while offset < count.to_u64() {
+            let written = user.sys.write(output, buffer[offset..count.to_u64()])
+            if written <= 0 {
+                return .Err(Failure.Code(if written == 0 { -(common.errno.EIO.to_i64()) } else { written }))
+            }
+            offset += written.to_u64()
+        }
+        timing.write_ms += user.sys.uptime_ms().saturating_sub(mark)
+        copied += count.to_u64()
+        show_progress(copied, input.len, common.progress.COPY, mut shown)
+        if budget.tick(user.sys.uptime_ms(), count.to_u64()) {
+            user.sys.yield_now()
+        }
+    }
+}
+
+/// How long a slow copy took and where the time went.
+pub fn timing_lines(copied: u64, timing: Timing, lang: common.i18n.Lang) -> Vec<str> {
+    let lines: Vec<str> = Vec.new()
+    if timing.total_ms < SLOW_COPY_MS || copied == 0 {
+        return lines
+    }
+    let time = uptime_text(timing.total_ms / 1000, lang)
+    let per_second = copied.saturating_mul(1000) / std.num.max(timing.total_ms, 1)
+    lines.push("  ${common.format.format_size_into(copied)} ${common.i18n.text(common.i18n.Msg.CopyStatIn, lang)} ${time} (${rate(per_second)})")
+    if timing.total_ms < SLOW_COPY_DETAIL_MS {
+        return lines
+    }
+    let stages: [(common.i18n.Msg, u64); 4] = [
+        (common.i18n.Msg.CopyStatOpen, timing.open_ms),
+        (common.i18n.Msg.CopyStatPrepare, timing.prepare_ms),
+        (common.i18n.Msg.CopyStatRead, timing.read_ms),
+        (common.i18n.Msg.CopyStatWrite, timing.write_ms),
+    ]
+    let shown: Vec<str> = Vec.new()
+    for (name, ms) in stages {
+        shown.push("${common.i18n.text(name, lang)} ${ms / 1000}.${ms % 1000 / 100} s")
+    }
+    lines.push("  ${rs.join(shown, ", ")}")
+    lines
+}
+
+priv fn rate(bytes_per_second: u64) -> str {
+    let kb = bytes_per_second / 1024
+    if kb >= 1024 {
+        "${kb / 1024}.${kb % 1024 * 10 / 1024} MB/s"
+    } else {
+        "${kb} KB/s"
+    }
+}
+
+pub fn uptime_text(seconds: u64, lang: common.i18n.Lang) -> str {
+    common.format.format_uptime_into(seconds, common.format.UptimeUnits {
+        days: common.i18n.text(common.i18n.Msg.UptimeDays, lang),
+        hours: common.i18n.text(common.i18n.Msg.UptimeHours, lang),
+        minutes: common.i18n.text(common.i18n.Msg.UptimeMinutes, lang),
+        seconds: common.i18n.text(common.i18n.Msg.UptimeSeconds, lang),
+    })
+}
