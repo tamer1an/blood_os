@@ -1,69 +1,65 @@
+/// The keys and values of every token so far, as 16-bit floats, and the sums over them.
 namespace lm.model.attention.kv
 
-/// Keys and values per layer: 16-bit floats when `half`, else 32-bit. The unused pair stays empty.
 pub struct KvCache {
-    pub half: bool
-    pub keys16: Vec<Vec<u16>>
-    pub values16: Vec<Vec<u16>>
-    pub keys: Vec<Vec<f32>>
-    pub values: Vec<Vec<f32>>
+    pub keys: Vec<Vec<f16>>
+    pub values: Vec<Vec<f16>>
 }
 
-pub fn KvCache.new(layers: u64, capacity: u64, kv_dim: u64, half: bool) -> Option<KvCache> {
+pub fn KvCache.new(layers: u64, capacity: u64, kv_dim: u64) -> Option<KvCache> {
     let len = (try capacity.checked_mul(kv_dim)).ok()?
-    let cache = KvCache { half, keys16: Vec.new(), values16: Vec.new(), keys: Vec.new(), values: Vec.new() }
+    let cache = KvCache { keys: Vec.new(), values: Vec.new() }
     for _ in 0..layers {
-        if half {
-            cache.keys16.push(lm.model.zeroed_u16(len)?)
-            cache.values16.push(lm.model.zeroed_u16(len)?)
-        } else {
-            cache.keys.push(lm.model.zeroed_f32(len)?)
-            cache.values.push(lm.model.zeroed_f32(len)?)
-        }
+        cache.keys.push(lm.model.zeroed_f16(len)?)
+        cache.values.push(lm.model.zeroed_f16(len)?)
     }
     .Some(cache)
 }
 
 pub fn KvCache.store(mut this: KvCache, layer_: u64, position: u64, kv_dim: u64, key: [f32], value: [f32]) {
     let start = position * kv_dim
-    if this.half {
-        encode_half_row(key, mut this.keys16[layer_][start..start + kv_dim])
-        encode_half_row(value, mut this.values16[layer_][start..start + kv_dim])
-    } else {
-        rs.copy(mut this.keys[layer_][start..start + kv_dim], key)
-        rs.copy(mut this.values[layer_][start..start + kv_dim], value)
-    }
+    encode(key, mut this.keys[layer_][start..start + kv_dim])
+    encode(value, mut this.values[layer_][start..start + kv_dim])
 }
 
-priv fn encode_half_row(src: [f32], mut dst: [u16]) {
+priv fn encode(src: [f32], mut dst: [f16]) {
     let len = std.num.min(src.len(), dst.len())
-    for index in 0..len {
-        dst[index] = lm.quant.half.encode_f16(src[index])
+    let whole = len & ~7
+    for index in 0..whole / 8 {
+        std.simd.f16x8.store_slice(std.simd.f32x8.to_f16(std.simd.f32x8.load_slice(src, index * 8)), mut dst, index * 8)
+    }
+    for index in whole..len {
+        dst[index] = src[index].to_f16()
     }
 }
 
-pub fn dot_f32(left: [f32], right: [f32]) -> f32 {
-    let len = std.num.min(left.len(), right.len())
-    let sum: f32 = 0.0f32
-    for index in 0..len {
-        sum += left[index] * right[index]
-    }
-    sum
+@inline(always)
+priv fn load(values: [f16], at: u64) -> simd<f32, 8> {
+    std.simd.f16x8.to_f32(std.simd.f16x8.load_slice(values, at))
 }
 
-pub fn dot_half(query: [f32], key: [u16]) -> f32 {
+pub fn dot(query: [f32], key: [f16]) -> f32 {
     let len = std.num.min(query.len(), key.len())
-    let sum: f32 = 0.0f32
-    for index in 0..len {
-        sum += query[index] * lm.quant.half.f16(key[index])
+    let whole = len & ~7
+    let total = std.simd.f32x8.splat(0.0)
+    for index in 0..whole / 8 {
+        total = total + std.simd.f32x8.load_slice(query, index * 8) * load(key, index * 8)
+    }
+    let sum = std.simd.f32x8.reduce_add(total)
+    for index in whole..len {
+        sum += query[index] * key[index].to_f32()
     }
     sum
 }
 
-pub fn add_scaled_half(mut out: [f32], value: [u16], weight: f32) {
+pub fn add_scaled(mut out: [f32], value: [f16], weight: f32) {
     let len = std.num.min(out.len(), value.len())
-    for index in 0..len {
-        out[index] += weight * lm.quant.half.f16(value[index])
+    let whole = len & ~7
+    let factor = std.simd.f32x8.splat(weight)
+    for index in 0..whole / 8 {
+        std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(out, index * 8) + factor * load(value, index * 8), mut out, index * 8)
+    }
+    for index in whole..len {
+        out[index] += weight * value[index].to_f32()
     }
 }
-

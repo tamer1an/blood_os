@@ -62,10 +62,10 @@ pub fn zeroed_f32(len: u64) -> Option<Vec<f32>> {
     .Some(values)
 }
 
-pub fn zeroed_u16(len: u64) -> Option<Vec<u16>> {
-    let values: Vec<u16> = Vec.new()
+pub fn zeroed_f16(len: u64) -> Option<Vec<f16>> {
+    let values: Vec<f16> = Vec.new()
     rs.try_reserve_exact(mut values, len).ok()?
-    rs.resize(mut values, len, 0)
+    rs.resize(mut values, len, std.f16.from_bits(0))
     .Some(values)
 }
 

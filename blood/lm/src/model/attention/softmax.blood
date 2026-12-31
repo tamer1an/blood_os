@@ -1,5 +1,6 @@
 namespace lm.model.attention.softmax
 
+/// Turns scores into shares that add up to one.
 pub fn softmax(mut values: [f32]) {
     let max = std.f32.NEG_INFINITY
     for value in values {
@@ -7,11 +8,17 @@ pub fn softmax(mut values: [f32]) {
             max = value
         }
     }
-    let sum: f32 = 0.0f32
-    for value in mut values {
-        let exponent = std.f32.exp(value - max)
-        value = exponent
-        sum += exponent
+    let whole = values.len() & ~7
+    let total = std.simd.f32x8.splat(0.0)
+    for index in 0..whole / 8 {
+        let share = exp(std.simd.f32x8.load_slice(values, index * 8) - std.simd.f32x8.splat(max))
+        std.simd.f32x8.store_slice(share, mut values, index * 8)
+        total = total + share
+    }
+    let sum = std.simd.f32x8.reduce_add(total)
+    for index in whole..values.len() {
+        values[index] = std.f32.exp(values[index] - max)
+        sum += values[index]
     }
     let inverse = 1.0 / sum
     for value in mut values {
@@ -19,3 +26,25 @@ pub fn softmax(mut values: [f32]) {
     }
 }
 
+/// e to the `value`, for values up to 0: 2^n times a polynomial for the rest.
+@inline(always)
+pub fn exp(value: simd<f32, 8>) -> simd<f32, 8> {
+    let power = std.simd.f32x8.max(value * std.simd.f32x8.splat(1.4426950408889634), std.simd.f32x8.splat(-126.0))
+    // At this size a float has no bits left for a fraction, so the sum is rounded.
+    let shift = std.simd.f32x8.splat(12582912.0)
+    let whole = power + shift - shift
+    let z = (power - whole) * std.simd.f32x8.splat(0.6931471805599453)
+    let sum = std.simd.f32x8.splat(1.0 / 720.0)
+    let terms: [f32; 6] = [1.0 / 120.0, 1.0 / 24.0, 1.0 / 6.0, 0.5, 1.0, 1.0]
+    for term in terms {
+        sum = sum * z + std.simd.f32x8.splat(term)
+    }
+    sum * power_of_two(std.simd.f32x8.to_i32(whole))
+}
+
+@inline(always)
+priv fn power_of_two(exponent: simd<i32, 8>) -> simd<f32, 8> {
+    let bits = [0u8; 32]
+    std.simd.i32x8.store(std.simd.i32x8.wrapping_add(exponent, std.simd.i32x8.splat(127)) << 23, mut bits, 0)
+    std.simd.f32x8.load(bits, 0)
+}

@@ -60,9 +60,3 @@ _longjmp:
 .globl build_stamp, build_stamp_end
 build_stamp: .incbin "stamp"
 build_stamp_end:
-
-/* The chat program enters Blood a second time, with a slice over a file the kernel mapped. */
-.section .text.chat_on_image, "ax"
-.globl chat_on_image
-chat_on_image:
-    jmp chat_session

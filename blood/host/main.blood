@@ -1,0 +1,119 @@
+/// Runs MindLM on the development machine, to compare it with other engines and to measure it.
+namespace host
+
+priv const USAGE: str = "usage:
+  mindlm chat <model.gguf> [-n TOKENS] [-c CONTEXT] [--think] <text>
+  mindlm tokenize <model.gguf> <text>
+  mindlm logits <model.gguf> <text>
+"
+
+fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let words: Vec<str> = Vec.new()
+    let limit: u64 = 128
+    let context: u64 = 2048
+    let think = false
+    let at: u64 = 0
+    while std.sys.Env.arg(at) is .Some(word) {
+        at += 1
+        if word == "-n" || word == "-c" {
+            let value = rs.parse_u64(std.sys.Env.arg(at) ?? "").ok() ?? 0
+            at += 1
+            if word == "-n" { limit = value } else { context = value }
+        } else if word == "--think" {
+            think = true
+        } else {
+            words.push(word)
+        }
+    }
+    if words.len() < 3 {
+        say(USAGE)?
+        return
+    }
+    let image = std.sys.Fs.read(words[1])?
+    let text = rs.join(words[2..], " ")
+    let result: Result<str, str> = match words[0] {
+        "chat" => chat(image, text, limit, context, think)
+        "tokenize" => tokenize(image, text)
+        "logits" => logits(image, text)
+        _ => .Err(USAGE)
+    }
+    match result {
+        .Ok(line) => say("${line}\n")?
+        .Err(why) => say("error: ${why}\n")?
+    }
+}
+
+priv fn say(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(std.bytes.of_str(text))?
+}
+
+priv fn tokenize(image: [u8], text: str) -> Result<str, str> {
+    let gguf = lm.gguf.Gguf.open(image).map_err({ move error => "${error}" })?
+    let tokenizer = lm.tokenizer.Tokenizer.from_gguf(gguf).map_err({ move error => "${error}" })?
+    .Ok(numbers(tokenizer.encode_to_vec(text)))
+}
+
+priv fn numbers(ids: [u32]) -> str {
+    let shown: Vec<str> = ["${id}" for id in ids]
+    rs.join(shown, " ")
+}
+
+/// The ten likeliest tokens after `text`.
+priv fn logits(image: [u8], text: str) -> Result<str, str> {
+    let gguf = lm.gguf.Gguf.open(image).map_err({ move error => "${error}" })?
+    let tokenizer = lm.tokenizer.Tokenizer.from_gguf(gguf).map_err({ move error => "${error}" })?
+    let tokens = tokenizer.encode_to_vec(text)
+    let model = lm.model.Model.from_mapped(image, tokens.len() + 1).map_err({ move error => "${error}" })?
+    let values = model.logits_buffer().map_err({ move error => "${error}" })?
+    model.forward_batch(image, tokens, { => false }).map_err({ move error => "${error}" })?
+    model.logits(image, mut values).map_err({ move error => "${error}" })?
+    let lines: Vec<str> = Vec.new()
+    for _ in 0..10 {
+        let best: u64 = 0
+        for id in 0..values.len() {
+            if values[id] > values[best] {
+                best = id
+            }
+        }
+        lines.push("${best} ${rs.fixed(values[best], 4)}")
+        values[best] = std.f32.NEG_INFINITY
+    }
+    .Ok(rs.join(lines, "\n"))
+}
+
+/// The likeliest answer, its token numbers and the time it took.
+priv fn chat(image: [u8], text: str, limit: u64, context: u64, think: bool) -> Result<str, str> needs { std.sys.Clock } {
+    let gguf = lm.gguf.Gguf.open(image).map_err({ move error => "${error}" })?
+    let tokenizer = lm.tokenizer.Tokenizer.from_gguf(gguf).map_err({ move error => "${error}" })?
+    let format = lm.chat.ChatFormat.from_gguf(gguf).map_err({ move error => "${error}" })?
+    let stops = format.stop_ids(tokenizer).map_err({ move error => "${error}" })?
+    let model = lm.model.Model.from_mapped(image, context).map_err({ move error => "${error}" })?
+    let values = model.logits_buffer().map_err({ move error => "${error}" })?
+    let sampler = lm.sampling.SamplingProfile.bench().sampler().map_err({ move error => "${error}" })?
+    let tokens = tokenizer.encode_to_vec(format.prompt_with(.None, text, think))
+    let start = std.sys.Clock.now()
+    model.forward_batch(image, tokens, { => false }).map_err({ move error => "${error}" })?
+    model.logits(image, mut values).map_err({ move error => "${error}" })?
+    let ready = std.sys.Clock.now()
+    let ids: Vec<u32> = Vec.new()
+    let decoder = tokenizer.stream()
+    let reply: str = ""
+    while ids.len() < limit && model.position() < context {
+        let next = sampler.pick_with_history(mut values, []).map_err({ move error => "${error}" })?
+        if rs.has(stops, next) {
+            break
+        }
+        ids.push(next)
+        reply.push(decoder.push(next))
+        model.forward(image, next, { => false }).map_err({ move error => "${error}" })?
+        model.logits(image, mut values).map_err({ move error => "${error}" })?
+    }
+    reply.push(decoder.finish())
+    let done = std.sys.Clock.now()
+    .Ok("${reply}\nids        : ${numbers(ids)}\nprompt     : ${tokens.len()} tokens, ${rate(tokens.len(), ready - start)}\ngenerated  : ${ids.len()} tokens, ${rate(ids.len(), done - ready)}")
+}
+
+priv fn rate(tokens: u64, ns: u64) -> str {
+    let seconds = std.num.max(ns, 1).to_f64() / 1e9
+    "${rs.fixed(seconds.to_f32(), 2)} s (${rs.fixed((tokens.to_f64() / seconds).to_f32(), 2)} tok/s)"
+}

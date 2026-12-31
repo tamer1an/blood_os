@@ -14,9 +14,12 @@ KEYS = {" ": "spc", "\n": "ret", ".": "dot", "/": "slash", "-": "minus", ",": "c
 SHIFTED = {"_": "minus", ":": "semicolon", "?": "slash", "!": "1", ">": "dot", "<": "comma", "|": "backslash",
            '"': "apostrophe", "+": "equal", "*": "8", "(": "9", ")": "0"}
 
+# Without it QEMU works out every instruction itself, which takes about 60 times as long.
+KVM = Path("/dev/kvm").exists()
+
 
 class Machine:
-    def __init__(self, out: Path, name: str, args: list[str], memory: str = "256M"):
+    def __init__(self, out: Path, name: str, args: list[str], memory: str = "256M", cpu: str = "max"):
         self.dir = out / "vm" / name
         shutil.rmtree(self.dir, ignore_errors=True)
         self.dir.mkdir(parents=True)
@@ -25,12 +28,12 @@ class Machine:
         shutil.copy2(OVMF / "OVMF_VARS_4M.fd", self.dir / "vars.fd")
         qmp = self.dir / "qmp"
         command = [
-            "qemu-system-x86_64", "-m", memory, "-cpu", "max", "-smp", "4", "-display", "none", "-net", "none",
+            "qemu-system-x86_64", "-m", memory, "-cpu", cpu, "-smp", "4", "-display", "none", "-net", "none",
             "-serial", f"file:{self.log}", "-qmp", f"unix:{qmp},server=on,wait=off",
             "-drive", f"if=pflash,format=raw,readonly=on,file={OVMF / 'OVMF_CODE_4M.fd'}",
             "-drive", f"if=pflash,format=raw,file={self.dir / 'vars.fd'}", *args,
         ]
-        if Path("/dev/kvm").exists():
+        if KVM:
             command += ["-enable-kvm"]
         self.process = subprocess.Popen(command)
         deadline = time.monotonic() + 10

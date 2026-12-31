@@ -10,3 +10,12 @@ test "extreme values stay finite and sum to one" {
     assert values[1] < 1e-6
 }
 
+
+test "exp is right to a few units in the last place" {
+    for step in 0..2000u64 {
+        let x = -(step.to_f32()) * 0.04
+        let found = exp(std.simd.f32x8.splat(x)).lane(5)
+        let expected = std.f32.exp(x)
+        assert (found - expected).abs() <= expected * (1e-6 - x * 1e-7)
+    }
+}

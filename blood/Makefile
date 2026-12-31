@@ -50,6 +50,17 @@ $(OUT)/user/smoke.elf $(OUT)/user/fault.elf: $(OUT)/user/%.elf: $(OUT)/user/%.o 
 	$(LINK_USER) -o $@ $<
 $(OUT)/user/%.elf: $(OUT)/user/start.o $(OUT)/user/user.o $(OUT)/user/programs.a rt/user.ld
 	$(LINK_USER) --defsym=user_main=$*_main -o $@ $(OUT)/user/start.o $(OUT)/user/user.o $(OUT)/user/programs.a
+# Chat has its inner half a second time, for CPUs with AVX2. Only three of its names stay visible.
+FAST := chat_session blood_last_trap_code blood_last_trap_msg
+$(OUT)/user/fast.a: $(USER_SRC) tools/clang-user
+	@mkdir -p $(OUT)/user
+	cd user && BLOOD_CPU=x86-64-v3 BLOOD_CC=$(CURDIR)/tools/clang-user blood build user --emit staticlib --target linux-x64 -o $@
+$(OUT)/user/fast.o: $(OUT)/user/fast.a
+	ld.lld-19 -r $(FAST:%=-u %) -o $@ $<
+	llvm-objcopy-19 $(FAST:%=--keep-global-symbol=%) $@
+	llvm-objcopy-19 $(foreach name,$(FAST),--redefine-sym $(name)=fast_$(name:blood_%=%)) $@
+$(OUT)/user/chat.elf: $(OUT)/user/start.o $(OUT)/user/user.o $(OUT)/user/chat.o $(OUT)/user/fast.o $(OUT)/user/programs.a rt/user.ld
+	$(LINK_USER) --defsym=user_main=chat_main -o $@ $(filter %.o %.a,$^)
 $(OUT)/assets.obj: rt/assets.S stamp $(CARRIED) $(wildcard assets/fonts/*)
 	$(CC) -I$(OUT) -Iassets/fonts -c $< -o $@
 $(OUT)/BOOTX64.EFI: $(OUT)/host.obj $(OUT)/cpu.obj $(OUT)/entry.obj $(OUT)/assets.obj $(OUT)/kernel.lib
@@ -59,7 +70,10 @@ test:
 	python3 tools/slots.py && blood check . && blood test .
 boot-test: build
 	python3 tools/boot_test.py $(OUT)
-vm-test: build $(DISK_PROGRAMS)
+# MindLM for the development machine, for comparisons and measurements.
+$(OUT)/mindlm: $(shell find host rs lm -name '*.blood')
+	BLOOD_CPU=$(or $(MINDLM_CPU),x86-64-v3) blood build host --release -o $@
+vm-test: build $(DISK_PROGRAMS) $(OUT)/mindlm
 	python3 tools/vm_test.py $(OUT)
 clean:
 	rm -rf $(OUT)

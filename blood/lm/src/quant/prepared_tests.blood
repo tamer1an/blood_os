@@ -3,10 +3,9 @@ namespace lm.quant.prepared
 test "zero input has zero scale and quants" {
     let prepared = PreparedInput.default()
     rs.unwrap_ok(prepared.prepare([0.0f32; 64]))
-    assert prepared.values == Vec.filled(64, 0i8)
+    assert prepared.pairs == Vec.filled(64, 0i16)
     assert prepared.scales == Vec.filled(2, 0.0f32)
     assert prepared.scaled_sums == Vec.filled(2, 0.0f32)
-    assert prepared.corrections == Vec.filled(16, 0.0f32)
     assert prepared.offsets == Vec.filled(16, 0i32)
 }
 
@@ -17,14 +16,11 @@ test "quantizes to signed range with block scale" {
     input[16] = 0.5
     let prepared = PreparedInput.default()
     rs.unwrap_ok(prepared.prepare(input))
-    assert prepared.values[0] == 127
-    assert prepared.values[1] == -64
-    assert prepared.values[16] == 32
+    assert prepared.value(0) == 127
+    assert prepared.value(1) == -64
+    assert prepared.value(16) == 32
     assert (prepared.scales[0] - 2.0f32 / 127.0).abs() < 1e-9
     assert (prepared.scaled_sums[0] - prepared.scales[0] * 95.0).abs() < 1e-9
-    assert prepared.corrections[0] == -32.0 * 63.0
-    assert prepared.corrections[4] == -32.0 * 32.0
-    assert prepared.corrections[1] == 0.0
     assert prepared.offsets[0] == 16i32 * 63
     assert prepared.offsets[4] == 16i32 * 32
     assert prepared.offsets[1] == 0
@@ -36,8 +32,8 @@ test "negative extreme is clamped" {
     input[1] = 1.0
     let prepared = PreparedInput.default()
     rs.unwrap_ok(prepared.prepare(input))
-    assert prepared.values[0] == -127
-    assert prepared.values[1] == 127
+    assert prepared.value(0) == -127
+    assert prepared.value(1) == 127
 }
 
 test "blocks are quantized independently" {
@@ -46,8 +42,8 @@ test "blocks are quantized independently" {
     input[32] = 10.0
     let prepared = PreparedInput.default()
     rs.unwrap_ok(prepared.prepare(input))
-    assert prepared.values[0] == 127
-    assert prepared.values[32] == 127
+    assert prepared.value(0) == 127
+    assert prepared.value(32) == 127
     assert (prepared.scales[0] - 1.0f32 / 127.0).abs() < 1e-9
     assert (prepared.scales[1] - 10.0f32 / 127.0).abs() < 1e-9
 }
@@ -59,26 +55,24 @@ test "prepare reuses buffers for repeated and smaller inputs" {
     rs.unwrap_ok(prepared.prepare(small))
     rs.unwrap_ok(prepared.prepare(large))
     assert prepared.len() == 256
-    assert prepared.values[0] == 127
+    assert prepared.value(0) == 127
     assert prepared.scales.len() == 8
-    let values_capacity = prepared.values.cap()
+    let values_capacity = prepared.pairs.cap()
     let scales_capacity = prepared.scales.cap()
-    let corrections_capacity = prepared.corrections.cap()
     rs.unwrap_ok(prepared.prepare(large))
-    assert prepared.values.cap() == values_capacity
+    assert prepared.pairs.cap() == values_capacity
     assert prepared.scales.cap() == scales_capacity
-    assert prepared.corrections.cap() == corrections_capacity
     rs.unwrap_ok(prepared.prepare(small))
     assert prepared.len() == 64
     assert prepared.scales.len() == 2
     rs.unwrap_ok(prepared.prepare(Vec.filled(64, 0.0f32)))
-    assert prepared.values == Vec.filled(64, 0i8)
+    assert prepared.pairs == Vec.filled(64, 0i16)
     assert prepared.offsets == Vec.filled(16, 0i32)
 }
 
 test "rejects overflowing prepared buffer size" {
     let prepared = PreparedInput.default()
-    assert prepared.reset_output(std.u64.MAX / 32 + 1).is_err()
+    assert prepared.resize(std.u64.MAX / 32 + 1).is_err()
 }
 
 /// Blood's allocator rounds a block up to its size class, so capacity may exceed the request.
@@ -88,17 +82,37 @@ priv fn fits(cap: u64, wanted: u64) -> bool {
 
 test "allocations match accounted capacity" {
     let prepared = PreparedInput.default()
-    rs.unwrap_ok(prepared.reset_output(1))
-    assert fits(prepared.values.cap(), 32)
+    rs.unwrap_ok(prepared.resize(1))
+    assert fits(prepared.pairs.cap(), 32)
     assert fits(prepared.scales.cap(), 1)
     assert fits(prepared.scaled_sums.cap(), 1)
-    assert fits(prepared.corrections.cap(), 8)
     assert fits(prepared.offsets.cap(), 8)
     rs.unwrap_ok(prepared.prepare([0.0f32; 64]))
-    assert fits(prepared.values.cap(), 64)
+    assert fits(prepared.pairs.cap(), 64)
     assert fits(prepared.scales.cap(), 2)
     assert fits(prepared.scaled_sums.cap(), 2)
-    assert fits(prepared.corrections.cap(), 16)
     assert fits(prepared.offsets.cap(), 16)
 }
 
+
+test "halves round to the even number and nothing leaves the range" {
+    let input: Vec<f32> = Vec.filled(32, 0.0f32)
+    input[0] = 127.0
+    input[1] = 0.5
+    input[2] = 1.5
+    input[3] = -2.5
+    input[31] = -127.0
+    let prepared = PreparedInput.default()
+    rs.unwrap_ok(prepared.prepare(input))
+    assert prepared.pairs[..2] == [127i16, 2] && prepared.pairs[16..18] == [0i16, -2]
+    assert prepared.value(31) == -127
+}
+
+test "what is not a number does not stop the program" {
+    let input: Vec<f32> = Vec.filled(32, 1.0f32)
+    input[3] = std.f32.NAN
+    input[9] = std.f32.INFINITY
+    let prepared = PreparedInput.default()
+    rs.unwrap_ok(prepared.prepare(input))
+    assert prepared.len() == 32
+}

@@ -131,20 +131,6 @@ test "dispatcher matches scalar" {
     }
 }
 
-test "simd matches scalar" {
-    if !lm.quant.dot_simd.detect.supported() {
-        return
-    }
-    for kind in VECTORIZED {
-        let src = weights(kind, 5)
-        let len = element_count(kind, src.len())
-        let values_in = input(len)
-        let expected = rs.unwrap_ok(lm.quant.dot_scalar.dot(kind, src, values_in))
-        let found = rs.unwrap(lm.quant.dot_simd.dot(kind, src, values_in))
-        assert_close(found, expected, magnitude(kind, src, values_in), kind.name())
-    }
-}
-
 test "rows match single row dots" {
     for kind in SUPPORTED {
         let (src, row_bytes) = layered(kind)

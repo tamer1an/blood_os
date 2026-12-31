@@ -76,9 +76,7 @@ pub fn run(image: [u8], net: lm.model.Net, mut st: lm.model.State, tokens: [u32]
     let hidden = net.config.hidden
     let offset = (last - 1) * hidden
     lm.model.rope.rms_norm(scratch.x[offset..offset + hidden], net.output_norm, net.config.rms_epsilon, mut st.norm)
-    if lm.quant.dot_simd.prepared_possible() {
-        st.prepared.prepare(st.norm).map_err({ move _ => lm.model.error.ModelError.Memory })?
-    }
+    st.prepared.prepare(st.norm).map_err({ move _ => lm.model.error.ModelError.Memory })?
     st.position = base
     .Ok(())
 }
@@ -188,9 +186,6 @@ priv fn norm_rows(input: [f32], gain: [f32], epsilon: f32, count: u64, width: u6
 }
 
 priv fn prepare_batch(mut prepared: [lm.quant.prepared.PreparedInput], input: [f32], count: u64, width: u64) -> Result<(), lm.model.error.ModelError> {
-    if !lm.quant.dot_simd.prepared_possible() {
-        return .Ok(())
-    }
     for index in 0..std.num.min(prepared.len(), count) {
         let start = index * width
         prepared[index].prepare(input[start..start + width]).map_err({ move _ => lm.model.error.ModelError.Memory })?

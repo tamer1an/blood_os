@@ -1,0 +1,80 @@
+namespace lm.quant.int8
+
+priv const KINDS: [lm.gguf.types.TensorType; 6] = [
+    lm.gguf.types.TensorType.Q4_0, lm.gguf.types.TensorType.Q5_0, lm.gguf.types.TensorType.Q8_0,
+    lm.gguf.types.TensorType.Q4K, lm.gguf.types.TensorType.Q5K, lm.gguf.types.TensorType.Q6K,
+]
+
+/// Blocks of random bytes with scales of a sensible size; in the last one every weight is at an
+/// end of its range.
+priv fn build(kind: lm.gguf.types.TensorType, blocks: u64) -> Vec<u8> {
+    let size = kind.layout().bytes
+    let src: Vec<u8> = Vec.filled(size * blocks, 0u8)
+    let state: u32 = 0x1234_5678
+    for b in 0..blocks {
+        for at in 0..size {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223)
+            src[b * size + at] = if b + 1 < blocks { (state >> 16).to_u8() } else if at % 3 == 0 { 0x80 } else if at % 3 == 1 { 0x7F } else { 0xFF }
+        }
+        let scales: Vec<u64> = match kind {
+            lm.gguf.types.TensorType.Q4K | lm.gguf.types.TensorType.Q5K => rs.vec_of([0u64, 2])
+            lm.gguf.types.TensorType.Q6K => rs.vec_of([208u64])
+            _ => rs.vec_of([0u64])
+        }
+        for at in scales {
+            src[b * size + at] = 0
+            src[b * size + at + 1] = 0x38 + (at * 2).to_u8() % 8
+        }
+    }
+    src
+}
+
+priv fn make_input(len: u64) -> Vec<f32> {
+    [((i * 17 + i / 32 * 5) % 41).to_f32() * 0.07 * (((i / 32 * 37 + 11) % 13).to_f32() + 0.5) - 1.4 for i in 0..len]
+}
+
+test "matches the decoded weights" {
+    for kind in KINDS {
+        let layout = kind.layout()
+        let blocks: u64 = if layout.elements == 256 { 2 } else { 5 }
+        let rows: u64 = 3
+        let row_bytes = layout.bytes * blocks
+        let row_len = layout.elements * blocks
+        let src = build(kind, blocks * rows)
+        let input = lm.quant.prepared.PreparedInput.default()
+        rs.unwrap_ok(input.prepare(make_input(row_len)))
+        // Every second place belongs to another token.
+        let got: Vec<f32> = Vec.filled(rows * 2, 77.0f32)
+        assert dot_rows(kind, src, row_bytes, input, 1, 2, mut got)
+        let decoded: Vec<f32> = Vec.filled(row_len * rows, 0.0f32)
+        rs.unwrap_ok(lm.quant.dequantize(kind, src, mut decoded))
+        for r in 0..rows {
+            let sum: f64 = 0.0
+            let magnitude: f64 = 1.0
+            for i in 0..row_len {
+                let term = decoded[r * row_len + i].to_f64() * input.value(i).to_f64() * input.scales[i / 32].to_f64()
+                sum += term
+                magnitude += term.abs()
+            }
+            assert (got[r * 2 + 1].to_f64() - sum).abs() <= 1e-5 * magnitude
+            assert got[r * 2] == 77.0
+        }
+    }
+}
+
+test "zero input gives zero" {
+    for kind in KINDS {
+        let layout = kind.layout()
+        let input = lm.quant.prepared.PreparedInput.default()
+        rs.unwrap_ok(input.prepare(Vec.filled(layout.elements, 0.0f32)))
+        let out = [1.0f32; 2]
+        assert dot_rows(kind, build(kind, 2), layout.bytes, input, 0, 1, mut out)
+        assert out == [0.0f32, 0.0]
+    }
+}
+
+test "leaves other formats to the scalar code" {
+    let out = [1.0f32; 1]
+    assert !dot_rows(lm.gguf.types.TensorType.F32, [0u8; 128], 128, lm.quant.prepared.PreparedInput.default(), 0, 1, mut out)
+    assert out == [1.0f32]
+}

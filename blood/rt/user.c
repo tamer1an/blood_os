@@ -314,6 +314,34 @@ double floor(double x) {
     return t > x ? t - 1.0 : t;
 }
 
+/* ---- 16-bit floats, for a CPU that cannot convert them ------------------------------------------ */
+
+static float as_float(uint32_t bits) { float x; memcpy(&x, &bits, sizeof x); return x; }
+static uint32_t as_bits(float x) { uint32_t bits; memcpy(&bits, &x, sizeof bits); return bits; }
+
+float __extendhfsf2(_Float16 x) {
+    uint16_t half;
+    memcpy(&half, &x, sizeof half);
+    uint32_t sign = (uint32_t)(half & 0x8000) << 16, rest = half & 0x7FFF;
+    if (rest >= 0x7C00) return as_float(sign | 0x7F800000 | (rest & 0x3FF) << 13 | (rest > 0x7C00) << 22);
+    if (rest < 0x400) return as_float(sign | as_bits((float)rest * 0x1p-24f));
+    return as_float(sign | ((rest << 13) + (112u << 23)));
+}
+
+/* To the nearest one, halves to the even one. */
+_Float16 __truncsfhf2(float x) {
+    uint32_t bits = as_bits(x), sign = bits >> 16 & 0x8000, rest = bits & 0x7FFFFFFF, half;
+    if (rest > 0x7F800000) half = 0x7E00 | (rest >> 13 & 0x3FF);
+    else if (rest >= 0x477FF000) half = 0x7C00;
+    /* The sum has the precision of the smallest halves, so adding rounds. */
+    else if (rest < 0x38800000) half = as_bits(as_float(rest) + 0.5f) - as_bits(0.5f);
+    else half = (rest - (112u << 23) + 0xFFF + (rest >> 13 & 1)) >> 13;
+    uint16_t out = (uint16_t)(sign | half);
+    _Float16 y;
+    memcpy(&y, &out, sizeof y);
+    return y;
+}
+
 /* ---- memory that Blood code reaches by address -------------------------------------------------- */
 
 void mem_poke(uint64_t at, uint8_t v) { *(volatile uint8_t *)at = v; }
@@ -322,13 +350,19 @@ void mem_poke(uint64_t at, uint8_t v) { *(volatile uint8_t *)at = v; }
 
 int32_t blood_last_trap_code(void);
 const char *blood_last_trap_msg(void);
+/* The copy of the runtime that comes with the AVX2 half of chat; other programs have none. */
+__attribute__((weak)) int32_t fast_last_trap_code(void);
+__attribute__((weak)) const char *fast_last_trap_msg(void);
 uint64_t user_main(void);
 _Noreturn void rt_start(void) {
     uint64_t code = user_main();
-    if (blood_last_trap_code()) {
+    const char *trap = 0;
+    if (blood_last_trap_code()) trap = blood_last_trap_msg();
+    else if (fast_last_trap_code && fast_last_trap_code()) trap = fast_last_trap_msg();
+    if (trap) {
         static const char lead[] = "user program panicked\n";
         sys_call(SYS_WRITE, 2, (uint64_t)lead, sizeof lead - 1, 0);
-        fail(blood_last_trap_msg());
+        fail(trap);
     }
     _exit((int)code);
 }

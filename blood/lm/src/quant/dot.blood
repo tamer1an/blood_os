@@ -11,9 +11,6 @@ pub fn dot(kind: lm.gguf.types.TensorType, weights: [u8], input: [f32]) -> Resul
     if input.len() != expected {
         return .Err(lm.quant.QuantError.InputMismatch { expected, found: input.len() })
     }
-    if lm.quant.dot_simd.dot(kind, weights, input) is .Some(value) {
-        return .Ok(value)
-    }
     lm.quant.dot_scalar.dot(kind, weights, input)
 }
 
@@ -31,13 +28,12 @@ pub fn dot_rows_prepared(
     mut out: [f32],
 ) -> Result<(), lm.quant.QuantError> {
     let row_elements = validate_rows(kind, weights, row_bytes, input, mut out)?
-    if lm.quant.dot_simd.prepared_enabled(kind) {
+    if lm.quant.int8.supports(kind) {
         if prepared.len() != row_elements {
             return .Err(lm.quant.QuantError.PreparedMismatch { expected: row_elements, found: prepared.len() })
         }
-        if lm.quant.dot_simd.dot_rows_prepared(kind, weights, row_bytes, prepared, mut out).is_some() {
-            return .Ok(())
-        }
+        lm.quant.int8.dot_rows(kind, weights, row_bytes, prepared, 0, 1, mut out)
+        return .Ok(())
     }
     run_rows(kind, weights, row_bytes, input, mut out)
 }
@@ -64,9 +60,6 @@ priv fn validate_rows(kind: lm.gguf.types.TensorType, weights: [u8], row_bytes: 
 }
 
 priv fn run_rows(kind: lm.gguf.types.TensorType, weights: [u8], row_bytes: u64, input: [f32], mut out: [f32]) -> Result<(), lm.quant.QuantError> {
-    if lm.quant.dot_simd.dot_rows(kind, weights, row_bytes, input, mut out).is_some() {
-        return .Ok(())
-    }
     for i1 in 0..std.num.min(weights.len() / row_bytes, out.len()) {
         let row = weights[i1 * row_bytes..(i1 + 1) * row_bytes]
         out[i1] = lm.quant.dot_scalar.dot(kind, row, input)?
@@ -99,7 +92,7 @@ pub fn dot_rows_batch_prepared(
     mut out: [f32],
 ) -> Result<(), lm.quant.QuantError> {
     let row_len = validate_batch(kind, weights, row_bytes, inputs, tokens, mut out)?
-    if lm.quant.dot_simd.prepared_enabled(kind) {
+    if lm.quant.int8.supports(kind) {
         if prepared.len() != tokens {
             return .Err(lm.quant.QuantError.PreparedMismatch { expected: tokens, found: prepared.len() })
         }
@@ -108,13 +101,10 @@ pub fn dot_rows_batch_prepared(
                 return .Err(lm.quant.QuantError.PreparedMismatch { expected: row_len, found: entry.len() })
             }
         }
-        if tokens == 1 {
-            if lm.quant.dot_simd.dot_rows_prepared(kind, weights, row_bytes, prepared[0], mut out).is_some() {
-                return .Ok(())
-            }
-        } else if lm.quant.dot_simd.dot_rows_batch_prepared(kind, weights, row_bytes, prepared, tokens, mut out).is_some() {
-            return .Ok(())
+        for token in 0..tokens {
+            lm.quant.int8.dot_rows(kind, weights, row_bytes, prepared[token], token, tokens, mut out)
         }
+        return .Ok(())
     }
     if tokens == 1 {
         return run_rows(kind, weights, row_bytes, inputs, mut out)
@@ -161,9 +151,6 @@ priv fn run_batch(
     row_len: u64,
     mut out: [f32],
 ) -> Result<(), lm.quant.QuantError> {
-    if lm.quant.dot_simd.dot_rows_batch(kind, weights, row_bytes, inputs, tokens, mut out).is_some() {
-        return .Ok(())
-    }
     for token in 0..tokens {
         let input: [f32] = inputs[token * row_len..(token + 1) * row_len]
         for index in 0..weights.len() / row_bytes {

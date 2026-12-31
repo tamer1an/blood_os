@@ -24,9 +24,7 @@ pub fn run(image: [u8], net: lm.model.Net, mut st: lm.model.State, token: u32, s
             return .Err(lm.model.error.ModelError.Cancelled)
         }
         lm.model.rope.rms_norm(st.x, layer_.attn_norm, config.rms_epsilon, mut st.norm)
-        if lm.quant.dot_simd.prepared_possible() {
-            st.prepared.prepare(st.norm).map_err({ move _ => lm.model.error.ModelError.Memory })?
-        }
+        st.prepared.prepare(st.norm).map_err({ move _ => lm.model.error.ModelError.Memory })?
         project_prepared(image, weights, layer_.attn_q, st.norm, st.prepared, mut st.query)?
         lm.model.layer_.add_bias(mut st.query, layer_.attn_q_bias)
         project_prepared(image, weights, layer_.attn_k, st.norm, st.prepared, mut st.key)?
@@ -58,9 +56,7 @@ pub fn run(image: [u8], net: lm.model.Net, mut st: lm.model.State, token: u32, s
         }
         st.attention.store(index, position, st.key, st.value)
         st.attention.attend(index, position, st.query, mut st.attn_out, config.attention_scale, config.attn_logit_softcapping, window)
-        if lm.quant.dot_simd.prepared_possible() {
-            st.prepared.prepare(st.attn_out).map_err({ move _ => lm.model.error.ModelError.Memory })?
-        }
+        st.prepared.prepare(st.attn_out).map_err({ move _ => lm.model.error.ModelError.Memory })?
         project_prepared(image, weights, layer_.attn_output, st.attn_out, st.prepared, mut st.norm)?
         if !layer_.post_attention_norm.is_empty() {
             lm.model.rope.rms_norm_in_place(mut st.norm, layer_.post_attention_norm, config.rms_epsilon)
@@ -70,18 +66,14 @@ pub fn run(image: [u8], net: lm.model.Net, mut st: lm.model.State, token: u32, s
             st.x[i2] += update
         }
         lm.model.rope.rms_norm(st.x, layer_.ffn_norm, config.rms_epsilon, mut st.norm)
-        if lm.quant.dot_simd.prepared_possible() {
-            st.prepared.prepare(st.norm).map_err({ move _ => lm.model.error.ModelError.Memory })?
-        }
+        st.prepared.prepare(st.norm).map_err({ move _ => lm.model.error.ModelError.Memory })?
         project_prepared(image, weights, layer_.ffn_gate, st.norm, st.prepared, mut st.gate)?
         project_prepared(image, weights, layer_.ffn_up, st.norm, st.prepared, mut st.up)?
         for i3 in 0..std.num.min(st.gate.len(), st.up.len()) {
             let up = st.up[i3]
             st.gate[i3] = lm.model.layer_.activate(config.activation, st.gate[i3]) * up
         }
-        if lm.quant.dot_simd.prepared_possible() {
-            st.prepared.prepare(st.gate).map_err({ move _ => lm.model.error.ModelError.Memory })?
-        }
+        st.prepared.prepare(st.gate).map_err({ move _ => lm.model.error.ModelError.Memory })?
         project_prepared(image, weights, layer_.ffn_down, st.gate, st.prepared, mut st.norm)?
         if !layer_.post_ffn_norm.is_empty() {
             lm.model.rope.rms_norm_in_place(mut st.norm, layer_.post_ffn_norm, config.rms_epsilon)
@@ -92,9 +84,7 @@ pub fn run(image: [u8], net: lm.model.Net, mut st: lm.model.State, token: u32, s
         }
     }
     lm.model.rope.rms_norm(st.x, net.output_norm, config.rms_epsilon, mut st.norm)
-    if lm.quant.dot_simd.prepared_possible() {
-        st.prepared.prepare(st.norm).map_err({ move _ => lm.model.error.ModelError.Memory })?
-    }
+    st.prepared.prepare(st.norm).map_err({ move _ => lm.model.error.ModelError.Memory })?
     st.position += 1
     .Ok(())
 }

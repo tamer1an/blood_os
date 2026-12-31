@@ -60,49 +60,45 @@ test "softmax of a single value is one" {
     assert (values[0] - 1.0).abs() < 1e-6
 }
 
-test "half cache matches full cache" {
-    let half = rs.unwrap(Attention.new_with_half(2, 4, 2, 8, 3, true))
-    let full = rs.unwrap(Attention.new_with_half(2, 4, 2, 8, 3, false))
-    for layer_ in 0..2 {
-        for position in 0..3 {
-            let base = (layer_ * 3 + position).to_f32() * 0.1
-            let key: Vec<f32> = [(((x1) % 7).to_f32() - 3.0) * 0.25 + base for x1 in 0..16]
-            let value: Vec<f32> = [(((x2) % 5).to_f32() - 2.0) * 0.5 - base for x2 in 0..16]
-            half.store(layer_, position, key, value)
-            full.store(layer_, position, key, value)
+/// The same as `attend` in plain steps, without rounding the keys and values to 16 bits.
+priv fn reference(keys: Vec<Vec<f32>>, values: Vec<Vec<f32>>, heads: u64, heads_kv: u64, dim: u64, query: [f32], scale: f32, softcap: Option<f32>, start: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.new()
+    for head in 0..heads {
+        let at = head / (heads / heads_kv) * dim
+        let scores: Vec<f32> = Vec.new()
+        for token in start..keys.len() {
+            let score = rs.sum_f32([query[head * dim + i] * keys[token][at + i] for i in 0..dim]) * scale
+            scores.push(std.f32.exp(if softcap is .Some(cap) { std.f32.tanh(score / cap) * cap } else { score }))
+        }
+        let total = rs.sum_f32(scores)
+        for i in 0..dim {
+            out.push(rs.sum_f32([scores[t] / total * values[start + t][at + i] for t in 0..scores.len()]))
         }
     }
-    let query: Vec<f32> = [(((x3) % 9).to_f32() - 4.0) * 0.125 for x3 in 0..32]
-    for layer_ in 0..2 {
-        for position in 0..3 {
-            let half_out: [f32; 32] = [0.0f32; 32]
-            let full_out: [f32; 32] = [0.0f32; 32]
-            attend_default(mut half, layer_, position, query, mut half_out)
-            attend_default(mut full, layer_, position, query, mut full_out)
-            for index in 0..32 {
-                assert (half_out[index] - full_out[index]).abs() < 5e-3
+    out
+}
+
+test "matches plain attention" {
+    // Head sizes with and without a rest after groups of eight.
+    for dim in [8u64, 11, 64] {
+        let attention = rs.unwrap(Attention.new(1, 4, 2, dim, 19))
+        let keys: Vec<Vec<f32>> = Vec.new()
+        let values: Vec<Vec<f32>> = Vec.new()
+        for position in 0..19u64 {
+            let base = position.to_f32() * 0.1
+            keys.push([((x % 7).to_f32() - 3.0) * 0.25 + base for x in 0..2 * dim])
+            values.push([((x % 5).to_f32() - 2.0) * 0.5 - base for x in 0..2 * dim])
+            attention.store(0, position, keys[position], values[position])
+        }
+        let query: Vec<f32> = [((x % 9).to_f32() - 4.0) * 0.125 for x in 0..4 * dim]
+        for (softcap, window) in [(Option<f32>.None, 0u64), (Option<f32>.Some(30.0), 9)] {
+            let out: Vec<f32> = Vec.filled(4 * dim, 0.0f32)
+            attention.attend(0, 18, query, mut out, 0.25, softcap, window)
+            let start: u64 = if window > 0 { 19 - window } else { 0 }
+            let expected = reference(keys, values, 4, 2, dim, query, 0.25, softcap, start)
+            for index in 0..out.len() {
+                assert (out[index] - expected[index]).abs() < 5e-3
             }
         }
     }
 }
-
-test "windowed half cache matches full cache" {
-    let half = rs.unwrap(Attention.new_with_half(1, 2, 1, 8, 5, true))
-    let full = rs.unwrap(Attention.new_with_half(1, 2, 1, 8, 5, false))
-    for position in 0..5u64 {
-        let base = position.to_f32() * 0.1
-        let key: Vec<f32> = [(((x4) % 5).to_f32() - 2.0) * 0.25 + base for x4 in 0..8]
-        let value: Vec<f32> = [(((x5) % 3).to_f32() - 1.0) * 0.5 - base for x5 in 0..8]
-        half.store(0, position, key, value)
-        full.store(0, position, key, value)
-    }
-    let query: Vec<f32> = [(((x6) % 7).to_f32() - 3.0) * 0.125 for x6 in 0..16]
-    let half_out: [f32; 16] = [0.0f32; 16]
-    let full_out: [f32; 16] = [0.0f32; 16]
-    half.attend(0, 4, query, mut half_out, 0.25, .Some(30.0), 2)
-    full.attend(0, 4, query, mut full_out, 0.25, .Some(30.0), 2)
-    for index in 0..16 {
-        assert (half_out[index] - full_out[index]).abs() < 5e-3
-    }
-}
-

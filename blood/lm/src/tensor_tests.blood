@@ -147,6 +147,7 @@ test "dots a row range without copying" {
     let tensor = rs.unwrap_ok(Tensor.load(gguf, "weight"))
     let input: Vec<f32> = Vec.filled(32, 1.0f32)
     let prepared = lm.quant.prepared.PreparedInput.default()
+    rs.unwrap_ok(prepared.prepare(input))
     let out: [f32; 1] = [0.0f32; 1]
     rs.unwrap_ok(tensor.dot_rows_prepared_range([], input, prepared, 1, mut out))
     assert out[0].to_bits() == 0.0f32.to_bits()
@@ -154,10 +155,13 @@ test "dots a row range without copying" {
     assert tensor.dot_rows_prepared_range([], input, prepared, std.u64.MAX, mut out).err() == .Some(TensorError.RowOutOfRange { index: std.u64.MAX, rows: 2 })
     let inputs: Vec<f32> = Vec.filled(64, 1.0f32)
     let prepared_batch: [lm.quant.prepared.PreparedInput; 2] = [lm.quant.prepared.PreparedInput.default(), lm.quant.prepared.PreparedInput.default()]
+    for entry in mut prepared_batch {
+        rs.unwrap_ok(entry.prepare(inputs[..32]))
+    }
     let batch: [f32; 2] = [0.0f32; 2]
     rs.unwrap_ok(tensor.dot_rows_batch_prepared_range([], inputs, prepared_batch, 2, 0, mut batch))
-    assert batch[0].to_bits() == (-256.0f32).to_bits()
-    assert batch[1].to_bits() == (-256.0f32).to_bits()
+    assert (batch[0] + 256.0).abs() < 1e-3
+    assert (batch[1] + 256.0).abs() < 1e-3
 }
 
 test "rejects missing tensor" {

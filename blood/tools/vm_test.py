@@ -6,7 +6,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 import test_model as tiny_model
-from vm import Machine
+from vm import KVM, Machine
 
 OUT = Path(sys.argv[1])
 PROGRAMS = ["hello", "session", "chat"]
@@ -166,6 +166,46 @@ def test_chat():
     log = run("mtype", "-i", path, "::/chat.log")
     assert log.startswith("MINDOS CHAT LOG\napp: chat 0.1.11\n"), log
     assert log.count("--- turn ---") == 2 and log.count("generated: 12 tokens") == 2, log
+
+
+def talk(name: str, path: Path, lines: list[tuple[str, float]], **machine) -> str:
+    """Boots the disk, types the lines and returns what chat wrote to chat.log."""
+    with Machine(OUT, name, [*drive(path, "d0"), "-device", "nvme,serial=A,drive=d0"], **machine) as m:
+        m.wait("USER: prompt")
+        time.sleep(0.5)
+        for line, wait in lines:
+            command(m, line, wait)
+        m.shot("end")
+        healthy(m)
+        command(m, "shutdown", 0)
+        m.process.wait(20)
+    return run("mtype", "-i", path, "::/chat.log")
+
+
+def test_old_cpu():
+    """Chat without AVX takes the other half of the program."""
+    path = disk("old_cpu")
+    model = path.with_suffix(".gguf")
+    model.write_bytes(tiny_model.build())
+    run("mcopy", "-i", path, model, "::/tiny.gguf")
+    log = talk("old_cpu", path, [("chat tiny -i --bench -n 12 -l chat.log", 2), ("Hi", 3), ("exit", 1)], cpu="Nehalem")
+    assert "ids: " + "0 " * 11 + "0\n" in log, log
+
+
+def test_real_model():
+    """The kernel's answer is the host tool's. Needs a model in target/blood/models."""
+    model = OUT / "models" / "smollm2-135m-q4_k_m.gguf"
+    if not model.exists():
+        print(f"skip real_model: no {model}")
+        return
+    path = disk("real_model", 256)
+    run("mcopy", "-i", path, model, "::/smol.gguf")
+    question = "What is the capital of France?"
+    lines = [("chat smol -v -i --bench -n 24 -l chat.log", 8), (question, 12 if KVM else 60), ("exit", 6)]
+    log = talk("real_model", path, lines, memory="1G")
+    answer = run(OUT / "mindlm", "chat", model, "-n", "24", question)
+    expected = [line.split(":")[1].strip() for line in answer.splitlines() if line.startswith("ids")][0]
+    assert f"ids: {expected}\n" in log, (expected, log)
 
 
 def test_usb_input():

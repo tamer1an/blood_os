@@ -1,0 +1,223 @@
+// Dot products of block weights with an input that was rounded to 8 bits. The sums within a block
+// are whole numbers, so every CPU gets the same ones; the vectors compile to whatever the target
+// has, from SSE2 up. `legacy` and `kquant` describe the same formats in scalar code.
+namespace lm.quant.int8
+
+pub fn supports(kind: lm.gguf.types.TensorType) -> bool {
+    match kind {
+        lm.gguf.types.TensorType.Q4_0 | lm.gguf.types.TensorType.Q5_0 | lm.gguf.types.TensorType.Q8_0 => true
+        lm.gguf.types.TensorType.Q4K | lm.gguf.types.TensorType.Q5K | lm.gguf.types.TensorType.Q6K => true
+        _ => false
+    }
+}
+
+/// Writes the product of row `r` to `out[r * stride + first]`. False when the kind has no kernel.
+/// The caller has checked that rows are whole blocks and that `input` covers one.
+pub fn dot_rows(kind: lm.gguf.types.TensorType, weights: [u8], row_bytes: u64, input: lm.quant.prepared.PreparedInput, first: u64, stride: u64, mut out: [f32]) -> bool {
+    if !supports(kind) {
+        return false
+    }
+    for r in 0..weights.len() / row_bytes {
+        let row = weights[r * row_bytes..(r + 1) * row_bytes]
+        out[r * stride + first] = match kind {
+            lm.gguf.types.TensorType.Q4_0 => small_blocks(lm.gguf.types.TensorType.Q4_0, 18, row, input)
+            lm.gguf.types.TensorType.Q5_0 => small_blocks(lm.gguf.types.TensorType.Q5_0, 22, row, input)
+            lm.gguf.types.TensorType.Q8_0 => small_blocks(lm.gguf.types.TensorType.Q8_0, 34, row, input)
+            lm.gguf.types.TensorType.Q4K => q4_k(row, input)
+            lm.gguf.types.TensorType.Q5K => q5_k(row, input)
+            _ => q6_k(row, input)
+        }
+    }
+    true
+}
+
+/// Eight sums of four products each. A 16-bit lane of `weights` holds two unsigned weights of at
+/// most 63, the first one in the low byte.
+@inline(always)
+priv fn sums(weights: simd<i16, 16>, pairs: [i16], block: u64) -> simd<i32, 8> {
+    products(weights & std.simd.i16x16.splat(0xFF), weights >> 8, pairs, block)
+}
+
+@inline(always)
+priv fn products(first: simd<i16, 16>, second: simd<i16, 16>, pairs: [i16], block: u64) -> simd<i32, 8> {
+    std.simd.i32x8.wrapping_add(
+        std.simd.i16x16.madd(first, std.simd.i16x16.load_slice(pairs, block * 32)),
+        std.simd.i16x16.madd(second, std.simd.i16x16.load_slice(pairs, block * 32 + 16)),
+    )
+}
+
+@inline(always)
+priv fn scaled(value: simd<i32, 8>, factor: f32) -> simd<f32, 8> {
+    std.simd.i32x8.to_f32(value) * std.simd.f32x8.splat(factor)
+}
+
+@inline(always)
+priv fn low_nibbles(raw: simd<i16, 16>) -> simd<i16, 16> {
+    raw & std.simd.i16x16.splat(0x0F0F)
+}
+
+@inline(always)
+priv fn high_nibbles(raw: simd<i16, 16>) -> simd<i16, 16> {
+    raw >> 4 & std.simd.i16x16.splat(0x0F0F)
+}
+
+/// The low nibbles of 16 bytes, then their high nibbles.
+@inline(always)
+priv fn nibbles(src: [u8], at: u64) -> simd<i16, 16> {
+    let raw = std.simd.u8x16.load_slice(src, at)
+    let both = [0u8; 32]
+    std.simd.u8x16.store_slice(raw & std.simd.u8x16.splat(0x0F), mut both, 0)
+    std.simd.u8x16.store_slice(raw >> 4u8, mut both, 16)
+    std.simd.i16x16.load(both, 0)
+}
+
+/// The sum over blocks of 32 weights. They are taken in twos, so that one addition need not wait
+/// for the last. Inlined for each format, which settles every `kind` below.
+@inline(always)
+priv fn small_blocks(kind: lm.gguf.types.TensorType, size: u64, row: [u8], input: lm.quant.prepared.PreparedInput) -> f32 {
+    let blocks = row.len() / size
+    let even = std.simd.f32x8.splat(0.0)
+    let odd = std.simd.f32x8.splat(0.0)
+    for i in 0..blocks / 2 {
+        let two = row[i * 2 * size..i * 2 * size + 2 * size]
+        let pairs = input.pairs[i * 64..i * 64 + 64]
+        let offsets = input.offsets[i * 16..i * 16 + 16]
+        let scales = input.scales[i * 2..i * 2 + 2]
+        even = even + small_block(kind, two[..size], pairs[..32], offsets[..8], scales[0])
+        odd = odd + small_block(kind, two[size..], pairs[32..], offsets[8..], scales[1])
+    }
+    if blocks % 2 == 1 {
+        let last = blocks - 1
+        even = even + small_block(kind, row[last * size..], input.pairs[last * 32..], input.offsets[last * 8..], input.scales[last])
+    }
+    std.simd.f32x8.reduce_add(even + odd)
+}
+
+/// `offsets` holds 16 times the sum of the inputs: what a weight that is stored 16 too big adds.
+@inline(always)
+priv fn small_block(kind: lm.gguf.types.TensorType, block: [u8], pairs: [i16], offsets: [i32], scale: f32) -> simd<f32, 8> {
+    let offset = std.simd.i32x8.load_slice(offsets, 0)
+    let sum = match kind {
+        lm.gguf.types.TensorType.Q4_0 => std.simd.i32x8.wrapping_sub(sums(nibbles(block, 2), pairs, 0), offset >> 1)
+        lm.gguf.types.TensorType.Q5_0 => {
+            let weights = nibbles(block, 6) | fifth_bits(std.bytes.load_u32_le(block, 2))
+            std.simd.i32x8.wrapping_sub(sums(weights, pairs, 0), offset)
+        }
+        _ => {
+            let raw = std.simd.i16x16.load(block, 2)
+            products(raw << 8 >> 8, raw >> 8, pairs, 0)
+        }
+    }
+    scaled(sum, lm.quant.half.read_f16(block) * scale)
+}
+
+/// For every byte, 0x10 in each of the 8 bytes whose bit is set.
+priv const FIFTH: [u64; 256] = fifth_table()
+
+priv fn fifth_table() -> [u64; 256] {
+    let table = [0u64; 256]
+    for byte in 0..256 {
+        for bit in 0..8 {
+            if byte >> bit.to_u32() & 1 == 1 {
+                table[byte] |= 0x10u64 << (bit * 8).to_u32()
+            }
+        }
+    }
+    table
+}
+
+@inline(always)
+priv fn fifth_bits(bits: u32) -> simd<i16, 16> {
+    let words = [FIFTH[(bits & 0xFF).to_u64()], FIFTH[(bits >> 8 & 0xFF).to_u64()], FIFTH[(bits >> 16 & 0xFF).to_u64()], FIFTH[(bits >> 24).to_u64()]]
+    let spread = [0u8; 32]
+    std.simd.u64x4.store(std.simd.u64x4.from_array(words), mut spread, 0)
+    std.simd.i16x16.load(spread, 0)
+}
+
+/// Blocks of 256 weights add into four totals, so that one addition need not wait for the last.
+///
+/// The scales and minimums of the eight groups in a Q4_K or Q5_K block, 6 bits each.
+@inline(always)
+priv fn group_scales(block: [u8]) -> (simd<f32, 8>, simd<f32, 8>) {
+    let a = std.bytes.load_u32_le(block, 4)
+    let b = std.bytes.load_u32_le(block, 8)
+    let c = std.bytes.load_u32_le(block, 12)
+    let scales = (a & 0x3F3F_3F3F).to_u64() | ((c & 0x0F0F_0F0F) | (a >> 6 & 0x0303_0303) << 4).to_u64() << 32
+    let minimums = (b & 0x3F3F_3F3F).to_u64() | ((c >> 4 & 0x0F0F_0F0F) | (b >> 6 & 0x0303_0303) << 4).to_u64() << 32
+    let packed = [0u8; 16]
+    std.simd.u64x2.store(std.simd.u64x2.from_array([scales, minimums]), mut packed, 0)
+    let wide = std.simd.i16x16.to_array(std.simd.i16x16.widen_u8(std.simd.u8x16.load_slice(packed, 0)))
+    let first = std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(wide, 0))
+    let second = std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(wide, 8))
+    (std.simd.i32x8.to_f32(first), std.simd.i32x8.to_f32(second))
+}
+
+priv fn q4_k(row: [u8], input: lm.quant.prepared.PreparedInput) -> f32 {
+    let totals = [std.simd.f32x8.splat(0.0); 4]
+    let correction = std.simd.f32x8.splat(0.0)
+    for b in 0..row.len() / 144 {
+        let block = row[b * 144..b * 144 + 144]
+        let pairs = input.pairs[b * 256..b * 256 + 256]
+        let (scales, minimums) = group_scales(block)
+        let factors = scales * std.simd.f32x8.load_slice(input.scales, b * 8) * std.simd.f32x8.splat(lm.quant.half.read_f16(block))
+        correction = correction + minimums * std.simd.f32x8.load_slice(input.scaled_sums, b * 8) * std.simd.f32x8.splat(lm.quant.half.read_f16(block[2..4]))
+        for g in 0..4 {
+            let raw = std.simd.i16x16.load(block, 16 + g * 32)
+            totals[g] = totals[g] + scaled(sums(low_nibbles(raw), pairs, g * 2), factors.lane(g * 2))
+            totals[g] = totals[g] + scaled(sums(high_nibbles(raw), pairs, g * 2 + 1), factors.lane(g * 2 + 1))
+        }
+    }
+    std.simd.f32x8.reduce_add((totals[0] + totals[1]) + (totals[2] + totals[3])) - std.simd.f32x8.reduce_add(correction)
+}
+
+priv fn q5_k(row: [u8], input: lm.quant.prepared.PreparedInput) -> f32 {
+    let totals = [std.simd.f32x8.splat(0.0); 4]
+    let correction = std.simd.f32x8.splat(0.0)
+    let one = std.simd.i16x16.splat(0x0101)
+    for b in 0..row.len() / 176 {
+        let block = row[b * 176..b * 176 + 176]
+        let pairs = input.pairs[b * 256..b * 256 + 256]
+        let (scales, minimums) = group_scales(block)
+        let factors = scales * std.simd.f32x8.load_slice(input.scales, b * 8) * std.simd.f32x8.splat(lm.quant.half.read_f16(block))
+        correction = correction + minimums * std.simd.f32x8.load_slice(input.scaled_sums, b * 8) * std.simd.f32x8.splat(lm.quant.half.read_f16(block[2..4]))
+        // Two bits of each of these bytes go to each group.
+        let high = std.simd.i16x16.load(block, 16)
+        for g in 0..4 {
+            let raw = std.simd.i16x16.load(block, 48 + g * 32)
+            let first = low_nibbles(raw) | (high & one) << 4
+            let second = high_nibbles(raw) | (high >> 1 & one) << 4
+            high = high >> 2
+            totals[g] = totals[g] + scaled(sums(first, pairs, g * 2), factors.lane(g * 2))
+            totals[g] = totals[g] + scaled(sums(second, pairs, g * 2 + 1), factors.lane(g * 2 + 1))
+        }
+    }
+    std.simd.f32x8.reduce_add((totals[0] + totals[1]) + (totals[2] + totals[3])) - std.simd.f32x8.reduce_add(correction)
+}
+
+priv fn q6_k(row: [u8], input: lm.quant.prepared.PreparedInput) -> f32 {
+    let totals = [std.simd.f32x8.splat(0.0); 4]
+    let three = std.simd.i16x16.splat(0x0303)
+    for b in 0..row.len() / 210 {
+        let block = row[b * 210..b * 210 + 210]
+        let pairs = input.pairs[b * 256..b * 256 + 256]
+        let block_scale = lm.quant.half.read_f16(block[208..210])
+        for half in 0..2 {
+            let low = [std.simd.i16x16.load(block, half * 64), std.simd.i16x16.load(block, half * 64 + 32)]
+            let high = std.simd.i16x16.load(block, 128 + half * 32)
+            for g in 0..4 {
+                let nibble = if g < 2 { low_nibbles(low[g]) } else { high_nibbles(low[g - 2]) }
+                let weights = nibble | (high & three) << 4
+                high = high >> 2
+                let at = b * 8 + half * 4 + g
+                // `offsets` holds 16 times the sum of the inputs; the weights are 32 too big.
+                let offset = std.simd.i32x8.load_slice(input.offsets, at * 8)
+                let sum = std.simd.i32x8.wrapping_sub(sums(weights, pairs, half * 4 + g), std.simd.i32x8.wrapping_add(offset, offset))
+                let factor = block_scale * input.scales[at]
+                let left = block[192 + half * 8 + g * 2].to_i8().to_f32() * factor
+                let right = block[193 + half * 8 + g * 2].to_i8().to_f32() * factor
+                totals[g] = totals[g] + std.simd.i32x8.to_f32(sum) * std.simd.f32x8.from_array([left, left, left, left, right, right, right, right])
+            }
+        }
+    }
+    std.simd.f32x8.reduce_add((totals[0] + totals[1]) + (totals[2] + totals[3]))
+}
