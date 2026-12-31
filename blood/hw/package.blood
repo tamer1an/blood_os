@@ -1,0 +1,8 @@
+Package {
+    name: "hw"
+    version: "1.1.0"
+    ffi: Ffi {
+        symbols: ["hw_*"]
+        linux: Link { c_sources: ["host/fake.c"] }
+    }
+}

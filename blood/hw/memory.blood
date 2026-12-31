@@ -1,0 +1,9 @@
+/// Raw memory by address. Callers own the proof that the address is mapped.
+namespace hw
+
+/// A copy of `len` bytes at `addr`.
+pub fn bytes(addr: u64, len: u64) -> Vec<u8> needs { Hw } {
+    let out = Vec.filled(len, 0u8)
+    Hw.mem_get(addr, mut out)
+    out
+}

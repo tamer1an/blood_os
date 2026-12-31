@@ -359,6 +359,30 @@ int QueryPerformanceCounter(int64_t *v) { (void)v; rt_halt("std clock used in th
 int QueryPerformanceFrequency(int64_t *v) { (void)v; rt_halt("std clock used in the kernel"); }
 void GetSystemTimePreciseAsFileTime(void *t) { (void)t; rt_halt("std clock used in the kernel"); }
 
+/* ---- kernel slots: the mutable globals Blood code reaches through the hw package ----------- */
+
+#define SLOTS 65536
+static uint64_t slots[SLOTS];
+static uint64_t slots_used = 4096; /* the first ones belong to hw constants, see tools/slots.py */
+static void slot_check(uint64_t i) { if (i >= SLOTS) rt_halt("kernel slot out of range"); }
+uint64_t hw_slot_get(uint64_t i) { slot_check(i); return __atomic_load_n(&slots[i], __ATOMIC_SEQ_CST); }
+void hw_slot_set(uint64_t i, uint64_t v) { slot_check(i); __atomic_store_n(&slots[i], v, __ATOMIC_SEQ_CST); }
+uint64_t hw_slot_swap(uint64_t i, uint64_t v) { slot_check(i); return __atomic_exchange_n(&slots[i], v, __ATOMIC_SEQ_CST); }
+uint64_t hw_slot_cas(uint64_t i, uint64_t old, uint64_t v) {
+    slot_check(i);
+    __atomic_compare_exchange_n(&slots[i], &old, v, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    return old;
+}
+uint64_t hw_slot_new(uint64_t n) {
+    uint64_t first = __atomic_fetch_add(&slots_used, n, __ATOMIC_SEQ_CST);
+    if (n > SLOTS || first > SLOTS - n) rt_halt("out of kernel slots");
+    return first;
+}
+void hw_mem_get(uint64_t from, uint8_t *to, size_t n) { memcpy(to, (const void *)from, n); }
+void hw_mem_put(uint64_t to, const uint8_t *from, size_t n) { memcpy((void *)to, from, n); }
+void hw_mem_copy(uint64_t to, uint64_t from, uint64_t n) { memmove((void *)to, (const void *)from, n); }
+void hw_mem_fill(uint64_t to, uint8_t v, uint64_t n) { memset((void *)to, v, n); }
+
 /* ---- UEFI entry --------------------------------------------------------------------------------- */
 
 typedef uint64_t (*alloc_pages_fn)(uint32_t type, uint32_t kind, uint64_t pages, uint64_t *addr);

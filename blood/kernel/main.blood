@@ -3,12 +3,16 @@ namespace kernel
 
 @export("kernel_main")
 pub fn kernel_main(image: u64, systab: u64) -> u64 {
-    provide { cpu.Port } {
+    provide { cpu.Port, hw.Hw } {
         serial.line("mind_os: blood kernel entered")
         if image == 0 || systab == 0 {
             serial.line("mind_os: no firmware tables")
             return 1
         }
+        let l = hw.Lock.new<Vec<u64>>([40])
+        l.with({ mut v => v.push(2) })
+        let sum = l.with({ mut v => v[0] + v[1] })
+        serial.line("lock ${sum}")
         serial.line("mind_os: boot ok")
     }
     0

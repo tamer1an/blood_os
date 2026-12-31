@@ -1,0 +1,384 @@
+/// Atomics in kernel slots. Every width is stored in its own 64-bit slot, always masked.
+namespace hw
+
+@derive(Copy)
+pub struct AtomicU64 {
+    pub slot: u64
+}
+
+pub fn AtomicU64.new(v: u64) -> AtomicU64 needs { Hw } {
+    let a = AtomicU64 { slot: Hw.slot_new(1) }
+    a.store(v)
+    a
+}
+
+pub fn AtomicU64.load(a: AtomicU64) -> u64 needs { Hw } {
+    Hw.slot_get(a.slot)
+}
+
+pub fn AtomicU64.store(a: AtomicU64, v: u64) needs { Hw } {
+    Hw.slot_set(a.slot, v)
+}
+
+pub fn AtomicU64.swap(a: AtomicU64, v: u64) -> u64 needs { Hw } {
+    Hw.slot_swap(a.slot, v)
+}
+
+pub fn AtomicU64.compare_exchange(a: AtomicU64, old: u64, v: u64) -> Result<u64, u64> needs { Hw } {
+    let was = Hw.slot_cas(a.slot, old, v)
+    if was == old {
+        .Ok(was)
+    } else {
+        .Err(was)
+    }
+}
+
+/// Replaces the value with `f(value)`; returns the old one.
+pub fn AtomicU64.update(a: AtomicU64, f: (u64) -> u64) -> u64 needs { Hw } {
+    loop {
+        let old = a.load()
+        if a.compare_exchange(old, f(old)) is .Ok(_) {
+            return old
+        }
+    }
+}
+
+pub fn AtomicU64.fetch_add(a: AtomicU64, v: u64) -> u64 needs { Hw } {
+    a.update({ x => x.wrapping_add(v) })
+}
+
+pub fn AtomicU64.fetch_sub(a: AtomicU64, v: u64) -> u64 needs { Hw } {
+    a.update({ x => x.wrapping_sub(v) })
+}
+
+pub fn AtomicU64.fetch_max(a: AtomicU64, v: u64) -> u64 needs { Hw } {
+    a.update({ x => if x > v { x } else { v } })
+}
+
+pub fn AtomicU64.fetch_min(a: AtomicU64, v: u64) -> u64 needs { Hw } {
+    a.update({ x => if x < v { x } else { v } })
+}
+
+pub fn AtomicU64.fetch_and(a: AtomicU64, v: u64) -> u64 needs { Hw } {
+    a.update({ x => x & v })
+}
+
+pub fn AtomicU64.fetch_or(a: AtomicU64, v: u64) -> u64 needs { Hw } {
+    a.update({ x => x | v })
+}
+
+/// `len` atomics in consecutive slots.
+@derive(Copy)
+pub struct AtomicsU64 {
+    pub slot: u64
+    pub len: u64
+}
+
+pub fn AtomicsU64.at(a: AtomicsU64, i: u64) -> AtomicU64 {
+    assert i < a.len
+    AtomicU64 { slot: a.slot + i }
+}
+
+@derive(Copy)
+pub struct AtomicU32 {
+    pub slot: u64
+}
+
+pub fn AtomicU32.new(v: u32) -> AtomicU32 needs { Hw } {
+    let a = AtomicU32 { slot: Hw.slot_new(1) }
+    a.store(v)
+    a
+}
+
+pub fn AtomicU32.load(a: AtomicU32) -> u32 needs { Hw } {
+    Hw.slot_get(a.slot).to_u32()
+}
+
+pub fn AtomicU32.store(a: AtomicU32, v: u32) needs { Hw } {
+    Hw.slot_set(a.slot, v.to_u64())
+}
+
+pub fn AtomicU32.swap(a: AtomicU32, v: u32) -> u32 needs { Hw } {
+    Hw.slot_swap(a.slot, v.to_u64()).to_u32()
+}
+
+pub fn AtomicU32.compare_exchange(a: AtomicU32, old: u32, v: u32) -> Result<u32, u32> needs { Hw } {
+    let was = Hw.slot_cas(a.slot, old.to_u64(), v.to_u64())
+    if was == old.to_u64() {
+        .Ok(was.to_u32())
+    } else {
+        .Err(was.to_u32())
+    }
+}
+
+/// Replaces the value with `f(value)`; returns the old one.
+pub fn AtomicU32.update(a: AtomicU32, f: (u32) -> u32) -> u32 needs { Hw } {
+    loop {
+        let old = a.load()
+        if a.compare_exchange(old, f(old)) is .Ok(_) {
+            return old
+        }
+    }
+}
+
+pub fn AtomicU32.fetch_add(a: AtomicU32, v: u32) -> u32 needs { Hw } {
+    a.update({ x => x.wrapping_add(v) })
+}
+
+pub fn AtomicU32.fetch_sub(a: AtomicU32, v: u32) -> u32 needs { Hw } {
+    a.update({ x => x.wrapping_sub(v) })
+}
+
+pub fn AtomicU32.fetch_max(a: AtomicU32, v: u32) -> u32 needs { Hw } {
+    a.update({ x => if x > v { x } else { v } })
+}
+
+pub fn AtomicU32.fetch_min(a: AtomicU32, v: u32) -> u32 needs { Hw } {
+    a.update({ x => if x < v { x } else { v } })
+}
+
+pub fn AtomicU32.fetch_and(a: AtomicU32, v: u32) -> u32 needs { Hw } {
+    a.update({ x => x & v })
+}
+
+pub fn AtomicU32.fetch_or(a: AtomicU32, v: u32) -> u32 needs { Hw } {
+    a.update({ x => x | v })
+}
+
+/// `len` atomics in consecutive slots.
+@derive(Copy)
+pub struct AtomicsU32 {
+    pub slot: u64
+    pub len: u64
+}
+
+pub fn AtomicsU32.at(a: AtomicsU32, i: u64) -> AtomicU32 {
+    assert i < a.len
+    AtomicU32 { slot: a.slot + i }
+}
+
+@derive(Copy)
+pub struct AtomicU16 {
+    pub slot: u64
+}
+
+pub fn AtomicU16.new(v: u16) -> AtomicU16 needs { Hw } {
+    let a = AtomicU16 { slot: Hw.slot_new(1) }
+    a.store(v)
+    a
+}
+
+pub fn AtomicU16.load(a: AtomicU16) -> u16 needs { Hw } {
+    Hw.slot_get(a.slot).to_u16()
+}
+
+pub fn AtomicU16.store(a: AtomicU16, v: u16) needs { Hw } {
+    Hw.slot_set(a.slot, v.to_u64())
+}
+
+pub fn AtomicU16.swap(a: AtomicU16, v: u16) -> u16 needs { Hw } {
+    Hw.slot_swap(a.slot, v.to_u64()).to_u16()
+}
+
+pub fn AtomicU16.compare_exchange(a: AtomicU16, old: u16, v: u16) -> Result<u16, u16> needs { Hw } {
+    let was = Hw.slot_cas(a.slot, old.to_u64(), v.to_u64())
+    if was == old.to_u64() {
+        .Ok(was.to_u16())
+    } else {
+        .Err(was.to_u16())
+    }
+}
+
+/// Replaces the value with `f(value)`; returns the old one.
+pub fn AtomicU16.update(a: AtomicU16, f: (u16) -> u16) -> u16 needs { Hw } {
+    loop {
+        let old = a.load()
+        if a.compare_exchange(old, f(old)) is .Ok(_) {
+            return old
+        }
+    }
+}
+
+pub fn AtomicU16.fetch_add(a: AtomicU16, v: u16) -> u16 needs { Hw } {
+    a.update({ x => x.wrapping_add(v) })
+}
+
+pub fn AtomicU16.fetch_sub(a: AtomicU16, v: u16) -> u16 needs { Hw } {
+    a.update({ x => x.wrapping_sub(v) })
+}
+
+pub fn AtomicU16.fetch_max(a: AtomicU16, v: u16) -> u16 needs { Hw } {
+    a.update({ x => if x > v { x } else { v } })
+}
+
+pub fn AtomicU16.fetch_min(a: AtomicU16, v: u16) -> u16 needs { Hw } {
+    a.update({ x => if x < v { x } else { v } })
+}
+
+pub fn AtomicU16.fetch_and(a: AtomicU16, v: u16) -> u16 needs { Hw } {
+    a.update({ x => x & v })
+}
+
+pub fn AtomicU16.fetch_or(a: AtomicU16, v: u16) -> u16 needs { Hw } {
+    a.update({ x => x | v })
+}
+
+/// `len` atomics in consecutive slots.
+@derive(Copy)
+pub struct AtomicsU16 {
+    pub slot: u64
+    pub len: u64
+}
+
+pub fn AtomicsU16.at(a: AtomicsU16, i: u64) -> AtomicU16 {
+    assert i < a.len
+    AtomicU16 { slot: a.slot + i }
+}
+
+@derive(Copy)
+pub struct AtomicU8 {
+    pub slot: u64
+}
+
+pub fn AtomicU8.new(v: u8) -> AtomicU8 needs { Hw } {
+    let a = AtomicU8 { slot: Hw.slot_new(1) }
+    a.store(v)
+    a
+}
+
+pub fn AtomicU8.load(a: AtomicU8) -> u8 needs { Hw } {
+    Hw.slot_get(a.slot).to_u8()
+}
+
+pub fn AtomicU8.store(a: AtomicU8, v: u8) needs { Hw } {
+    Hw.slot_set(a.slot, v.to_u64())
+}
+
+pub fn AtomicU8.swap(a: AtomicU8, v: u8) -> u8 needs { Hw } {
+    Hw.slot_swap(a.slot, v.to_u64()).to_u8()
+}
+
+pub fn AtomicU8.compare_exchange(a: AtomicU8, old: u8, v: u8) -> Result<u8, u8> needs { Hw } {
+    let was = Hw.slot_cas(a.slot, old.to_u64(), v.to_u64())
+    if was == old.to_u64() {
+        .Ok(was.to_u8())
+    } else {
+        .Err(was.to_u8())
+    }
+}
+
+/// Replaces the value with `f(value)`; returns the old one.
+pub fn AtomicU8.update(a: AtomicU8, f: (u8) -> u8) -> u8 needs { Hw } {
+    loop {
+        let old = a.load()
+        if a.compare_exchange(old, f(old)) is .Ok(_) {
+            return old
+        }
+    }
+}
+
+pub fn AtomicU8.fetch_add(a: AtomicU8, v: u8) -> u8 needs { Hw } {
+    a.update({ x => x.wrapping_add(v) })
+}
+
+pub fn AtomicU8.fetch_sub(a: AtomicU8, v: u8) -> u8 needs { Hw } {
+    a.update({ x => x.wrapping_sub(v) })
+}
+
+pub fn AtomicU8.fetch_max(a: AtomicU8, v: u8) -> u8 needs { Hw } {
+    a.update({ x => if x > v { x } else { v } })
+}
+
+pub fn AtomicU8.fetch_min(a: AtomicU8, v: u8) -> u8 needs { Hw } {
+    a.update({ x => if x < v { x } else { v } })
+}
+
+pub fn AtomicU8.fetch_and(a: AtomicU8, v: u8) -> u8 needs { Hw } {
+    a.update({ x => x & v })
+}
+
+pub fn AtomicU8.fetch_or(a: AtomicU8, v: u8) -> u8 needs { Hw } {
+    a.update({ x => x | v })
+}
+
+/// `len` atomics in consecutive slots.
+@derive(Copy)
+pub struct AtomicsU8 {
+    pub slot: u64
+    pub len: u64
+}
+
+pub fn AtomicsU8.at(a: AtomicsU8, i: u64) -> AtomicU8 {
+    assert i < a.len
+    AtomicU8 { slot: a.slot + i }
+}
+
+@derive(Copy)
+pub struct AtomicBool {
+    pub slot: u64
+}
+
+pub fn AtomicBool.new(v: bool) -> AtomicBool needs { Hw } {
+    let a = AtomicBool { slot: Hw.slot_new(1) }
+    a.store(v)
+    a
+}
+
+pub fn AtomicBool.load(a: AtomicBool) -> bool needs { Hw } {
+    Hw.slot_get(a.slot) != 0
+}
+
+pub fn AtomicBool.store(a: AtomicBool, v: bool) needs { Hw } {
+    Hw.slot_set(a.slot, bit(v))
+}
+
+pub fn AtomicBool.swap(a: AtomicBool, v: bool) -> bool needs { Hw } {
+    Hw.slot_swap(a.slot, bit(v)) != 0
+}
+
+pub fn AtomicBool.compare_exchange(a: AtomicBool, old: bool, v: bool) -> Result<bool, bool> needs { Hw } {
+    let was = Hw.slot_cas(a.slot, bit(old), bit(v))
+    if was == bit(old) {
+        .Ok(was != 0)
+    } else {
+        .Err(was != 0)
+    }
+}
+
+/// Replaces the value with `f(value)`; returns the old one.
+pub fn AtomicBool.update(a: AtomicBool, f: (bool) -> bool) -> bool needs { Hw } {
+    loop {
+        let old = a.load()
+        if a.compare_exchange(old, f(old)) is .Ok(_) {
+            return old
+        }
+    }
+}
+
+pub fn AtomicBool.fetch_and(a: AtomicBool, v: bool) -> bool needs { Hw } {
+    a.update({ x => x && v })
+}
+
+pub fn AtomicBool.fetch_or(a: AtomicBool, v: bool) -> bool needs { Hw } {
+    a.update({ x => x || v })
+}
+
+/// `len` atomics in consecutive slots.
+@derive(Copy)
+pub struct AtomicsBool {
+    pub slot: u64
+    pub len: u64
+}
+
+pub fn AtomicsBool.at(a: AtomicsBool, i: u64) -> AtomicBool {
+    assert i < a.len
+    AtomicBool { slot: a.slot + i }
+}
+
+priv fn bit(v: bool) -> u64 {
+    if v {
+        1
+    } else {
+        0
+    }
+}

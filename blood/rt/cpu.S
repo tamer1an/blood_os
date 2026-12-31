@@ -38,22 +38,24 @@ FN hw_inl
     movl %ecx, %edx
     inl %dx, %eax
     ret
-# hw_insw(port, buffer, words)
+# hw_insw(port, buffer, bytes)
 FN hw_insw
     pushq %rdi
     movq %rdx, %rdi
     movl %ecx, %edx
     movq %r8, %rcx
+    shrq $1, %rcx
     cld
     rep insw
     popq %rdi
     ret
-# hw_outsw(port, buffer, words)
+# hw_outsw(port, buffer, bytes)
 FN hw_outsw
     pushq %rsi
     movq %rdx, %rsi
     movl %ecx, %edx
     movq %r8, %rcx
+    shrq $1, %rcx
     cld
     rep outsw
     popq %rsi
@@ -113,6 +115,22 @@ FN hw_rdtsc
     shlq $32, %rdx
     orq %rdx, %rax
     ret
+# RDRAND with ten tries; 0 when the CPU lacks it or it keeps failing.
+FN hw_random
+    pushq %rbx
+    movl $1, %eax
+    xorl %ecx, %ecx
+    cpuid
+    popq %rbx
+    btl $30, %ecx
+    jnc 2f
+    movl $10, %ecx
+1:  rdrand %rax
+    jc 3f
+    decl %ecx
+    jnz 1b
+2:  xorl %eax, %eax
+3:  ret
 FN hw_rdmsr
     rdmsr
     shlq $32, %rdx
@@ -123,7 +141,7 @@ FN hw_wrmsr
     shrq $32, %rdx
     wrmsr
     ret
-# hw_cpuid(leaf, subleaf, out: [u32; 4])
+# hw_cpuid(leaf, subleaf, out: [u32; 4], len)
 FN hw_cpuid
     pushq %rbx
     movq %r8, %r9
@@ -156,6 +174,9 @@ FN hw_read_cr4
     ret
 FN hw_write_cr4
     movq %rcx, %cr4
+    ret
+FN hw_clflush
+    clflush (%rcx)
     ret
 FN hw_invlpg
     invlpg (%rcx)

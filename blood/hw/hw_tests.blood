@@ -1,0 +1,36 @@
+namespace hw
+
+test "a lock keeps its value between calls" {
+    provide { Hw } {
+        let l = Lock.new<Vec<u64>>([1])
+        l.with({ mut v => v.push(2) })
+        assert l.with({ mut v => v.len() }) == 2
+        assert l.share().with({ mut v => v[1] }) == 2
+        l.set(Vec.new())
+        assert l.with({ mut v => v.is_empty() })
+    }
+}
+
+test "a held lock refuses a second holder" {
+    provide { Hw } {
+        let l = Lock.new(7u64)
+        let inner = l.with({ mut _v => l.try_with({ mut v => v }) })
+        assert inner == .None
+        assert l.try_with({ mut v => v }) == .Some(7)
+    }
+}
+
+test "narrow atomics wrap at their own width" {
+    provide { Hw } {
+        let a = AtomicU8.new(255)
+        assert a.fetch_add(2) == 255
+        assert a.load() == 1
+        assert a.compare_exchange(1, 9) == .Ok(1)
+        assert a.compare_exchange(1, 9) == .Err(9)
+        assert a.fetch_sub(10) == 9
+        assert a.load() == 255
+        let b = AtomicBool.new(false)
+        assert !b.swap(true)
+        assert b.load()
+    }
+}

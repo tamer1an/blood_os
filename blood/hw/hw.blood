@@ -1,0 +1,58 @@
+/// Everything the kernel does that plain Blood cannot: atomics that outlive a call, raw memory,
+/// ports and CPU instructions. Implemented in `blood/rt` on the machine and in `host/fake.c` for tests.
+namespace hw
+
+pub shareable extern service Hw {
+    fn slot_get(i: u64) -> u64 = "hw_slot_get"
+    fn slot_set(i: u64, v: u64) = "hw_slot_set"
+    fn slot_swap(i: u64, v: u64) -> u64 = "hw_slot_swap"
+    /// Stores `v` if the slot holds `old`; returns what it held.
+    fn slot_cas(i: u64, old: u64, v: u64) -> u64 = "hw_slot_cas"
+    fn slot_new(n: u64) -> u64 = "hw_slot_new"
+
+    fn r8(addr: u64) -> u8 = "hw_mmio_r8"
+    fn r16(addr: u64) -> u16 = "hw_mmio_r16"
+    fn r32(addr: u64) -> u32 = "hw_mmio_r32"
+    fn r64(addr: u64) -> u64 = "hw_mmio_r64"
+    fn w8(addr: u64, value: u8) = "hw_mmio_w8"
+    fn w16(addr: u64, value: u16) = "hw_mmio_w16"
+    fn w32(addr: u64, value: u32) = "hw_mmio_w32"
+    fn w64(addr: u64, value: u64) = "hw_mmio_w64"
+    fn mem_get(from: u64, mut to: [u8]) = "hw_mem_get"
+    fn mem_put(to: u64, from: [u8]) = "hw_mem_put"
+    fn mem_copy(to: u64, from: u64, n: u64) = "hw_mem_copy"
+    fn mem_fill(to: u64, value: u8, n: u64) = "hw_mem_fill"
+
+    fn outb(port: u16, value: u8) = "hw_outb"
+    fn outw(port: u16, value: u16) = "hw_outw"
+    fn outl(port: u16, value: u32) = "hw_outl"
+    fn inb(port: u16) -> u8 = "hw_inb"
+    fn inw(port: u16) -> u16 = "hw_inw"
+    fn inl(port: u16) -> u32 = "hw_inl"
+    /// Whole 16-bit words; an odd last byte is ignored.
+    fn insw(port: u16, mut to: [u8]) = "hw_insw"
+    fn outsw(port: u16, from: [u8]) = "hw_outsw"
+
+    fn pause() = "hw_pause"
+    fn mfence() = "hw_mfence"
+    fn cli() = "hw_cli"
+    fn sti() = "hw_sti"
+    fn hlt() = "hw_hlt"
+    fn sti_hlt() = "hw_sti_hlt"
+    fn rflags() -> u64 = "hw_rflags"
+    fn rdtsc() -> u64 = "hw_rdtsc"
+    /// RDRAND, or 0 when the CPU has none.
+    fn random() -> u64 = "hw_random"
+    fn rdmsr(reg: u32) -> u64 = "hw_rdmsr"
+    fn wrmsr(reg: u32, value: u64) = "hw_wrmsr"
+    fn cpuid(leaf: u32, sub: u32, mut out: [u32]) = "hw_cpuid"
+    fn read_cr0() -> u64 = "hw_read_cr0"
+    fn write_cr0(v: u64) = "hw_write_cr0"
+    fn read_cr2() -> u64 = "hw_read_cr2"
+    fn read_cr3() -> u64 = "hw_read_cr3"
+    fn write_cr3(v: u64) = "hw_write_cr3"
+    fn read_cr4() -> u64 = "hw_read_cr4"
+    fn write_cr4(v: u64) = "hw_write_cr4"
+    fn invlpg(addr: u64) = "hw_invlpg"
+    fn clflush(addr: u64) = "hw_clflush"
+}
