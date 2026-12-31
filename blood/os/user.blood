@@ -101,14 +101,6 @@ pub fn run_smoke_test() -> Result<SmokeResult, str> needs { hw.Hw } {
     .Ok(result)
 }
 
-/// Runs the program at `path` until it ends.
-pub fn run_program(vfs: os.fs.vfs.VfsManager, path: str) -> Result<Execution, str> needs { hw.Hw } {
-    let context = vfs.current_context()
-    let bytes = os.user.image.load(vfs, context, path).map_err({ move e => e.as_str() })?
-    reset()
-    .Ok(execute(load(bytes, context)?))
-}
-
 /// Makes `bytes` the root program of a new session; `os.user.sched.step` runs it.
 pub fn start_session(bytes: [u8]) -> Result<(), str> needs { hw.Hw } {
     os.user.sched.start(bytes).map_err({ move e => e.as_str() })

@@ -213,14 +213,6 @@ pub fn Config.layer_is_sliding(this: Config, layer_: u64) -> bool {
     layer_ % this.sliding_pattern + 1 < this.sliding_pattern
 }
 
-pub fn Config.layer_window(this: Config, layer_: u64) -> u64 {
-    if this.layer_is_sliding(layer_) {
-        this.sliding_window
-    } else {
-        0
-    }
-}
-
 
 priv fn rope_scaling<S: lm.source.TensorSource>(gguf: lm.gguf.Gguf<S>, architecture: lm.model.architecture.Architecture, head_dim: u64) -> Result<lm.model.scaling.RopeScaling, ConfigError> {
     let kind_key = architecture.key("rope.scaling.type")

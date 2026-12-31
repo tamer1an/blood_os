@@ -17,24 +17,6 @@ pub enum MetaValue {
     F64(f64)
 }
 
-pub fn MetaValue.value_type(this: MetaValue) -> lm.gguf.types.MetaType {
-    match this {
-        MetaValue.U8(_) => lm.gguf.types.MetaType.U8
-        MetaValue.I8(_) => lm.gguf.types.MetaType.I8
-        MetaValue.U16(_) => lm.gguf.types.MetaType.U16
-        MetaValue.I16(_) => lm.gguf.types.MetaType.I16
-        MetaValue.U32(_) => lm.gguf.types.MetaType.U32
-        MetaValue.I32(_) => lm.gguf.types.MetaType.I32
-        MetaValue.F32(_) => lm.gguf.types.MetaType.F32
-        MetaValue.Bool(_) => lm.gguf.types.MetaType.Bool
-        MetaValue.Str(_) => lm.gguf.types.MetaType.Str
-        MetaValue.Array { .. } => lm.gguf.types.MetaType.Array
-        MetaValue.U64(_) => lm.gguf.types.MetaType.U64
-        MetaValue.I64(_) => lm.gguf.types.MetaType.I64
-        MetaValue.F64(_) => lm.gguf.types.MetaType.F64
-    }
-}
-
 pub fn MetaValue.as_u64(this: MetaValue) -> Option<u64> {
     match this {
         MetaValue.U8(v) => .Some(v.to_u64())

@@ -268,10 +268,6 @@ pub fn TensorType.layout(this: TensorType) -> BlockLayout {
     }
 }
 
-pub fn TensorType.is_quantized(this: TensorType) -> bool {
-    this.layout().elements > 1
-}
-
 
 pub fn file_type_name(id: u64) -> Option<str> {
     .Some(match id {

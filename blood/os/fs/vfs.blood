@@ -405,11 +405,6 @@ pub fn VfsManager.change_dir_in(this: VfsManager, context: os.fs.context.FsConte
     this.state.with({ mut g => g.change_dir_at(context, target) })
 }
 
-pub fn VfsManager.open_file(this: VfsManager, target: str) -> Result<os.fs.volume.FileReader, os.fs.error.FsError> needs { hw.Hw } {
-    let handle = this.open_handle(target)?
-    .Ok(handle.reader)
-}
-
 pub fn VfsManager.open_handle(this: VfsManager, target: str) -> Result<OpenFile, os.fs.error.FsError> needs { hw.Hw } {
     let (state_lease, state) = this.state.lock()
     defer this.state.unlock(move state_lease, move state)
@@ -570,14 +565,6 @@ pub fn VfsManager.write_boot_log(this: VfsManager, data: [u8]) -> Result<(), os.
     os.utils.bootlog.log("BOOT: log saved in ${os.utils.timer.uptime_ms().wrapping_sub(started)} ms\n")
     os.utils.bootlog.log(tail)
     .Ok(())
-}
-
-pub fn VfsManager.read_next(this: VfsManager, mut reader: os.fs.volume.FileReader, mut buf_: [u8]) -> Result<u64, os.fs.error.FsError> needs { hw.Hw } {
-    let drive = this.current_drive().ok_or(os.fs.error.FsError.NoDrive)?
-    if !drive.is_online() {
-        return .Err(os.fs.error.FsError.DriveOffline)
-    }
-    reader.read(drive, mut buf_)
 }
 
 

@@ -23,4 +23,4 @@
 - [x] 17 programs
 - [x] 18 install
 - [x] 19 cutover: build, CI, docs, remove Rust
-- [ ] 20 final review and security audit
+- [x] 20 final review and security audit
