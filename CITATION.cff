@@ -17,6 +17,8 @@ license: GPL-3.0-only
 repository-code: "https://github.com/tamer1an/blood_os"
 url: "https://github.com/tamer1an/blood_os"
 version: 0.1.0
+doi: 10.5281/zenodo.25840300
+date-released: 2026-12-31
 keywords:
   - operating system
   - Blood programming language
@@ -27,6 +29,16 @@ keywords:
   - uefi
   - x86_64
 references:
+  - type: report
+    title: "Porting an operating system from Rust to Blood"
+    authors:
+      - family-names: Trybynenko
+        given-names: Andrii
+        orcid: "https://orcid.org/0009-0008-6762-3671"
+    year: 2026
+    license: CC-BY-4.0
+    doi: 10.5281/zenodo.25840302
+    notes: "Technical report on this port, not peer-reviewed."
   - type: software
     title: Mind OS
     authors:

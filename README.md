@@ -26,7 +26,7 @@ It is an experimental 64-bit operating system: one UEFI file starts a computer w
 | Author | **Andrii Diakun**, author, architect and sole developer of Mind OS and MindLM ([ORCID](https://orcid.org/0009-0001-5573-1885)) | **Andrii Trybynenko** ([ORCID](https://orcid.org/0009-0008-6762-3671)) |
 | Work | Idea, architecture, all features, the inference engine, measurements on real machines | Translation to Blood, the layer that lets Blood run on bare hardware, security changes, tests in QEMU, name and look |
 | Repository | [AndriiDiakun/mind_os](https://github.com/AndriiDiakun/mind_os) | [tamer1an/blood_os](https://github.com/tamer1an/blood_os) |
-| To cite | [10.5281/zenodo.25729381](https://doi.org/10.5281/zenodo.25729381) (1.1.0), [10.5281/zenodo.25349303](https://doi.org/10.5281/zenodo.25349303) (all versions) | [CITATION.cff](CITATION.cff) |
+| To cite | [10.5281/zenodo.25729381](https://doi.org/10.5281/zenodo.25729381) (1.1.0), [10.5281/zenodo.25349303](https://doi.org/10.5281/zenodo.25349303) (all versions) | [10.5281/zenodo.25840300](https://doi.org/10.5281/zenodo.25840300) (0.1.0), [10.5281/zenodo.25840302](https://doi.org/10.5281/zenodo.25840302) (report), [CITATION.cff](CITATION.cff) |
 
 The port follows Mind OS 1.1.0. It was written in December 2026 with Claude Code, an AI programming assistant.
 
