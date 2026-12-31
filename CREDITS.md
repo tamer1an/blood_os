@@ -1,16 +1,14 @@
 # Credits
 
-Mind OS is an independent research project conceived, designed and maintained by **Andrii Diakun** — creator, architect and sole developer.
+- **Andrii Diakun** — author, architect and sole developer of Mind OS and MindLM. Blood OS is a translation of that
+  work, and most of its design comes from there: [github.com/AndriiDiakun/mind_os](https://github.com/AndriiDiakun/mind_os),
+  [ORCID](https://orcid.org/0009-0001-5573-1885).
+- **Andrii Trybynenko** — port from Rust to Blood, with its runtime layer, security changes, tests and look:
+  [ORCID](https://orcid.org/0009-0008-6762-3671).
 
-## Special thanks
+The port, its tests and its documents were written with Claude Code, an AI programming assistant, on behalf of
+Andrii Trybynenko.
 
-- **Andrii Diakun** — creator, architect and sole developer.
-
-## Contributors
-
-Ideas for features, programs, design and development are welcome in the Mind OS Discord channel:
-[discord.com/invite/JSpQKqyJym](https://discord.com/invite/JSpQKqyJym).
-
-When a suggestion or contribution is accepted into Mind OS, its author is added to this page with
-their name and a short description of the contribution. The same list is shown by the `about`
-command in Mind OS.
+Ideas and reports accepted into Mind OS are credited in the
+[original project](https://github.com/AndriiDiakun/mind_os/blob/main/CREDITS.md). The `about` command shows the
+names above.

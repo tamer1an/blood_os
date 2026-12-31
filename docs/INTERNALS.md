@@ -1,13 +1,16 @@
-# Mind OS — architecture and internals
+# Blood OS — architecture and internals
 
-This document describes how Mind OS is built for readers of the code and for people who collect
-logs from real hardware. The user-facing overview is in [README](../README.md).
+> Changed version of the document of the same name in [Mind OS](https://github.com/AndriiDiakun/mind_os) by Andrii
+> Diakun, whose architecture this is. Rewritten in December 2026 where the port to Blood differs.
+
+This document describes how Blood OS is built, for readers of the code and for people who collect
+logs. The user-facing overview is in [README](../README.md).
 
 - [FEATURES](../FEATURES.md) — what works today in plain language.
 - [CHANGELOG](../CHANGELOG.md) — what changed in each version.
-- [MEASUREMENTS](MEASUREMENTS.md) — measurement protocol, raw results, machines and limits.
-- [PAPER](PAPER.md) — technical report on the design and evaluation.
-- [REPRODUCE](REPRODUCE.md) — how to build, run and reproduce every published number.
+- [REPORT](REPORT.md) — technical report on the port.
+- [REPRODUCE](REPRODUCE.md) — how to build, test and repeat the port's numbers.
+- [upstream](upstream/README.md) — the original's report and measurements of the Rust version, by Andrii Diakun.
 
 ## Contents
 
@@ -27,7 +30,7 @@ logs from real hardware. The user-facing overview is in [README](../README.md).
 ## Repository layout
 
 ```
-mind_os/
+blood_os/
 ├── blood/
 │   ├── kernel/            # Entry points of the kernel image
 │   ├── os/                # Kernel
@@ -49,7 +52,7 @@ mind_os/
 │   └── tools/             # Toolchain container, build helpers, boot and VM tests
 ├── scripts/               # Build console, QEMU stand, image and release tooling
 ├── tests/                 # Python tests of the tooling, images and source rules
-├── docs/                  # This document, decisions (adr/), security audit, report, measurements
+├── docs/                  # This document, decisions (adr/), security audit, report, brand, upstream/ (the original's texts)
 └── run.py                 # Build and test console
 ```
 
@@ -71,7 +74,7 @@ The firmware starts `BOOTX64.EFI` as a UEFI application.
    request.
 3. Identify the boot volume in this order: `LoadedImageDevicePath`, the `DevicePath` on the loaded
    image device, the `DevicePath` on the SimpleFileSystem handle, or an unpartitioned FAT volume.
-4. Write `MINDOS.LOG` (UEFI stage) and `MINDOS.ID` (the build stamp) to the boot volume.
+4. Write `BLOODOS.LOG` (UEFI stage) and `BLOODOS.ID` (the build stamp) to the boot volume.
 5. Read the UEFI memory map, record the loaded image base and size, and call
    `ExitBootServices`.
 6. Enter the kernel with the framebuffer, memory map, ACPI pointer, boot volume identity,
@@ -195,11 +198,11 @@ failures also switches to recovery.
   (cursor movement, Home/End, Backspace/Delete in the middle of a line), a pager with mouse selection,
   the full-screen editor, a shared clipboard in `terminal/clipboard.blood`, mouse support, unique command
   history and a chat prompt. The boot screen shows the four stages
-  and can display the live boot journal while Shift is held. After boot the `hud` theme draws the
-  official dark cyan glow background and HUD corner brackets defined in `blood/common/palette.blood` and
-  `docs/DESIGN.md`; `theme classic` switches to the flat original palette and solid background,
-  while both themes share the same optimized redraw path.
-- `MINDOS.LOG` is written by the UEFI stage before `ExitBootServices`. `BOOT.LOG` is a kernel
+  and can display the live boot journal while Shift is held. `os/mascot.blood` draws the
+  mascot, which fills up with the progress. After boot the `toon` theme draws a landscape of flat shapes with
+  the colours of `blood/common/palette.blood` (rules in [BRAND](BRAND.md)); `theme classic` uses a flat
+  background. Both themes share the same redraw path.
+- `BLOODOS.LOG` is written by the UEFI stage before `ExitBootServices`. `BOOT.LOG` is a kernel
   snapshot written at terminal readiness and refreshed with late snapshots while input is idle;
   `log` shows the live ring in RAM and `savelog` writes a snapshot on demand. Logs always go to the
   boot volume, not to the first disk found.
@@ -290,14 +293,13 @@ GGUF files are rejected before weight loading.
 System programs are stored in `APPS` on the boot volume as `.mxe` files. For a plain name the loader
 checks `APPS` first, then the current folder and the boot root; explicit paths are read directly. The
 `.mxe` file is still ELF inside, and `.elf` files load when named explicitly. The engine is
-single-threaded today; architecture, measurements and limitations are in [PAPER](PAPER.md),
-[MEASUREMENTS](MEASUREMENTS.md) and [REPRODUCE](REPRODUCE.md), and tested models and hardware are in
-[README](../README.md).
+single-threaded today; its design is described in the original's [PAPER](upstream/PAPER.md),
+and what the port changed in [REPORT](REPORT.md).
 
 ## Installing to an internal ESP
 
 `install` without arguments lists disks with a suitable FAT partition; `install <disk> check` is
-a dry run, `install <disk>` copies the running `BOOTX64.EFI` to `\EFI\MindOS\BOOTX64.EFI` and
+a dry run, `install <disk>` copies the running `BOOTX64.EFI` to `\EFI\BloodOS\BOOTX64.EFI` and
 creates a `Boot####` entry, and `uninstall <disk>` removes the file and the boot entries. The
 target disk is always chosen explicitly; partitions are never formatted or repartitioned. The file
 is read back and compared byte for byte after writing. The boot entry is encoded as a HardDrive
@@ -323,6 +325,4 @@ in one session; firmware NVRAM is not persistent with the default `-bios OVMF.fd
 - `blood/tools/dev python3 -m pytest tests/` checks the tooling, the images and rules about the source.
 - `python -m scripts.ui_probe` drives the QEMU monitor to send keys, capture screens and check the
   terminal; `scripts/timer_check.py` verifies the 100 Hz tick against the RTC second.
-- Verified hardware details and the current test matrix live in [README](../README.md) and
-  [REPRODUCE](REPRODUCE.md); performance results and their limits live in
-  [MEASUREMENTS](MEASUREMENTS.md).
+- What was tested, and on what, is in [README](../README.md) and [REPRODUCE](REPRODUCE.md).

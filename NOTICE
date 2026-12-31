@@ -1,9 +1,24 @@
-Mind OS
-Copyright (C) 2026 Andrii Diakun
+Blood OS
+A port of Mind OS 1.1.0 from Rust to the Blood programming language
 
-Modified version: translated from Rust to the Blood programming language, with
-security fixes, in December 2026. See docs/SECURITY-AUDIT.md and the history of
-this repository. It is not the original project.
+Mind OS and MindLM: Copyright (C) 2026 Andrii Diakun
+    https://github.com/AndriiDiakun/mind_os
+    https://doi.org/10.5281/zenodo.25729381
+Blood port: Copyright (C) 2026 Andrii Trybynenko
+    https://github.com/tamer1an/blood_os
+
+This is a modified version, changed in December 2026. It is not the original
+project, and Andrii Diakun neither endorses nor supports it. What changed:
+
+  - all Rust code was translated to Blood, with a small runtime layer in
+    assembly and C (blood/rt) written for the port;
+  - defects found on the way were fixed (docs/SECURITY-AUDIT.md);
+  - the tests in blood/tools and most unit tests are new;
+  - the name, the look, the mascot and the logo are the port's own
+    (docs/BRAND.md);
+  - scripts/, tests/, FEATURES.md, docs/INTERNALS.md and docs/REPRODUCE.md
+    are changed versions of upstream files;
+  - docs/upstream/ holds unchanged upstream documents and images.
 
 This program is free software: you can redistribute it and/or modify it under
 the terms of the GNU General Public License as published by the Free Software
@@ -19,9 +34,10 @@ Attribution
 -----------
 
 Redistributing this software or a modified version of it means keeping this
-notice, the LICENSE file and the copyright line above. The boot screen shows
+notice, the LICENSE file and the copyright lines above. The boot screen shows
 
-    Mind OS 1.1.0 | GPL-3.0-only | (C) 2026 Andrii Diakun
+    Blood OS 0.1.0, a port of Mind OS 1.1.0 | GPL-3.0-only |
+    (C) 2026 Andrii Diakun, Andrii Trybynenko
 
 and the terminal command `about` prints the same legal notice, together with
 the source location and the no-warranty statement.
@@ -30,12 +46,16 @@ Names and marks
 ---------------
 
 The name "Mind OS", the project logo and the interface concepts in
-docs/concepts/ are not licensed under the GPL and remain the property of the
-author. A modified version may be distributed under the GPL, but it must not be
+docs/upstream/concepts/ are not licensed under the GPL and remain the property of
+Andrii Diakun. A modified version may be distributed under the GPL, but it must not be
 presented as the original project or use the name "Mind OS" as its own.
 
 `mind_os` is the technical identifier of the same project: the repository, the
 crate and the EFI binary. It is not a second name and does not weaken the mark.
+
+Blood OS uses neither as its own name; both appear only to name the original.
+"Blood" in the name is the programming language, a project of Anomaly that has
+no part in Blood OS.
 
 Forks, ports and attribution expectations are described in FORKING.md.
 

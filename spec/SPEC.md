@@ -20,7 +20,7 @@ the way. Original authorship, licence and notices stay.
 
 ## Commands
 
-    Image:   docker build -t mindos-blood-dev blood/tools
+    Image:   docker build -t blood-os-dev blood/tools
     Build:   blood/tools/dev make -C blood
     Test:    blood/tools/dev make -C blood test
     Boot:    blood/tools/dev make -C blood boot-test
@@ -56,7 +56,7 @@ the way. Original authorship, licence and notices stay.
 ## Success criteria
 
 1. No `.rs`, `Cargo.toml` or cargo step remains; the image is built from Blood plus `blood/rt`.
-2. The image boots under OVMF to the `mind>` shell; the README command set works.
+2. The image boots under OVMF to the `blood>` shell (`mind>` until the port got its own name); the README command set works.
 3. FAT16/32, exFAT and NTFS tests pass; AHCI, NVMe, ATA and USB disks work in QEMU.
 4. MindLM loads the test GGUF and produces the same tokens as the Rust engine.
    Result: met for the test GGUF and short greedy answers. Long answers of real models can differ, because the integer

@@ -1,6 +1,9 @@
-# What Mind OS can do today
+# What Blood OS can do today
 
-Mind OS starts straight from a USB stick or an internal disk — there is no other operating system
+> Blood OS is a port of [Mind OS](https://github.com/AndriiDiakun/mind_os) by Andrii Diakun, and these features are its
+> design. The port has been tested in QEMU only. This is a changed version of the original's list.
+
+Blood OS starts straight from a USB stick or an internal disk — there is no other operating system
 underneath. It is an experimental system for looking inside a PC, working with its files and running
 small programs. It is not a replacement for Windows, macOS or Linux yet.
 
@@ -32,8 +35,8 @@ small programs. It is not a replacement for Windows, macOS or Linux yet.
 
 ## Work with local AI models
 
-- Models run on **MindLM**, my own inference engine written from scratch for this system: local files run offline with no host OS underneath.
-- Runs single-file GGUF models from the Qwen2.5-Coder, Llama 3.2, SmolLM2, Gemma 3, Mistral/Ministral, Qwen3, DeepSeek-R1-Distill and Phi 4 families. The README lists the tested models and exact file requirements.
+- Models run on **MindLM**, the inference engine Andrii Diakun wrote for Mind OS: local files run offline with no host OS underneath.
+- Runs single-file GGUF models from the Qwen2.5-Coder, Llama 3.2, SmolLM2, Gemma 3, Mistral/Ministral, Qwen3, DeepSeek-R1-Distill and Phi 4 families. The README lists the file requirements.
 - Other model types, image input and split model files are not supported; incompatible files are rejected before loading.
 - Inspect a model file and check its structure and integrity, with progress while reading.
 - Chat with a local model loaded into memory. The system shows the real model name and supported context, keeps the conversation as `You:`/`AI:` turns, and prints the answer word by word.
@@ -62,11 +65,11 @@ small programs. It is not a replacement for Windows, macOS or Linux yet.
   reused without retyping.
 - Files can be copied, moved and deleted from the command line; copies show progress, and Esc cancels a copy and removes the partial file.
 - English and Ukrainian interface, with English and Ukrainian typing layouts switched independently.
-- Two terminal themes: `theme hud` for the official dark cyan look and `theme classic` for the flat original palette; the theme applies for the current session.
+- Two terminal themes: `theme toon`, a landscape in flat colours, and `theme classic` with a flat background; the theme applies for the current session.
 - System information, uptime, language, keyboard layout, screen clearing, reboot and shutdown.
 - `chat --version`, the chat log header and `info`/`about` show the version of the running app and the build stamp; an app's version changes only when that app changes.
 - Also runs in QEMU, so it can be tried without a spare PC.
-- The `about` command shows the creator and accepted community contributors; ideas are welcome in Discord and credited on the [CREDITS.md](CREDITS.md) page.
+- The `about` command shows the licence, the author of Mind OS and the author of the port, with both sources.
 - Built-in programs live in the `APPS` folder as `.mxe` files and are found first by name from any folder.
 
 ## Run programs safely
@@ -104,7 +107,6 @@ small programs. It is not a replacement for Windows, macOS or Linux yet.
 
 ## What's next
 
-Work in progress for the next release:
-
-- Answers from tens-of-gigabytes models and faster generation on all processor cores.
-- Loading a very large model (tens of gigabytes) from an internal disk.
+- A first start on a real computer, with a stick, and a list of machines that work.
+- Running out of kernel memory should stop one task and not the machine.
+- Faster answers: the engine is slower than the original's on processors with AVX2.

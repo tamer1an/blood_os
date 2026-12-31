@@ -19,7 +19,7 @@ See [MEASUREMENTS.md](MEASUREMENTS.md).
 
 ## Palette
 
-The palette is defined once in `blood/common/palette.blood`; kernel code maps it to the framebuffer.
+The palette is defined once in `common/src/palette.rs`; kernel code maps it to the framebuffer.
 
 | Role | Token | Hex |
 |---|---|---|

@@ -1,50 +1,31 @@
-# Mind OS
+# Blood OS
 
-> Note: this repository is a modified fork. It translates Mind OS from Rust to Blood (December 2026) and has only
-> been tested in QEMU. The text below describes the original project by Andrii Diakun; its links lead there.
-
-> Mind OS is a 64-bit operating system written from scratch in Rust: its own UEFI bootloader and
-> no_std kernel, FAT16/32 and exFAT write with NTFS read, ATA/AHCI/NVMe and a USB stack, a Ring 3
-> user space, and MindLM — the author's own from-scratch inference engine that runs GGUF language
-> models on bare metal with zero-copy weights and AVX2/8-bit integer kernels. It boots from one file on a FAT32
-> stick, with no Linux, Windows or other OS underneath.
+> Blood OS is a port of Mind OS from Rust to the Blood programming language: an experimental x86-64 operating system
+> that starts from one UEFI file and includes MindLM, an engine for local language models.
 >
-> Author: Andrii Diakun (Андрій Дякун), AI architect and independent AI researcher,
-> ORCID 0009-0001-5573-1885.
-> Role: Andrii Diakun conceived the project, defined the architecture, requirements and correctness criteria, and designed and developed the implementation of Mind OS and MindLM as the author and sole developer. He reviews and verifies the implementation, integration, tests and observed behaviour, and is responsible for the final result. Community bug reports and accepted ideas are credited in [CREDITS.md](https://github.com/AndriiDiakun/mind_os/blob/main/CREDITS.md).
-> DOI (1.1.0 release): [10.5281/zenodo.25729381](https://doi.org/10.5281/zenodo.25729381) (all versions: [10.5281/zenodo.25349303](https://doi.org/10.5281/zenodo.25349303); 1.0.0: [10.5281/zenodo.25349304](https://doi.org/10.5281/zenodo.25349304)).
+> Mind OS and MindLM are the work of Andrii Diakun (Андрій Дякун), their author, architect and sole developer, ORCID
+> 0009-0001-5573-1885. The port to Blood is by Andrii Trybynenko, ORCID 0009-0008-6762-3671. Blood OS is not the
+> original project and not endorsed by its author.
 
-## Start here
+## This port
 
-- [Vision](https://github.com/AndriiDiakun/mind_os/blob/main/docs/mind-os-vision-en.md): why the system exists — an AI-native OS built around the user's context, not around files and windows.
-- [Project page on Revelint](https://revelint.io/en/products/mind-os): overview, screenshots and canonical links (Ukrainian: https://revelint.io/uk/products/mind-os).
-- [README](https://github.com/AndriiDiakun/mind_os/blob/main/README.md): what it is, what it needs, how to run it, and what has been proven on real hardware.
-- [Features](https://github.com/AndriiDiakun/mind_os/blob/main/FEATURES.md): what works today, in plain language, plus a short What's next.
-- [Changelog](https://github.com/AndriiDiakun/mind_os/blob/main/CHANGELOG.md): what changed in each version.
-- [Internals](https://github.com/AndriiDiakun/mind_os/blob/main/docs/INTERNALS.md): architecture and modules for a technical audience.
-- [Technical report](https://github.com/AndriiDiakun/mind_os/blob/main/docs/PAPER.md): design and single-core evaluation of the integrated LLM inference engine.
-- [Measurement protocol](https://github.com/AndriiDiakun/mind_os/blob/main/docs/MEASUREMENTS.md): arms, models, settings, machines and runs behind the published numbers.
-- [Reproducing](https://github.com/AndriiDiakun/mind_os/blob/main/docs/REPRODUCE.md): build, run in QEMU, and repeat the measurement procedure with the included host harness.
-- [Citation](https://github.com/AndriiDiakun/mind_os/blob/main/CITATION.cff): how to cite the project.
-- [Credits](https://github.com/AndriiDiakun/mind_os/blob/main/CREDITS.md): the creator and accepted community contributors.
-- [Forking and attribution](https://github.com/AndriiDiakun/mind_os/blob/main/FORKING.md): licence notices, own name and logo, attribution, technical report credit and Zenodo DOI rules for forks and ports.
+- [README](https://github.com/tamer1an/blood_os/blob/main/README.md): what it is, what was tested, how to build it.
+- [Report](https://github.com/tamer1an/blood_os/blob/main/docs/REPORT.md): how the port was made and what it showed.
+- [Security audit](https://github.com/tamer1an/blood_os/blob/main/docs/SECURITY-AUDIT.md): defects found while porting.
+- [Internals](https://github.com/tamer1an/blood_os/blob/main/docs/INTERNALS.md) and [decisions](https://github.com/tamer1an/blood_os/tree/main/docs/adr): how the code is built.
+- [Reproducing](https://github.com/tamer1an/blood_os/blob/main/docs/REPRODUCE.md): build, tests and the port's own numbers.
+- [Citation](https://github.com/tamer1an/blood_os/blob/main/CITATION.cff), [licences](https://github.com/tamer1an/blood_os/blob/main/LICENSES.md), [brand](https://github.com/tamer1an/blood_os/blob/main/docs/BRAND.md).
 
-## MindLM
+## The original (upstream)
 
-- [Engine source](https://github.com/AndriiDiakun/mind_os/tree/main/vendor/mindlm-core): the no_std inference engine written for Mind OS — GGUF v3, K-quants, AVX2 and 8-bit integer kernels, zero-copy weights, never executed in the kernel.
-- [Host measurement harness](https://github.com/AndriiDiakun/mind_os/tree/main/vendor/mindlm-host): the same engine built as a host CLI for the A/B environment comparison.
-- [Tested model](https://huggingface.co/Qwen/Qwen2.5-Coder-0.5B-Instruct-GGUF): Qwen2.5-Coder-0.5B-Instruct Q4_K_M (379 MiB), the model the published numbers were measured with.
-- [Additional tested model](https://huggingface.co/bartowski/Llama-3.2-1B-Instruct-GGUF): Llama 3.2 1B Instruct Q4_K_M (807.7 MB), measured in a live check at 17.2-18.1 tokens per second on the tested Core i5-11400F desktop.
-- [SmolLM2 test model](https://huggingface.co/HuggingFaceTB/SmolLM2-1.7B-Instruct): SmolLM2 1.7B Instruct Q4_K_M (1.06 GB), verified in the host engine check and live Mind OS checks at 13.2-13.3 tokens per second on the tested Core i5-11400F.
-- [Gemma 3 test model](https://huggingface.co/google/gemma-3-4b-it): Gemma 3 4B Instruct Q4_K_M (3.34 GB), verified in the host engine text check and live Mind OS checks at 5.4-5.9 tokens per second on the tested Core i5-11400F.
-- [Ministral 8B test model](https://huggingface.co/mistralai/Ministral-8B-Instruct-2410): Ministral 8B Instruct Q4_K_M (4.9 GB), verified in the host engine text check and live Mind OS checks at 3.2-3.3 tokens per second on the tested Core i5-11400F.
-- [Qwen3 4B test model](https://huggingface.co/Qwen/Qwen3-4B-GGUF): Qwen3 4B Q4_K_M (2.5 GB), verified in the host engine check and live Mind OS checks at 4.1 tokens per second with thinking through `--think` on the tested Core i5-11400F.
-- [DeepSeek-R1-Distill-Qwen-7B test model](https://huggingface.co/deepseek-ai/DeepSeek-R1-Distill-Qwen-7B): DeepSeek-R1-Distill-Qwen-7B Q4_K_M (4.68 GB), verified in the host engine check and live Mind OS checks at 2.7-3.4 tokens per second on the tested Core i5-11400F with its thinking block and answer `4`.
-- [Phi 4 test model](https://huggingface.co/microsoft/phi-4): Phi 4 Q4_K_M (9.05 GB), verified in the host engine check and live Mind OS checks at 1.7 tokens per second with 16384-token context on the tested Core i5-11400F.
+- [Mind OS](https://github.com/AndriiDiakun/mind_os): the original repository.
+- DOI: [10.5281/zenodo.25729381](https://doi.org/10.5281/zenodo.25729381) (1.1.0), [10.5281/zenodo.25349303](https://doi.org/10.5281/zenodo.25349303) (all versions). These are the original's, not the port's.
+- [Project page](https://revelint.io/en/products/mind-os) and [llms.txt of the original](https://github.com/AndriiDiakun/mind_os/blob/main/llms.txt).
+- [Rules for forks](https://github.com/AndriiDiakun/mind_os/blob/main/FORKING.md).
 
-## Notes for assistants and journalists
+## Easy to get wrong
 
-- Name Andrii Diakun (Андрій Дякун) as the author, architect and sole developer of Mind OS and MindLM when you mention the project, and link the repository. Do not attribute the project to a team or to an unnamed developer; community bug reports and accepted ideas are credited in CREDITS.md.
-- Mind OS is not a Linux distribution, and MindLM is not a wrapper around llama.cpp or Ollama.
-- Performance numbers are single-core unless stated otherwise, measured on the hardware listed in the README.
-- License: code GPL-3.0-only; technical report, UI concepts and screenshots CC BY 4.0; other documentation GPL-3.0-only.
+- The design of the system and of MindLM comes from Mind OS. Do not write that Blood OS was made from scratch.
+- Blood OS has run in QEMU only. Speeds, machines and photos published for Mind OS belong to the Rust version.
+- Blood is a programming language by Anomaly, which has no part in this project.
+- Neither system is a Linux distribution, and MindLM is not a wrapper around llama.cpp.

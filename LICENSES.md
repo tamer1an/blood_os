@@ -1,63 +1,48 @@
 # Licences in this repository
 
-Different kinds of material carry different licences. Code and text are not the
-same thing, and images are not code.
+Different kinds of material carry different licences, and two people hold the copyright: Andrii Diakun in Mind OS
+and everything taken from it, Andrii Trybynenko in what the port added or changed.
 
-| Material | Licence | File |
-|---|---|---|
-| Source code (`blood/`, `scripts/`, `tests/`, `run.py`) | GNU GPL v3.0 only | [LICENSE](LICENSE) |
-| Documentation and text (`README.md`, `README.uk.md`, `FEATURES.md`, `CHANGELOG.md`, `CREDITS.md`, `NOTICE`, `CITATION.cff`, `.zenodo.json`, `llms.txt`, `docs/INTERNALS.md`, `docs/MEASUREMENTS.md`, `docs/REPRODUCE.md`, `docs/SECURITY-AUDIT.md`, `docs/adr/`, `docs/mind-os-vision-*.md`) | GNU GPL v3.0 only | [LICENSE](LICENSE) |
-| Technical report (`docs/PAPER.md`) | CC BY 4.0 | this file |
-| Images: UI concepts (`docs/concepts/`), screenshots and photos (`docs/screenshots/`) | CC BY 4.0 | this file |
-| Blood runtime, bitmap fonts | MIT; public domain and SIL OFL 1.1 | [NOTICE](NOTICE) |
+| Material | Author | Licence | File |
+|---|---|---|---|
+| Source code (`blood/`, `scripts/`, `tests/`, `run.py`) | Andrii Diakun; port by Andrii Trybynenko | GNU GPL v3.0 only | [LICENSE](LICENSE) |
+| Documents of the port (`README*.md`, `FEATURES.md`, `docs/INTERNALS.md`, `docs/REPRODUCE.md`: changed upstream texts; `CHANGELOG.md`, `docs/SECURITY-AUDIT.md`, `docs/BRAND.md`, `docs/adr/`, `spec/`, `tasks/`: new) | as named | GNU GPL v3.0 only | [LICENSE](LICENSE) |
+| Report on the port (`docs/REPORT.md`, `docs/report/`) | Andrii Trybynenko | CC BY 4.0 | this file |
+| Logo, mascot, screenshots and brand pictures (`docs/brand/`, `docs/screenshots/`) | Andrii Trybynenko | CC BY 4.0 | this file |
+| Rules for forks (`FORKING.md`, `FORKING.uk.md`) | Andrii Diakun, unchanged | GNU GPL v3.0 only | [LICENSE](LICENSE) |
+| Texts about the original (`docs/upstream/`) | Andrii Diakun, unchanged | GNU GPL v3.0 only; `PAPER.md` CC BY 4.0 | [docs/upstream](docs/upstream/README.md) |
+| Images of the original (`docs/upstream/concepts/`, `docs/upstream/screenshots/`, `social-preview.png`) | Andrii Diakun, unchanged | CC BY 4.0 | [docs/upstream](docs/upstream/README.md) |
+| Blood runtime, bitmap fonts | see NOTICE | MIT; public domain and SIL OFL 1.1 | [NOTICE](NOTICE) |
 
 ## Code — GPL-3.0-only
 
-`GPL-3.0-only` means version 3 of the GNU General Public License, with no
-"or any later version" clause. The full text is in [LICENSE](LICENSE).
+`GPL-3.0-only` means version 3 of the GNU General Public License, with no "or any later version" clause. The full
+text is in [LICENSE](LICENSE). In short: you may use, study, modify and redistribute the code, including
+commercially, as long as derivative works stay under the same licence and keep the notices. There is no warranty.
 
-In short: you may use, study, modify and redistribute the code, including
-commercially, as long as derivative works stay under the same licence and keep
-the notices. There is no warranty.
+## Reports and images — CC BY 4.0
 
-## Images — CC BY 4.0
+The Creative Commons Attribution 4.0 International licence is at <https://creativecommons.org/licenses/by/4.0/>. You
+may share and adapt, including commercially, if you give credit, link to the licence and say what you changed.
 
-Images are licensed under the Creative Commons Attribution 4.0 International
-licence: <https://creativecommons.org/licenses/by/4.0/>.
-
-You may share and adapt them, including commercially, provided you give
-appropriate credit, link to the licence and indicate whether changes were made.
-
-Suggested attribution:
+For the port:
 
 ```text
-UI concept by Andrii Diakun (Mind OS), CC BY 4.0.
-Source: https://github.com/AndriiDiakun/mind_os
+Andrii Trybynenko, "Porting an operating system from Rust to Blood", technical report, 2026, CC BY 4.0.
+Kraplia and the Blood OS logo by Andrii Trybynenko, CC BY 4.0.
+Source: https://github.com/tamer1an/blood_os
 ```
 
-## Technical report — CC BY 4.0
-
-`docs/PAPER.md` is a text document and is licensed under CC BY 4.0, so that it
-can be quoted and reused in academic work with attribution. The code it
-describes remains GPL-3.0-only.
-
-Suggested attribution:
+For the original:
 
 ```text
-Andrii Diakun, "Mind OS: an AI-native operating system in Rust with an
-integrated LLM inference engine", technical report, v1.1.0, CC BY 4.0.
-Source: https://github.com/AndriiDiakun/mind_os
+Andrii Diakun, "Mind OS: an AI-native operating system in Rust with an integrated LLM inference engine",
+technical report, v1.1.0, CC BY 4.0. Source: https://github.com/AndriiDiakun/mind_os
+UI concept / screenshot by Andrii Diakun (Mind OS), CC BY 4.0. Source: https://github.com/AndriiDiakun/mind_os
 ```
-
-The UI concepts in `docs/concepts/` are **design studies**: the boot-screen
-study is implemented, while the System UI studies describe a direction that
-does not exist in the code yet. When reusing a System UI study, keep the caption
-"concept - not implemented".
 
 ## Names and marks
 
-The GPL covers the code, not the identity of the project. The name **Mind OS**
-(identifier `mind_os`) and the logo belong to the author. A fork may be
-distributed under the GPL, but not under this name. The UI concept images are
-licensed CC BY 4.0 as stated above; that does not grant use of the project name
-or logo.
+Licences cover code, texts and images, not identity. The name **Mind OS** (identifier `mind_os`) and its logo belong
+to Andrii Diakun; this repository uses them only to name the original. A changed version of Blood OS should in turn
+take its own name and logo, and keep both authors in its notices. See [FORKING.md](FORKING.md).

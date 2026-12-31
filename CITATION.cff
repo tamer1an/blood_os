@@ -1,50 +1,40 @@
 cff-version: 1.2.0
-message: "If you use Mind OS in research or teaching, please cite it as below."
-title: Mind OS
+message: "Please cite the port as below, and Mind OS itself by its own DOI (see references)."
+title: "Blood OS: a port of Mind OS from Rust to Blood"
 abstract: >-
-  Experimental 64-bit operating system written from scratch in Rust: its own
-  UEFI bootloader, a no_std kernel running in Ring 0 with SMP and Ring 3
-  processes, FAT16/32 and exFAT with write support, read-only NTFS,
-  ATA/AHCI/NVMe block drivers, a from-scratch USB stack (UHCI/OHCI/EHCI/xHCI) with
-  HID and mass-storage support, HID over I2C touchpads, and MindLM - the
-  author's own no_std language-model inference engine that runs GGUF models in
-  Ring 3 with zero-copy weights and AVX2 kernels.
+  Blood OS is a port of Mind OS 1.1.0, an experimental x86-64 operating system
+  by Andrii Diakun, from Rust to the Blood programming language. It covers the
+  UEFI loader, the kernel, file systems, storage and USB drivers, isolated
+  user programs and the MindLM inference engine. Defects found on the way are
+  fixed and listed. The port has been tested in QEMU only. It is not the
+  original project and not endorsed by its author.
 authors:
-  - family-names: Diakun
+  - family-names: Trybynenko
     given-names: Andrii
-    orcid: "https://orcid.org/0009-0001-5573-1885"
+    orcid: "https://orcid.org/0009-0008-6762-3671"
 type: software
 license: GPL-3.0-only
-repository-code: "https://github.com/AndriiDiakun/mind_os"
-url: "https://github.com/AndriiDiakun/mind_os"
-version: 1.1.0
-date-released: 2026-12-28
-identifiers:
-  - type: doi
-    value: 10.5281/zenodo.25729381
-    description: Zenodo archive of Mind OS 1.1.0
-  - type: doi
-    value: 10.5281/zenodo.25349304
-    description: Zenodo archive of Mind OS 1.0.0
-  - type: doi
-    value: 10.5281/zenodo.25349303
-    description: Zenodo concept DOI (all versions)
+repository-code: "https://github.com/tamer1an/blood_os"
+url: "https://github.com/tamer1an/blood_os"
+version: 0.1.0
 keywords:
   - operating system
-  - osdev
+  - Blood programming language
+  - language migration
+  - Rust
+  - memory safety
+  - kernel security
   - uefi
-  - rust
-  - no_std
   - x86_64
-  - kernel
-  - fat32
-  - exfat
-  - ntfs
-  - usb
-  - i2c
-  - smp
-  - large language models
-  - gguf
-  - inference engine
-  - local ai
-  - bare metal
+references:
+  - type: software
+    title: Mind OS
+    authors:
+      - family-names: Diakun
+        given-names: Andrii
+        orcid: "https://orcid.org/0009-0001-5573-1885"
+    version: 1.1.0
+    license: GPL-3.0-only
+    doi: 10.5281/zenodo.25729381
+    repository-code: "https://github.com/AndriiDiakun/mind_os"
+    notes: "The original project (upstream). All versions: 10.5281/zenodo.25349303"
