@@ -1,0 +1,135 @@
+/// Safe test mode: while it is on, only the drive the kernel came from can be written.
+///
+/// It is on whenever the kernel runs from a removable drive, and also when the kernel cannot tell which
+/// drive it came from. Every drive is locked before the first one is looked for, so a mistake here leaves
+/// too much locked and never too little.
+namespace os.safe
+
+pub const ACTIVE: hw.AtomicBool = hw.AtomicBool { slot: 3054 }
+
+/// The lock slot of the one drive that may be written, plus one. A drive that comes back after it was
+/// unplugged has another slot, so nothing inherits the permission.
+pub const ALLOWED: hw.AtomicU64 = hw.AtomicU64 { slot: 3055 }
+
+/// Writes refused so far.
+pub const REFUSED: hw.AtomicU64 = hw.AtomicU64 { slot: 3056 }
+
+priv const REFUSED_LOGS: u64 = 8
+
+/// Locks every drive.
+pub fn begin() needs { hw.Hw } {
+    ALLOWED.store(0)
+    ACTIVE.store(true)
+}
+
+/// What to do with the drive the kernel came from, if there is one.
+@derive(Copy, Eq, Show)
+pub enum Verdict {
+    /// An installed system: everything may be written.
+    Off
+    /// Only that drive may be written.
+    BootOnly
+    /// Nothing may be written.
+    Nothing
+}
+
+/// `matches` is how many drives look like the volume the firmware started. `removable` is about the one
+/// found, `from_usb` is what the firmware says.
+pub fn judge(found: bool, matches: u64, removable: bool, from_usb: bool) -> Verdict {
+    if !found || matches != 1 {
+        .Nothing
+    } else if removable {
+        .BootOnly
+    } else if from_usb {
+        // The firmware started a stick and this is not one: a copy of it on an internal drive.
+        .Nothing
+    } else {
+        .Off
+    }
+}
+
+/// Opens as much as is safe, now that the drives are known.
+pub fn decide(drives: [os.drivers.block.BlockDevice], boot: Option<os.drivers.block.BlockDevice>, volume: Option<os.fs.vfs.BootVolume>) needs { hw.Hw } {
+    let verdict = weigh(drives, boot, volume)
+    ACTIVE.store(verdict != .Off)
+}
+
+/// The same after drives came or went. The mode never ends here: with the stick gone, a copy of it on an
+/// internal drive would look like an installed system.
+pub fn drives_changed(drives: [os.drivers.block.BlockDevice], boot: Option<os.drivers.block.BlockDevice>, volume: Option<os.fs.vfs.BootVolume>) needs { hw.Hw } {
+    if ACTIVE.load() {
+        let _ = weigh(drives, boot, volume)
+    }
+}
+
+/// Finds the boot drive among those there are and lets it be written if there is no doubt about it.
+priv fn weigh(drives: [os.drivers.block.BlockDevice], boot: Option<os.drivers.block.BlockDevice>, volume: Option<os.fs.vfs.BootVolume>) -> Verdict needs { hw.Hw } {
+    ALLOWED.store(0)
+    let matches: u64 = 0
+    let slot: Option<u64> = .None
+    let removable = false
+    let from_usb = false
+    if volume is .Some(volume) {
+        from_usb = volume.usb
+        for drive in drives {
+            if drive.is_online() && os.fs.fat.FatFs.volume_matches(drive, volume) {
+                matches += 1
+                if boot is .Some(boot) && boot.same(drive) {
+                    slot = .Some(drive.inner.slot)
+                    removable = drive.is_removable()
+                }
+            }
+        }
+    }
+    let verdict = judge(slot.is_some(), matches, removable, from_usb)
+    if verdict == .BootOnly {
+        ALLOWED.store((slot ?? 0) + 1)
+    }
+    os.utils.bootlog.log("SAFE: ${matches} drive(s) match the boot volume, removable ${rs.bool_u8(removable)}, started from USB ${rs.bool_u8(from_usb)}: ${verdict}\n")
+    verdict
+}
+
+/// What to tell the user about the mode, and whether it is on.
+pub fn notice() -> (common.i18n.Msg, bool) needs { hw.Hw } {
+    if !ACTIVE.load() {
+        (common.i18n.Msg.SafeOff, false)
+    } else if ALLOWED.load() == 0 {
+        (common.i18n.Msg.SafeNothing, true)
+    } else {
+        (common.i18n.Msg.SafeOn, true)
+    }
+}
+
+pub fn active() -> bool needs { hw.Hw } {
+    ACTIVE.load()
+}
+
+pub fn may_write(drive: os.drivers.block.BlockDevice) -> bool needs { hw.Hw } {
+    !ACTIVE.load() || ALLOWED.load() == drive.inner.slot + 1
+}
+
+/// Counts a refused write and logs the first ones.
+pub fn note_refusal(drive: os.drivers.block.BlockDevice, lba: u32) needs { hw.Hw } {
+    if REFUSED.fetch_add(1) < REFUSED_LOGS {
+        os.utils.bootlog.log("SAFE: refused a write to drive ${drive.id}, LBA ${lba}\n")
+    }
+}
+
+/// Turns the mode off until the next start.
+pub fn release() needs { hw.Hw } {
+    ACTIVE.store(false)
+    os.utils.bootlog.log("SAFE: turned off by hand\n")
+}
+
+test "only a certain boot stick may be written" {
+    assert judge(true, 1, true, true) == .BootOnly
+    assert judge(true, 1, true, false) == .BootOnly
+    assert judge(false, 0, false, false) == .Nothing
+    assert judge(false, 1, false, false) == .Nothing
+    assert judge(true, 2, true, true) == .Nothing
+}
+
+test "an installed system is not protected, a copy of the stick is" {
+    assert judge(true, 1, false, false) == .Off
+    assert judge(true, 1, false, true) == .Nothing
+}

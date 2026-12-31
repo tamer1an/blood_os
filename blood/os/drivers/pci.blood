@@ -457,6 +457,30 @@ pub fn find_usb_controllers() -> Vec<UsbController> needs { hw.Hw } {
     controllers
 }
 
+/// What sits on the bus, for the hardware report.
+@derive(Copy)
+pub struct Function {
+    pub bus: u8
+    pub device: u8
+    pub function: u8
+    pub vendor: u16
+    pub product: u16
+    pub class: u8
+    pub subclass: u8
+    pub interface: u8
+}
+
+pub fn functions() -> Vec<Function> needs { hw.Hw } {
+    let found: Vec<Function> = Vec.new()
+    for_each_function({ bus, device, function =>
+        if class_triple(bus, device, function) is .Some((class, subclass, interface)) {
+            let ids = read_config_u32(bus, device, function, 0)
+            found.push(Function { bus, device, function, vendor: ids.to_u16(), product: (ids >> 16).to_u16(), class, subclass, interface })
+        }
+    })
+    found
+}
+
 priv fn for_each_function(probe: (u8, u8, u8) -> ()) needs { hw.Hw } {
     let buses: Vec<u8> = Vec.new()
     let visited: Vec<u8> = Vec.new()

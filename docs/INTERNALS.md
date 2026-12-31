@@ -209,6 +209,11 @@ failures also switches to recovery.
 - `BOOT.LOG` includes build stamp, session time, machine details, memory map summary, USB and
   storage probes, VFS mounts, input readiness and boot timing. USB input counters and the boot log
   late snapshots help diagnose keyboards and removable media without a serial port.
+- `os/safe.blood` decides after drive detection whether safe test mode is on: always when the system was started over
+  USB or from a removable drive. It keeps one number, the drive that may be written, and
+  `BlockDevice.write_sectors` asks for it, so no file system or command can go around it. Firmware variables are
+  refused in `os/efi.blood`. If the boot drive cannot be told apart from another one, nothing may be written.
+- `os/hwtest.blood` builds the hardware report from what the drivers already know and saves it as `HWTEST.TXT`.
 - Panic and fault screens show the message, file/line and the tail of the boot journal, and print
   the same details to COM1 when present. `reboot` tries ACPI reset, port `0xCF9`, the 8042 and a
   final triple fault. `shutdown` saves the log and powers off through ACPI S5 (with the

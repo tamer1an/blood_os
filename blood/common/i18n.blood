@@ -156,6 +156,33 @@ pub enum Msg {
     DashboardHint
     BootLogSaved
     BootLogFailed
+    HelpHwtest
+    HelpSafe
+    UsageSafe
+    SafeOn
+    SafeNothing
+    SafeOff
+    SafeHint
+    SafeRefusesInstall
+    HwTitle
+    HwWorks
+    HwFound
+    HwMissing
+    HwFailed
+    HwPressKey
+    HwMovePointer
+    HwNoDriver
+    HwScreen
+    HwCpu
+    HwMemory
+    HwClock
+    HwDrive
+    HwUsb
+    HwKeyboard
+    HwPointer
+    HwNetwork
+    HwProtected
+    HwBootDrive
     BootDiagTitle
     ErrNoDrive
     ErrNoMount
@@ -1590,6 +1617,195 @@ pub fn text(msg: Msg, lang: Lang) -> str {
                 "Діагностичний лог збережено в BOOT.LOG на поточному диску."
             } else {
                 "Verbose boot log saved to BOOT.LOG on the current drive."
+            }
+        }
+        Msg.HelpHwtest => {
+            if uk {
+                "перевірка обладнання; звіт у HWTEST.TXT"
+            } else {
+                "Hardware check; the report is in HWTEST.TXT"
+            }
+        }
+        Msg.HelpSafe => {
+            if uk {
+                "безпечний режим: стан або вимкнення"
+            } else {
+                "Safe test mode: state, or turn it off"
+            }
+        }
+        Msg.UsageSafe => {
+            if uk {
+                "Використання: safe [off]"
+            } else {
+                "Usage: safe [off]"
+            }
+        }
+        Msg.SafeOn => {
+            if uk {
+                "Безпечний режим: записувати можна лише на завантажувальний носій."
+            } else {
+                "Safe test mode: only the drive you started from can be written."
+            }
+        }
+        Msg.SafeNothing => {
+            if uk {
+                "Безпечний режим: завантажувальний носій не впізнано, запис заборонено всюди."
+            } else {
+                "Safe test mode: the boot drive was not recognized, nothing can be written."
+            }
+        }
+        Msg.SafeOff => {
+            if uk {
+                "Безпечний режим вимкнено: записувати можна на всі диски."
+            } else {
+                "Safe test mode is off: every drive can be written."
+            }
+        }
+        Msg.SafeHint => {
+            if uk {
+                "Перевірка обладнання: 'hwtest'. Вимкнути захист: 'safe off' у консолі відновлення."
+            } else {
+                "Hardware check: 'hwtest'. To turn protection off: 'safe off' in the recovery console."
+            }
+        }
+        Msg.SafeRefusesInstall => {
+            if uk {
+                "Безпечний режим не дозволяє встановлення. Спершу введи 'safe off'."
+            } else {
+                "Safe test mode does not allow this. Type 'safe off' first."
+            }
+        }
+        Msg.HwTitle => {
+            if uk {
+                "Перевірка обладнання"
+            } else {
+                "Hardware check"
+            }
+        }
+        Msg.HwWorks => {
+            if uk {
+                "працює"
+            } else {
+                "works"
+            }
+        }
+        Msg.HwFound => {
+            if uk {
+                "знайдено"
+            } else {
+                "found"
+            }
+        }
+        Msg.HwMissing => {
+            if uk {
+                "не знайдено"
+            } else {
+                "not found"
+            }
+        }
+        Msg.HwFailed => {
+            if uk {
+                "помилка"
+            } else {
+                "failed"
+            }
+        }
+        Msg.HwPressKey => {
+            if uk {
+                "натисни клавішу"
+            } else {
+                "press a key"
+            }
+        }
+        Msg.HwMovePointer => {
+            if uk {
+                "поворуши вказівник"
+            } else {
+                "move the pointer"
+            }
+        }
+        Msg.HwNoDriver => {
+            if uk {
+                "без драйвера"
+            } else {
+                "no driver yet"
+            }
+        }
+        Msg.HwScreen => {
+            if uk {
+                "Екран"
+            } else {
+                "Screen"
+            }
+        }
+        Msg.HwCpu => {
+            if uk {
+                "Процесор"
+            } else {
+                "Processor"
+            }
+        }
+        Msg.HwMemory => {
+            if uk {
+                "Памʼять"
+            } else {
+                "Memory"
+            }
+        }
+        Msg.HwClock => {
+            if uk {
+                "Годинник"
+            } else {
+                "Clock"
+            }
+        }
+        Msg.HwDrive => {
+            if uk {
+                "Диск"
+            } else {
+                "Drive"
+            }
+        }
+        Msg.HwUsb => {
+            if uk {
+                "USB"
+            } else {
+                "USB"
+            }
+        }
+        Msg.HwKeyboard => {
+            if uk {
+                "Клавіатура"
+            } else {
+                "Keyboard"
+            }
+        }
+        Msg.HwPointer => {
+            if uk {
+                "Вказівник"
+            } else {
+                "Pointer"
+            }
+        }
+        Msg.HwNetwork => {
+            if uk {
+                "Мережа"
+            } else {
+                "Network"
+            }
+        }
+        Msg.HwProtected => {
+            if uk {
+                "лише читання"
+            } else {
+                "read only"
+            }
+        }
+        Msg.HwBootDrive => {
+            if uk {
+                "завантажувальний"
+            } else {
+                "boot drive"
             }
         }
         Msg.BootDiagTitle => {

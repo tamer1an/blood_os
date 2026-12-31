@@ -38,6 +38,8 @@ pub const BUFFER_TOO_SMALL: u64 = 1 << 63 | 5
 
 pub const NOT_FOUND: u64 = 1 << 63 | 14
 
+pub const WRITE_PROTECTED: u64 = 1 << 63 | 8
+
 priv const GET_VARIABLE: u64 = 72
 
 priv const SET_VARIABLE: u64 = 88
@@ -79,8 +81,12 @@ priv fn call(offset: u64, args: [u64]) -> u64 needs { hw.Hw } {
     hw.quiet({ => hw.Hw.efi_call(hw.Hw.r64(table + offset), args) })
 }
 
-/// Writes a firmware variable; empty `data` deletes it. Returns the EFI status.
+/// Writes a firmware variable; empty `data` deletes it. Returns the EFI status. Refused in safe test
+/// mode: the variables belong to the machine, not to the stick.
 pub fn set_variable(name: str, vendor: [u8], attributes: u64, data: [u8]) -> u64 needs { hw.Hw } {
+    if os.safe.active() {
+        return WRITE_PROTECTED
+    }
     let n = lend(utf16z(name), 0)
     let v = lend(vendor, 16)
     let d = lend(data, 0)

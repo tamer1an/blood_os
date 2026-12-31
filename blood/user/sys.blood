@@ -68,6 +68,7 @@ pub const CAP_SYS_BOOT: u64 = 1
 pub const INFO_DRIVES: u64 = 0
 pub const INFO_MEM: u64 = 1
 pub const INFO_CPU: u64 = 2
+pub const INFO_HARDWARE: u64 = 3
 
 pub const LANG_EN: u64 = 0
 pub const LANG_UK: u64 = 1

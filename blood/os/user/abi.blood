@@ -96,6 +96,8 @@ pub const INFO_MEM: u64 = 1
 
 pub const INFO_CPU: u64 = 2
 
+pub const INFO_HARDWARE: u64 = 3
+
 pub const NO_PARTITION: u64 = std.u64.MAX
 
 pub const LANG_EN: u64 = 0

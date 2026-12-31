@@ -1,6 +1,6 @@
 Package {
     name: "kernel"
-    version: "0.1.0"
+    version: "0.2.0"
     deps: [Dep { name: "hw", allow_ffi: true }, Dep { name: "rs" }, Dep { name: "os", allow_ffi: true }]
     ffi: Ffi { symbols: ["hw_*", "kernel_main", "interrupt_main", "ap_main", "panic_main"] }
 }

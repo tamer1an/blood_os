@@ -164,6 +164,9 @@ pub fn run(vfs: os.fs.vfs.VfsManager, boot_info: os.uefi.BootInfo, arg: Option<s
     let .Some(raw) = arg else {
         return list(vfs)
     }
+    if !check && os.safe.active() {
+        return error(os.utils.i18n.tr(common.i18n.Msg.SafeRefusesInstall))
+    }
     let .Some(id) = common.command.parse_drive_id(raw) else {
         return error(os.utils.i18n.tr(common.i18n.Msg.BadDriveNumber))
     }
@@ -193,6 +196,9 @@ pub fn run(vfs: os.fs.vfs.VfsManager, boot_info: os.uefi.BootInfo, arg: Option<s
 pub fn uninstall(vfs: os.fs.vfs.VfsManager, boot_info: os.uefi.BootInfo, arg: Option<str>) -> os.terminal.commands.CommandOutput needs { hw.Hw } {
     let .Some(raw) = arg else {
         return error(os.utils.i18n.tr(common.i18n.Msg.InstallUsage))
+    }
+    if os.safe.active() {
+        return error(os.utils.i18n.tr(common.i18n.Msg.SafeRefusesInstall))
     }
     let .Some(id) = common.command.parse_drive_id(raw) else {
         return error(os.utils.i18n.tr(common.i18n.Msg.BadDriveNumber))

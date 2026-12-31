@@ -98,6 +98,15 @@ small programs. It is not a replacement for Windows, macOS or Linux yet.
 - The file tools and the editor work in recovery too.
 - Returning to the normal system does not need a reboot.
 
+## Try it without risk
+
+- Started from a USB stick, the system is in safe test mode: only that stick can be written. If it cannot tell
+  which drive it started from, it writes to none.
+- Installing and changing boot entries are refused in this mode. `safe off` in the recovery console ends it until
+  the next start.
+- `hwtest` lists the processor, screen, drives, controllers and network cards, and which keyboards and pointers have
+  answered. The same report is saved to the stick as `HWTEST.TXT`, without serial numbers or network addresses.
+
 ## Install (optional)
 
 - The running system can be copied to a FAT32 EFI partition on an internal disk and added to the

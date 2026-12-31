@@ -51,6 +51,8 @@ pub enum Command {
     Ram
     Usb
     Savelog
+    Hwtest
+    Safe
 }
 
 pub fn Command.parse(name: str) -> Option<Command> {
@@ -88,11 +90,11 @@ pub fn group_of(command: Command) -> HelpGroup {
         Command.Ls | Command.Cd | Command.Pwd | Command.Cat | Command.Write | Command.Copy | Command.Move | Command.Rm | Command.Mkdir | Command.Rmdir | Command.Edit => HelpGroup.Files
         Command.Gguf | Command.Model | Command.Chat => HelpGroup.Models
         Command.Help | Command.Exit | Command.Start | Command.Echo | Command.Run | Command.Lang | Command.Keys | Command.Theme | Command.Clear => HelpGroup.Shell
-        Command.Uptime | Command.Drives | Command.Drive | Command.Install | Command.Uninstall | Command.Mem | Command.Paging | Command.Cpu | Command.Info | Command.About | Command.Reboot | Command.Shutdown | Command.Int3 | Command.Log | Command.Bench | Command.Ram | Command.Usb | Command.Savelog => HelpGroup.System
+        Command.Uptime | Command.Drives | Command.Drive | Command.Install | Command.Uninstall | Command.Mem | Command.Paging | Command.Cpu | Command.Info | Command.About | Command.Reboot | Command.Shutdown | Command.Int3 | Command.Log | Command.Bench | Command.Ram | Command.Usb | Command.Savelog | Command.Hwtest | Command.Safe => HelpGroup.System
     }
 }
 
-priv const ALIASES: [(str, Command); 54] = [
+priv const ALIASES: [(str, Command); 56] = [
     ("help", Command.Help), ("exit", Command.Exit),
     ("quit", Command.Exit), ("start", Command.Start),
     ("ls", Command.Ls), ("dir", Command.Ls),
@@ -120,6 +122,7 @@ priv const ALIASES: [(str, Command); 54] = [
     ("gguf", Command.Gguf), ("model", Command.Model),
     ("chat", Command.Chat), ("ram", Command.Ram),
     ("usb", Command.Usb), ("savelog", Command.Savelog),
+    ("hwtest", Command.Hwtest), ("safe", Command.Safe),
 ]
 
 pub struct HelpEntry {
@@ -134,7 +137,7 @@ priv fn entry(usage: str, description: common.i18n.Msg, command: Command, kernel
     HelpEntry { usage: usage.clone(), description, command, kernel, shell }
 }
 
-pub const HELP: [HelpEntry; 41] = [
+pub const HELP: [HelpEntry; 43] = [
     entry("help", common.i18n.Msg.HelpHelp, Command.Help, true, true),
     entry("exit", common.i18n.Msg.HelpExit, Command.Exit, false, true),
     entry("start", common.i18n.Msg.HelpStart, Command.Start, true, false),
@@ -176,6 +179,8 @@ pub const HELP: [HelpEntry; 41] = [
     entry("ram [on|off]", common.i18n.Msg.HelpRam, Command.Ram, true, true),
     entry("usb", common.i18n.Msg.HelpUsb, Command.Usb, true, false),
     entry("savelog", common.i18n.Msg.HelpSavelog, Command.Savelog, true, true),
+    entry("hwtest", common.i18n.Msg.HelpHwtest, Command.Hwtest, true, true),
+    entry("safe [off]", common.i18n.Msg.HelpSafe, Command.Safe, true, false),
 ]
 
 pub fn help_entries(target: Target) -> Vec<HelpEntry> {

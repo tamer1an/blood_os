@@ -113,6 +113,7 @@ pub fn run(move boot: os.uefi.BootInfo) needs { hw.Hw } {
     display.fill_background()
     let w = boot.fb.width.to_i32()
     let h = boot.fb.height.to_i32()
+    let boot_size = (boot.fb.width.to_u32(), boot.fb.height.to_u32())
     let ui = os.ui.Metrics.compute(w, h)
     let keyboard = os.drivers.keyboard.present()
     log("BOOT: journal enabled, legacy keyboard ${rs.bool_u8(keyboard)}\n")
@@ -168,6 +169,12 @@ pub fn run(move boot: os.uefi.BootInfo) needs { hw.Hw } {
         theme: os.terminal.theme.active_kind(),
     }
     state.online = state.host.vfs.online_ids()
+    os.hwtest.note_screen(boot_size.0, boot_size.1)
+    let (notice, safe) = os.safe.notice()
+    if safe {
+        state.terminal.push_line(os.utils.i18n.tr(notice), os.terminal.theme.accent())
+        state.terminal.push_line(os.utils.i18n.tr(common.i18n.Msg.SafeHint), os.terminal.theme.note())
+    }
     state.save_first_log()
     let lines = os.utils.bootlog.freeze()
     if stage.verbose && !lines.is_empty() {
@@ -232,6 +239,14 @@ priv fn save_log(vfs: os.fs.vfs.VfsManager) -> Result<(), os.fs.error.FsError> n
     vfs.write_boot_log(os.utils.bootlog.snapshot())
 }
 
+/// The journal, and in safe test mode the hardware report beside it.
+priv fn save_reports(vfs: os.fs.vfs.VfsManager) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    if os.safe.active() && os.hwtest.save(vfs) is .Err(err) {
+        log("SAFE: hardware report not saved: ${os.fs.error.err_text(err)}\n")
+    }
+    save_log(vfs)
+}
+
 priv fn log_devices() needs { hw.Hw } {
     os.drivers.usb.log_interrupt_state()
     os.drivers.i2c_hid.log_state()
@@ -239,7 +254,7 @@ priv fn log_devices() needs { hw.Hw } {
 
 priv fn Loop.save_first_log(mut this: Loop) needs { hw.Hw } {
     log_devices()
-    let result = save_log(this.host.vfs)
+    let result = save_reports(this.host.vfs)
     os.utils.events.record_msg(common.i18n.Msg.BootOk)
     for drive in this.host.vfs.drives() {
         if drive.is_online() {
@@ -293,7 +308,7 @@ priv fn Loop.power(this: Loop) needs { hw.Hw } {
 }
 
 priv fn Loop.save_quietly(this: Loop) needs { hw.Hw } {
-    let _ = save_log(this.host.vfs)
+    let _ = save_reports(this.host.vfs)
 }
 
 priv fn Loop.hotplug(mut this: Loop) needs { hw.Hw } {
@@ -330,8 +345,16 @@ priv fn Loop.note_event(mut this: Loop, move text: os.utils.events.EventText, co
 
 priv fn Loop.mouse(mut this: Loop) needs { hw.Hw } {
     let mouse = os.drivers.usb.poll_mouse(this.terminal.screen_w, this.terminal.screen_h)
-    mouse.absorb(os.drivers.ps2_mouse.poll())
-    mouse.absorb(os.drivers.i2c_hid.poll())
+    let first = os.hwtest.note_pointer(.Usb, mouse.reports)
+    let ps2 = os.drivers.ps2_mouse.poll()
+    first = os.hwtest.note_pointer(.Ps2, ps2.reports) || first
+    mouse.absorb(ps2)
+    let i2c = os.drivers.i2c_hid.poll()
+    first = os.hwtest.note_pointer(.I2c, i2c.reports) || first
+    mouse.absorb(i2c)
+    if first && os.safe.active() {
+        this.save_quietly()
+    }
     let now = os.utils.timer.uptime_ms()
     if mouse.reports != this.mouse_reports {
         this.mouse_reports = mouse.reports
@@ -368,7 +391,15 @@ priv fn Loop.start_session(mut this: Loop) needs { hw.Hw } {
 
 priv fn next_key() -> Option<os.drivers.keys.Key> needs { hw.Hw } {
     let key = os.drivers.keyboard.poll()
-    if key.is_some() { key } else { os.drivers.usb.poll_key() }
+    if key.is_some() {
+        os.hwtest.note_key(.Ps2)
+        return key
+    }
+    let key = os.drivers.usb.poll_key()
+    if key.is_some() {
+        os.hwtest.note_key(.Usb)
+    }
+    key
 }
 
 priv fn Loop.keys(mut this: Loop) needs { hw.Hw } {
@@ -456,7 +487,7 @@ priv fn Loop.late_log(mut this: Loop) needs { hw.Hw } {
     this.late_logs = std.num.max(std.num.min(elapsed / LATE_LOG_INTERVAL_MS, LATE_LOG_REPEATS), this.late_logs + 1)
     log("BOOT: late log ${this.late_logs} at ${now} ms\n")
     log_devices()
-    match save_log(this.host.vfs) {
+    match save_reports(this.host.vfs) {
         .Ok(_) => {
             if !this.log_saved {
                 this.log_saved = true

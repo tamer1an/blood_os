@@ -1,0 +1,224 @@
+/// The hardware check: what was found, and what is known to work because it did.
+///
+/// A keyboard counts as working once a key came from it, not because a chip answered. Nothing here
+/// identifies the machine: no serial numbers and no network addresses.
+namespace os.hwtest
+
+/// Where an input came from.
+@derive(Copy, Eq)
+pub enum Source {
+    Ps2
+    Usb
+    I2c
+}
+
+pub const KEYS_PS2: hw.AtomicU64 = hw.AtomicU64 { slot: 3057 }
+pub const KEYS_USB: hw.AtomicU64 = hw.AtomicU64 { slot: 3058 }
+pub const MOVES_PS2: hw.AtomicU64 = hw.AtomicU64 { slot: 3059 }
+pub const MOVES_USB: hw.AtomicU64 = hw.AtomicU64 { slot: 3060 }
+pub const MOVES_I2C: hw.AtomicU64 = hw.AtomicU64 { slot: 3061 }
+
+/// Width and height of the screen, packed.
+pub const SCREEN: hw.AtomicU64 = hw.AtomicU64 { slot: 3062 }
+
+pub const REPORT_NAME: str = "HWTEST.TXT"
+
+priv const LABEL_WIDTH: u64 = 11
+
+priv const CLASS_NETWORK: u8 = 0x02
+
+pub fn note_screen(width: u32, height: u32) needs { hw.Hw } {
+    SCREEN.store(width.to_u64() << 32 | height.to_u64())
+}
+
+pub fn note_key(source: Source) needs { hw.Hw } {
+    let _ = match source {
+        .Ps2 => KEYS_PS2.fetch_add(1)
+        _ => KEYS_USB.fetch_add(1)
+    }
+}
+
+/// Counts reports of a pointer. True for the very first ones.
+pub fn note_pointer(source: Source, reports: u32) -> bool needs { hw.Hw } {
+    if reports == 0 {
+        return false
+    }
+    let first = MOVES_PS2.load() + MOVES_USB.load() + MOVES_I2C.load() == 0
+    let _ = match source {
+        .Ps2 => MOVES_PS2.fetch_add(reports.to_u64())
+        .Usb => MOVES_USB.fetch_add(reports.to_u64())
+        .I2c => MOVES_I2C.fetch_add(reports.to_u64())
+    }
+    first
+}
+
+@derive(Copy, Eq, Show)
+pub enum State {
+    Works
+    Found
+    Missing
+    Failed
+    /// Found, and waits for the user to press a key.
+    WaitKey
+    WaitPointer
+    NoDriver
+}
+
+pub fn State.message(this: State) -> common.i18n.Msg {
+    match this {
+        .Works => .HwWorks
+        .Found => .HwFound
+        .Missing => .HwMissing
+        .Failed => .HwFailed
+        .WaitKey => .HwPressKey
+        .WaitPointer => .HwMovePointer
+        .NoDriver => .HwNoDriver
+    }
+}
+
+priv fn State.style(this: State) -> common.style.Style {
+    match this {
+        .Works => .Success
+        .Found => .Dir
+        .Failed => .Error
+        .Missing | .NoDriver => .Muted
+        .WaitKey | .WaitPointer => .Accent
+    }
+}
+
+/// What to say about an input device: used, or only there.
+pub fn input_state(present: bool, used: u64, waiting: State) -> State {
+    if used > 0 {
+        .Works
+    } else if present {
+        waiting
+    } else {
+        .Missing
+    }
+}
+
+priv fn row(label: common.i18n.Msg, state: State, detail: str, lang: common.i18n.Lang) -> (str, common.style.Style) {
+    let text = "  ${rs.pad_right(common.i18n.text(label, lang), LABEL_WIDTH)} ${common.i18n.text(state.message(), lang)}"
+    if !detail.is_empty() {
+        text.push(": ")
+        text.push(detail)
+    }
+    (text, state.style())
+}
+
+priv fn hex4(n: u16) -> str {
+    rs.hex(n.to_u64(), 4)
+}
+
+/// The kind of a network controller by its PCI subclass.
+pub fn network_kind(subclass: u8) -> str {
+    match subclass {
+        0x00 => "Ethernet"
+        0x80 => "Wi-Fi"
+        _ => "0x${rs.hex(subclass.to_u64(), 2)}"
+    }
+}
+
+priv fn joined(parts: [str]) -> str {
+    rs.join([p.clone() for p in parts if !p.is_empty()], ", ")
+}
+
+priv fn seen(name: str, present: bool, used: u64) -> str {
+    if used > 0 {
+        "${name} (${used})"
+    } else if present {
+        name.clone()
+    } else {
+        ""
+    }
+}
+
+/// The report, one line for each part of the machine.
+pub fn lines(vfs: os.fs.vfs.VfsManager, lang: common.i18n.Lang) -> Vec<(str, common.style.Style)> needs { hw.Hw } {
+    let out: Vec<(str, common.style.Style)> = Vec.new()
+    out.push((common.i18n.text(.HwTitle, lang).clone(), .Title))
+    let screen = SCREEN.load()
+    out.push(row(.HwScreen, .Works, "${screen >> 32}x${screen & 0xFFFF_FFFF}", lang))
+    out.push(row(.HwCpu, .Works, "${os.sysinfo.CPU_BRAND.get().trim()}, x${os.interrupts.smp.ap_count() + 1}", lang))
+    let (usable, total) = os.sysinfo.memory_bytes()
+    out.push(row(.HwMemory, .Works, "${usable >> 20} / ${total >> 20} MB", lang))
+    let clock = os.utils.cmos.now()
+    out.push(row(.HwClock, if clock.is_some() { .Works } else { .Missing }, if os.utils.timer.tsc_hz() is .Some(hz) { "TSC ${hz / 1_000_000} MHz" } else { "" }, lang))
+    drive_rows(mut out, vfs, lang)
+    let usb = os.drivers.usb.dashboard_stats()
+    let usb_state: State = if usb.controllers.is_empty() { .Missing } else if usb.devices > 0 { .Works } else { .Found }
+    out.push(row(.HwUsb, usb_state, if usb.controllers.is_empty() { "" } else { "${rs.join(usb.controllers, ", ")}, ${usb.devices}" }, lang))
+    let ps2_keys = os.drivers.keyboard.present()
+    let usb_keys = usb.keyboards > 0
+    out.push(row(.HwKeyboard, input_state(ps2_keys || usb_keys, KEYS_PS2.load() + KEYS_USB.load(), .WaitKey),
+        joined([seen("PS/2", ps2_keys, KEYS_PS2.load()), seen("USB", usb_keys, KEYS_USB.load())]), lang))
+    let ps2_pointer = os.drivers.ps2_mouse.enabled()
+    let usb_pointer = usb.mice > 0
+    let i2c = os.drivers.i2c_hid.count() > 0
+    out.push(row(.HwPointer, input_state(ps2_pointer || usb_pointer || i2c, MOVES_PS2.load() + MOVES_USB.load() + MOVES_I2C.load(), .WaitPointer),
+        joined([seen("PS/2", ps2_pointer, MOVES_PS2.load()), seen("USB", usb_pointer, MOVES_USB.load()), seen("I2C", i2c, MOVES_I2C.load())]), lang))
+    let cards = [f for f in os.drivers.pci.functions() if f.class == CLASS_NETWORK]
+    if cards.is_empty() {
+        out.push(row(.HwNetwork, .Missing, "", lang))
+    }
+    for card in cards {
+        out.push(row(.HwNetwork, .NoDriver, "${network_kind(card.subclass)} ${hex4(card.vendor)}:${hex4(card.product)}", lang))
+    }
+    out.push((common.i18n.text(os.safe.notice().0, lang).clone(), .Hint))
+    out
+}
+
+/// Every drive is tried with one read of its first sector. Nothing is written.
+priv fn drive_rows(mut out: Vec<(str, common.style.Style)>, vfs: os.fs.vfs.VfsManager, lang: common.i18n.Lang) needs { hw.Hw } {
+    let boot = vfs.boot_drive_id()
+    let drives = [d.clone() for d in vfs.drives() if d.is_online()]
+    if drives.is_empty() {
+        out.push(row(.HwDrive, .Missing, "", lang))
+    }
+    for drive in drives {
+        let sector: [u8; 512] = [0u8; 512]
+        let state: State = if drive.limited(1000, 4).read_sector(0, mut sector).is_ok() { .Works } else { .Failed }
+        let notes: Vec<str> = ["${std.text.from_scalar(('A' + drive.id % 26).to_u32())}: ${drive.model.trim()}", "${drive.size_mb()} MB"]
+        if boot == .Some(drive.id) {
+            notes.push(common.i18n.text(.HwBootDrive, lang).clone())
+        }
+        if !os.safe.may_write(drive) {
+            notes.push(common.i18n.text(.HwProtected, lang).clone())
+        }
+        out.push(row(.HwDrive, state, rs.join(notes, ", "), lang))
+    }
+}
+
+/// The report as a file: always in English, with the devices a driver would have to know.
+priv fn file_text(vfs: os.fs.vfs.VfsManager) -> str needs { hw.Hw } {
+    let text = "Blood OS hardware check\nbuild ${os.utils.buildinfo.stamp()}\n\n"
+    for (line, _) in lines(vfs, .En) {
+        text.push("${line}\n")
+    }
+    text.push("\nWrites refused by safe test mode: ${os.safe.REFUSED.load()}\n\nPCI (bus:device.function vendor:product class)\n")
+    for f in os.drivers.pci.functions() {
+        text.push("  ${rs.hex(f.bus.to_u64(), 2)}:${rs.hex(f.device.to_u64(), 2)}.${f.function} ${hex4(f.vendor)}:${hex4(f.product)} ${rs.hex(f.class.to_u64(), 2)}${rs.hex(f.subclass.to_u64(), 2)}${rs.hex(f.interface.to_u64(), 2)}\n")
+    }
+    text.push("\nUSB (vendor:product class)\n")
+    os.drivers.usb.HOSTS.with({ mut hosts =>
+        for host in hosts {
+            for device in host.devices() {
+                text.push("  ${host.name()} ${hex4(device.vendor_id)}:${hex4(device.product_id)} ${rs.hex(device.device_class.to_u64(), 2)} ${device.speed.name()}\n")
+            }
+        }
+    })
+    text
+}
+
+/// Writes the report to the volume the kernel came from.
+pub fn save(vfs: os.fs.vfs.VfsManager) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    vfs.write_boot_file(REPORT_NAME, file_text(vfs))
+}
+
+test "a device works only after it was used" {
+    assert input_state(true, 0, .WaitKey) == .WaitKey
+    assert input_state(true, 3, .WaitKey) == .Works
+    assert input_state(false, 0, .WaitKey) == .Missing
+    // Some firmware passes USB keys on as PS/2 without a keyboard being seen.
+    assert input_state(false, 1, .WaitKey) == .Works
+}

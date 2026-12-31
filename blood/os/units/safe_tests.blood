@@ -1,0 +1,52 @@
+namespace os.units.safe_tests
+
+/// Every way to write must end in the same refusal.
+test "a protected drive refuses writes and keeps its bytes" {
+    provide { hw.Hw } {
+        let drive = os.units.disk.blank(64)
+        drive.fill(3, 0x5A)
+        os.safe.begin()
+        let bytes: [u8; 1024] = [1u8; 1024]
+        assert drive.write_sector(3, bytes[..512]) == .Err(.ReadOnly)
+        assert drive.write_sectors(3, 2, bytes) == .Err(.ReadOnly)
+        assert drive.limited(1000, 4).write_sector(3, bytes[..512]) == .Err(.ReadOnly)
+        assert drive.sector(3)[0] == 0x5A && drive.sector(4)[0] == 0
+        assert os.safe.REFUSED.load() == 3
+        os.safe.release()
+        assert drive.write_sector(3, bytes[..512]) == .Ok(())
+        assert drive.sector(3)[0] == 1
+    }
+}
+
+test "permission is for one drive, not for its number" {
+    provide { hw.Hw } {
+        let stick = os.units.disk.blank(8)
+        let other = os.units.disk.copy(stick)
+        assert stick.id == other.id
+        os.safe.begin()
+        os.safe.ALLOWED.store(stick.inner.slot + 1)
+        let bytes: [u8; 512] = [1u8; 512]
+        assert stick.write_sector(0, bytes) == .Ok(())
+        assert other.write_sector(0, bytes) == .Err(.ReadOnly)
+    }
+}
+
+test "without a boot volume nothing can be written" {
+    provide { hw.Hw } {
+        let drive = os.units.disk.blank(8)
+        os.safe.begin()
+        os.safe.decide([drive.clone()], .Some(drive.clone()), .None)
+        assert os.safe.active() && !os.safe.may_write(drive)
+        // Losing or gaining drives never ends the mode.
+        os.safe.drives_changed([drive.clone()], .Some(drive.clone()), .None)
+        assert os.safe.active() && !os.safe.may_write(drive)
+    }
+}
+
+test "firmware variables are left alone" {
+    provide { hw.Hw } {
+        let _ = os.units.disk.blank(8)
+        os.safe.begin()
+        assert os.efi.set_variable("Boot0000", os.efi.GLOBAL_VARIABLE, os.efi.VARIABLE_KEPT, [1u8]) == os.efi.WRITE_PROTECTED
+    }
+}

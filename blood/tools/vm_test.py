@@ -1,4 +1,6 @@
 """Use the kernel as a person would, on every kind of disk, keyboard and mouse QEMU has."""
+import hashlib
+import shutil
 import struct
 import subprocess
 import sys
@@ -305,6 +307,89 @@ def test_install():
         command(m, "shutdown", 0)
         m.process.wait(20)
     assert "BOOTX64" not in run("mdir", "-b", "-/", "-i", image)
+
+
+def stick(name: str) -> Path:
+    """A bootable USB stick with a partition table, as people make them."""
+    path = gpt_disk(name)
+    image = f"{path}@@{ESP_START * 512}"
+    run("mmd", "-i", image, "::/EFI", "::/EFI/BOOT", "::/APPS")
+    run("mcopy", "-i", image, OUT / "BOOTX64.EFI", "::/EFI/BOOT/BOOTX64.EFI")
+    return path
+
+
+def digest(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def test_safe():
+    """Started from a stick, the kernel changes no other drive, whatever is typed; `safe off` ends that."""
+    path, inner, target = stick("stick"), disk("inner", boot=False), gpt_disk("inner_gpt")
+    before = {p: digest(p) for p in (inner, target)}
+    usb = ["-device", "qemu-xhci,id=xhci", *drive(path, "d0"), "-device", "usb-storage,bus=xhci.0,drive=d0,bootindex=0"]
+    others = [*drive(inner, "d1"), "-device", "nvme,serial=A,drive=d1", "-device", "ich9-ahci,id=ahci0",
+              *drive(target, "d2"), "-device", "ide-hd,drive=d2,bus=ahci0.0"]
+    with Machine(OUT, "safe", [*usb, *others]) as m:
+        m.wait("USER: prompt")
+        time.sleep(0.5)
+        m.shot("start")
+        for line in ["drives", "ls a:/", "ls b:/", "write a:/new.txt no", "write b:/new.txt no", "rm b:/note.txt", "mkdir b:/sub",
+                     "cp b:/note.txt a:/x.txt", "write mine.txt kept"]:
+            command(m, line)
+        m.shot("refused")
+        m.move(40, 40)
+        command(m, "clear")
+        command(m, "hwtest", 1.5)
+        m.shot("hwtest")
+        healthy(m)
+        command(m, "shutdown", 0)
+        m.process.wait(20)
+    assert {p: digest(p) for p in before} == before, "a protected drive changed"
+    image = f"{path}@@{ESP_START * 512}"
+    assert run("mtype", "-i", image, "::/mine.txt") == "kept\n"
+    report = run("mtype", "-i", image, "::/HWTEST.TXT")
+    print(report)
+    assert "Keyboard    works: PS/2" in report and "Pointer     works: PS/2" in report, report
+    assert report.count("read only") == 2 and report.count("boot drive") >= 1, report
+    with Machine(OUT, "safe-recovery", [*usb, *others]) as m:
+        recovery(m)
+        for line in ["install", "install b", "uninstall b", "safe"]:
+            command(m, line, 1.5)
+        m.shot("install")
+        assert {p: digest(p) for p in before} == before, "a protected drive changed"
+        command(m, "safe off")
+        command(m, "write a:/new.txt yes", 1)
+        command(m, "write b:/new.txt yes", 1)
+        m.shot("off")
+        healthy(m)
+        command(m, "shutdown", 0)
+        m.process.wait(20)
+    listing = run("mdir", "-b", "-i", inner) + run("mdir", "-b", "-i", f"{target}@@{ESP_START * 512}")
+    assert "new.txt" in listing, listing
+
+
+def test_safe_copy():
+    """An exact copy of the stick on an internal drive: the kernel cannot tell them apart and writes to neither."""
+    path = stick("stick_a")
+    copy = OUT / "vm" / "stick_b.img"
+    shutil.copyfile(path, copy)
+    before = digest(copy)
+    usb = ["-device", "qemu-xhci,id=xhci", *drive(path, "d0"), "-device", "usb-storage,bus=xhci.0,drive=d0,bootindex=0,id=stick"]
+    with Machine(OUT, "safe-copy", [*usb, *drive(copy, "d1"), "-device", "nvme,serial=A,drive=d1"]) as m:
+        m.wait("USER: prompt")
+        time.sleep(0.5)
+        command(m, "write a:/new.txt no")
+        command(m, "write b:/new.txt no")
+        m.shot("refused")
+        at = len(m.text())
+        m.call("device_del", id="stick")
+        m.wait("MEM: after hotplug", 20, at)
+        command(m, "write a:/new.txt no")
+        m.shot("without")
+        healthy(m)
+        command(m, "shutdown", 0)
+        m.process.wait(20)
+    assert digest(copy) == before, "the copy changed"
 
 
 def test_editor():

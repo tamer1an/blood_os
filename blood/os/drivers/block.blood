@@ -133,6 +133,9 @@ pub fn BlockDevice.size_mb(this: BlockDevice) -> u32 needs { hw.Hw } {
 }
 
 pub fn BlockDevice.sync(this: BlockDevice) needs { hw.Hw } {
+    if !os.safe.may_write(this) {
+        return
+    }
     let _ = on_medium(this, { mut m => m.sync() })
 }
 
@@ -171,6 +174,10 @@ pub fn BlockDevice.read_sectors(this: BlockDevice, start_lba: u32, count: u32, m
 }
 
 pub fn BlockDevice.write_sectors(this: BlockDevice, start_lba: u32, count: u32, buf_: [u8]) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    if !os.safe.may_write(this) {
+        os.safe.note_refusal(this, start_lba)
+        return .Err(.ReadOnly)
+    }
     let started = begin(this, start_lba, true)?
     let result = on_medium(this, { mut m =>
         match check_range(m, start_lba, count, buf_.len(), .WriteError) {

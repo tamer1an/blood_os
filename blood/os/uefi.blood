@@ -384,11 +384,16 @@ priv fn volume_of(path: [u8]) -> PathVolume {
                 if data[37] != 0 {
                     rs.copy(mut signature, data[20..36])
                 }
-                .Some(PathVolume.Found(os.fs.vfs.BootVolume { start_lba: start.to_u32(), sectors: sectors.to_u32(), signature, is_gpt: data[37] != 1 }))
+                .Some(PathVolume.Found(os.fs.vfs.BootVolume { start_lba: start.to_u32(), sectors: sectors.to_u32(), signature, is_gpt: data[37] != 1, usb: false }))
             }
         }
     })
     found ?? PathVolume.Unpartitioned
+}
+
+/// Whether the path leads through USB: a device by port, by class or by its names.
+priv fn over_usb(path: [u8]) -> bool {
+    each_node(path, { kind, sub, _ => if kind == 3 && (sub is 5 | 15 | 16) { .Some(true) } else { .None } }) ?? false
 }
 
 /// The file name in a device path.
@@ -411,10 +416,15 @@ priv fn file_path(path: [u8]) -> Option<str> {
 priv fn Firmware.find_volume(this: Firmware) -> Option<os.fs.vfs.BootVolume> needs { hw.Hw } {
     let unpartitioned = false
     let paths = [this.protocol(this.image, LOADED_IMAGE_PATH), this.protocol(this.image_device(), DEVICE_PATH), this.protocol(this.volume_handle() ?? 0, DEVICE_PATH)]
+    let usb = rs.any([at for path in paths[..2] if path is .Some(at)], { at => over_usb(path_bytes(at)) })
     for path in paths {
         if path is .Some(at) {
             match volume_of(path_bytes(at)) {
-                .Found(volume) => return .Some(volume)
+                .Found(volume) => {
+                    let volume = volume
+                    volume.usb = usb
+                    return .Some(volume)
+                }
                 .Unpartitioned => { unpartitioned = true }
                 .Invalid(why) => log("BOOT: boot volume: ${why}\n")
             }
@@ -422,7 +432,7 @@ priv fn Firmware.find_volume(this: Firmware) -> Option<os.fs.vfs.BootVolume> nee
     }
     if unpartitioned {
         log("BOOT: boot volume: no hard drive node, assuming unpartitioned media\n")
-        return .Some(os.fs.vfs.BootVolume { start_lba: 0, sectors: 0, signature: [0u8; 16], is_gpt: false })
+        return .Some(os.fs.vfs.BootVolume { start_lba: 0, sectors: 0, signature: [0u8; 16], is_gpt: false, usb })
     }
     .None
 }

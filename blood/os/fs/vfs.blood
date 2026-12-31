@@ -60,6 +60,8 @@ pub struct BootVolume {
     pub sectors: u32
     pub signature: [u8; 16]
     pub is_gpt: bool
+    /// The firmware reached it over USB.
+    pub usb: bool
 }
 
 pub struct Mount {
@@ -138,6 +140,7 @@ pub fn shared() -> Option<VfsManager> needs { hw.Hw } {
 }
 
 pub fn VfsManager.init(boot_volume: Option<BootVolume>, progress: () -> ()) -> VfsManager needs { hw.Hw } {
+    os.safe.begin()
     let drives = os.drivers.block.detect_devices(progress)
     progress()
     let resolved = VfsManager.resolve_boot_drive(drives, boot_volume, progress)
@@ -150,6 +153,7 @@ pub fn VfsManager.init(boot_volume: Option<BootVolume>, progress: () -> ()) -> V
         mounts: Vec.new(),
         cwd: os.fs.context.FsContext.default(),
     }
+    os.safe.decide(state.drives, state.boot_device(), boot_volume)
     if resolved is .Some((id, fs)) {
         if rs.position(state.drives, { drive => drive.id == id }) is .Some(index) {
             let drive = state.drives[index]
@@ -332,6 +336,7 @@ pub fn VfsManager.rescan_usb(this: VfsManager) needs { hw.Hw } {
         }
         let rebound = state.rebind_boot_drive()
         state.rebind_current()
+        os.safe.drives_changed(state.drives, state.boot_device(), state.boot_volume)
         os.utils.bootlog.log("VFS: USB rescan, ${state.drives.len()} drive(s), ${added} new\n")
         os.drivers.usb.events.record_vfs(state.drives.len(), added, rebound)
     })
@@ -542,6 +547,16 @@ pub fn VfsManager.take_recovery_marker(this: VfsManager) -> bool needs { hw.Hw }
     true
 }
 
+/// Writes a file into the main folder of the volume the kernel came from.
+pub fn VfsManager.write_boot_file(this: VfsManager, name: str, data: [u8]) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    let drive = this.state.with({ mut g => g.boot_device().ok_or(os.fs.error.FsError.NoBootVolume) })?
+    if !drive.is_online() {
+        return .Err(os.fs.error.FsError.DriveOffline)
+    }
+    let fs = os.fs.fat.FatFs.open(drive)?
+    fs.write_file(drive, 0, name, data)
+}
+
 pub fn VfsManager.write_boot_log(this: VfsManager, data: [u8]) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
     let (drive, boot_volume) = {
         let (state_lease, state) = this.state.lock()
@@ -552,7 +567,6 @@ pub fn VfsManager.write_boot_log(this: VfsManager, data: [u8]) -> Result<(), os.
     if !drive.is_online() {
         return .Err(os.fs.error.FsError.DriveOffline)
     }
-    let fs = os.fs.fat.FatFs.open(drive)?
     let tail: str = match boot_volume {
         .Some(volume) => "BOOT: boot volume: LBA ${volume.start_lba}, sectors ${volume.sectors}, gpt ${rs.bool_u8(volume.is_gpt)}\nBOOT: log written to boot volume, drive ${std.text.from_scalar(('A' + drive.id % 26).to_u32())} at LBA ${volume.start_lba}\n"
         .None => "BOOT: boot volume identity unavailable\nBOOT: log written to boot volume, drive ${std.text.from_scalar(('A' + drive.id % 26).to_u32())}\n"
@@ -561,7 +575,7 @@ pub fn VfsManager.write_boot_log(this: VfsManager, data: [u8]) -> Result<(), os.
     payload.push_bytes(data)
     payload.push_bytes(tail)
     let started = os.utils.timer.uptime_ms()
-    fs.write_file(drive, 0, "BOOT.LOG", payload)?
+    this.write_boot_file("BOOT.LOG", payload)?
     os.utils.bootlog.log("BOOT: log saved in ${os.utils.timer.uptime_ms().wrapping_sub(started)} ms\n")
     os.utils.bootlog.log(tail)
     .Ok(())
@@ -788,8 +802,8 @@ pub fn VfsState.mount_for(mut this: VfsState, context: os.fs.context.FsContext, 
     }
 }
 
-pub fn VfsState.mount_writable(this: VfsState, mount: u64) -> bool {
-    rs.some_and(rs.at(this.mounts, mount), { mount => mount.writable && mount.fs.is_writable() })
+pub fn VfsState.mount_writable(this: VfsState, mount: u64) -> bool needs { hw.Hw } {
+    rs.some_and(rs.at(this.mounts, mount), { mount => mount.writable && mount.fs.is_writable() }) && rs.some_and(this.disk_of(mount).ok(), { drive => os.safe.may_write(drive) })
 }
 
 /// The disk under a mount.

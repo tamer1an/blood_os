@@ -512,7 +512,7 @@ pub fn log_state() needs { hw.Hw } {
     os.utils.bootlog.log("I2C: input: pointer(s) ${count()}, reports ${reports()}\n")
 }
 
-priv fn reports() -> u64 needs { hw.Hw } {
+pub fn reports() -> u64 needs { hw.Hw } {
     REPORTS.load()
 }
 

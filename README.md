@@ -80,7 +80,7 @@ blood/tools/dev make -C blood test     # unit tests
 blood/tools/dev make -C blood vm-test  # uses the system in QEMU; takes long
 ```
 
-The computer needs a 64-bit Intel or AMD processor and UEFI; Secure Boot has to be off, because the file is not signed. On a real computer, start it from a stick and do not let it write to disks you need: nobody has tried that yet.
+The computer needs a 64-bit Intel or AMD processor and UEFI; Secure Boot has to be off, because the file is not signed. On a real computer, start it from a stick: it is then in safe test mode and writes only to that stick. Nobody has tried this on a real computer yet, so unplug disks you need if you can. `hwtest` shows what was found and saves it to the stick as `HWTEST.TXT`; `safe off` in the recovery console ends the protection.
 
 `install <drive>` copies the system to an existing EFI partition as `\EFI\BloodOS\BOOTX64.EFI` and adds a boot entry; `uninstall <drive>` removes both. It lives next to Mind OS without touching it.
 
@@ -116,7 +116,7 @@ Kraplia (крапля, "drop") and everything on the screen are drawn by the ker
 
 ## How to help
 
-The most useful thing is a report from real hardware: the processor, the board or laptop, what works and what does not, and `BOOT.LOG` from the stick. Please open an [issue here](https://github.com/tamer1an/blood_os/issues) for anything in the port, not in the original project, whose author does not support this version.
+The most useful thing is a report from real hardware: the processor, the board or laptop, what works and what does not, and `HWTEST.TXT` and `BOOT.LOG` from the stick. Please open an [issue here](https://github.com/tamer1an/blood_os/issues) for anything in the port, not in the original project, whose author does not support this version.
 
 Ideas for the system itself belong to [Mind OS](https://github.com/AndriiDiakun/mind_os).
 

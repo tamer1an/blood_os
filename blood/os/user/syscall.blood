@@ -492,7 +492,7 @@ priv fn set_layout(id: u64) -> Result<(), u64> needs { hw.Hw } {
 }
 
 priv fn sys_info(op: u64, pointer: u64, len: u64) -> Result<u64, u64> needs { hw.Hw } {
-    if len == 0 || !(op == os.user.abi.INFO_DRIVES || op == os.user.abi.INFO_MEM || op == os.user.abi.INFO_CPU) {
+    if len == 0 || !(op == os.user.abi.INFO_DRIVES || op == os.user.abi.INFO_MEM || op == os.user.abi.INFO_CPU || op == os.user.abi.INFO_HARDWARE) {
         return .Err(os.user.abi.EINVAL)
     }
     let length = std.num.min(len, INFO_MAX)

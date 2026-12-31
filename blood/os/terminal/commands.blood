@@ -470,6 +470,21 @@ pub fn execute_command(
             .Ok(()) => single(os.utils.i18n.tr(common.i18n.Msg.BootLogSaved), os.terminal.theme.good())
             .Err(_) => single(os.utils.i18n.tr(common.i18n.Msg.BootLogFailed), os.terminal.theme.bad())
         }
+        common.command.Command.Hwtest => {
+            let _ = os.hwtest.save(vfs)
+            styled(os.hwtest.lines(vfs, os.utils.i18n.current_lang()))
+        }
+        common.command.Command.Safe => match rs.at(parts, 1) {
+            .None => {
+                let (msg, _) = os.safe.notice()
+                single(os.utils.i18n.tr(msg), os.terminal.theme.accent())
+            }
+            .Some(word) if rs.str_eq_ignore_ascii_case(word, "off") => {
+                os.safe.release()
+                single(os.utils.i18n.tr(common.i18n.Msg.SafeOff), os.terminal.theme.bad())
+            }
+            .Some(_) => error(os.utils.i18n.tr(common.i18n.Msg.UsageSafe))
+        }
         common.command.Command.Uptime => {
             os.utils.serial.write_str("TRACE uptime ticks=${os.utils.timer.ticks()} rtc=${os.utils.cmos.seconds_of_day()}\n")
             let units = common.format.UptimeUnits {
