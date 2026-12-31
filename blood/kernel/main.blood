@@ -1,19 +1,54 @@
-/// Kernel entry, called by `efi_main` in `blood/rt/host.c`.
+/// The functions `blood/rt` calls. Each one enters Blood anew: a trap ends the call and is reported
+/// through `panic_main`.
 namespace kernel
 
+/// The boot CPU, on its own stack. Returns only when the kernel cannot be started, with a status for
+/// the firmware.
 @export("kernel_main")
 pub fn kernel_main(image: u64, systab: u64) -> u64 {
-    provide { cpu.Port, hw.Hw } {
-        serial.line("mind_os: blood kernel entered")
-        if image == 0 || systab == 0 {
-            serial.line("mind_os: no firmware tables")
-            return 1
+    provide { hw.Hw } {
+        os.start.early()
+        match os.uefi.start(image, systab) {
+            .Err(status) => return status
+            .Ok(boot) => {
+                if os.start.bring_up(boot) is .Err(why) {
+                    stop(why)
+                }
+                os.start.smoke_test()
+                os.utils.bootlog.log("mind_os: boot ok\n")
+                os.interrupts.exceptions.halt_forever()
+            }
         }
-        let l = hw.Lock.new<Vec<u64>>([40])
-        l.with({ mut v => v.push(2) })
-        let sum = l.with({ mut v => v[0] + v[1] })
-        serial.line("lock ${sum}")
-        serial.line("mind_os: boot ok")
     }
     0
+}
+
+/// Every interrupt, exception and system call; see `blood/rt/entry.S`.
+@export("interrupt_main")
+pub fn interrupt_main(frame: u64, fpu: u64) -> u64 {
+    provide { hw.Hw } {
+        os.interrupts.dispatch.entered(frame, fpu)
+    }
+}
+
+/// Every other CPU, once it runs in 64-bit mode.
+@export("ap_main")
+pub fn ap_main(index: u64) {
+    provide { hw.Hw } {
+        os.interrupts.smp.ap_entry(index)
+    }
+}
+
+/// Shows why the kernel stopped. The caller halts afterwards.
+@export("panic_main")
+pub fn panic_main(message: [u8]) {
+    provide { hw.Hw } {
+        os.panic_screen.panic(rs.from_utf8(message).ok() ?? "no message")
+    }
+}
+
+priv fn stop(why: str) needs { hw.Hw } {
+    os.utils.serial.write_str("PANIC: ${why}\n")
+    os.panic_screen.panic(why)
+    os.interrupts.exceptions.halt_forever()
 }

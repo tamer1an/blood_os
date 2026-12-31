@@ -1,4 +1,4 @@
-namespace os.drivers.i2c.lpss_spec
+namespace os.drivers.i2c.lpss_regs
 
 pub const PRIVATE_OFFSET: u64 = 0x200
 

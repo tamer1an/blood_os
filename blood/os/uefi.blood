@@ -1,0 +1,620 @@
+/// The part of the start-up that still runs under the firmware: finds the screen, the ACPI tables
+/// and the volume the kernel came from, leaves a log file there and takes the machine over.
+namespace os.uefi
+
+pub const LOG_NAME: str = "MINDOS.LOG"
+
+priv const ID_NAME: str = "MINDOS.ID"
+
+priv const DEFAULT_IMAGE_PATH: str = "\\EFI\\BOOT\\BOOTX64.EFI"
+
+priv const GOP: [u8; 16] = [0xDEu8, 0xA9, 0x42, 0x90, 0xDC, 0x23, 0x38, 0x4A, 0x96, 0xFB, 0x7A, 0xDE, 0xD0, 0x80, 0x51, 0x6A]
+priv const LOADED_IMAGE: [u8; 16] = [0xA1u8, 0x31, 0x1B, 0x5B, 0x62, 0x95, 0xD2, 0x11, 0x8E, 0x3F, 0x00, 0xA0, 0xC9, 0x69, 0x72, 0x3B]
+priv const LOADED_IMAGE_PATH: [u8; 16] = [0x7Eu8, 0x15, 0x62, 0xBC, 0x33, 0x3E, 0xEC, 0x4F, 0x99, 0x20, 0x2D, 0x3B, 0x36, 0xD7, 0x50, 0xDF]
+priv const DEVICE_PATH: [u8; 16] = [0x91u8, 0x6E, 0x57, 0x09, 0x3F, 0x6D, 0xD2, 0x11, 0x8E, 0x39, 0x00, 0xA0, 0xC9, 0x69, 0x72, 0x3B]
+priv const FILE_SYSTEM: [u8; 16] = [0x22u8, 0x5B, 0x4E, 0x96, 0x59, 0x64, 0xD2, 0x11, 0x8E, 0x39, 0x00, 0xA0, 0xC9, 0x69, 0x72, 0x3B]
+priv const ACPI_20: [u8; 16] = [0x71u8, 0xE8, 0x68, 0x88, 0xF1, 0xE4, 0xD3, 0x11, 0xBC, 0x22, 0x00, 0x80, 0xC7, 0x3C, 0x88, 0x81]
+priv const ACPI_10: [u8; 16] = [0x30u8, 0x2D, 0x9D, 0xEB, 0x88, 0x2D, 0xD3, 0x11, 0x9A, 0x16, 0x00, 0x90, 0x27, 0x3F, 0xC1, 0x4D]
+
+// Offsets in the system table and the boot services table.
+priv const RUNTIME_SERVICES: u64 = 88
+priv const BOOT_SERVICES: u64 = 96
+priv const CONFIG_COUNT: u64 = 104
+priv const CONFIG_TABLES: u64 = 112
+priv const GET_TIME: u64 = 24
+priv const ALLOCATE_PAGES: u64 = 40
+priv const GET_MEMORY_MAP: u64 = 56
+priv const FREE_POOL: u64 = 72
+priv const HANDLE_PROTOCOL: u64 = 152
+priv const EXIT_BOOT_SERVICES: u64 = 232
+priv const LOCATE_HANDLE_BUFFER: u64 = 312
+
+// Offsets in an open file.
+priv const FILE_OPEN: u64 = 8
+priv const FILE_CLOSE: u64 = 16
+priv const FILE_DELETE: u64 = 24
+priv const FILE_READ: u64 = 32
+priv const FILE_WRITE: u64 = 40
+
+priv const MODE_READ: u64 = 1
+priv const MODE_WRITE: u64 = 3
+priv const MODE_CREATE: u64 = 1 << 63 | 3
+
+priv const LOADER_DATA: u64 = 2
+
+pub const UNSUPPORTED: u64 = 1 << 63 | 3
+
+priv const LOAD_ERROR: u64 = 1 << 63 | 1
+
+priv const MAX_CONFIG_TABLES: u64 = 1024
+
+priv const MAX_PATH_BYTES: u64 = 4096
+
+priv const MAX_MAP_BYTES: u64 = 1024 * 1024
+
+/// Everything the kernel needs to know after the firmware is gone.
+pub struct BootInfo {
+    pub fb: os.drivers.display.FrameBufferConfig
+    /// Two pictures the size of the screen in ordinary memory, or 0.
+    pub backbuffer: u64
+    pub background: u64
+    pub memory_map: Vec<os.efi.MemoryDescriptor>
+    pub acpi_rsdp: u64
+    pub boot_volume: Option<os.fs.vfs.BootVolume>
+    pub secure_boot: Option<bool>
+    pub setup_mode: Option<bool>
+    pub recovery: bool
+    pub image_path: str
+    pub image_base: u64
+    pub image_size: u64
+}
+
+/// All RAM the firmware reports. Reserved and device ranges are addresses, not memory.
+pub fn BootInfo.total_bytes(this: BootInfo) -> u64 {
+    let n: u64 = 0
+    for d in this.memory_map {
+        if d.ty != 0 && d.ty != os.efi.MMIO && d.ty != os.efi.MMIO_PORT_SPACE && d.ty != os.efi.PAL_CODE {
+            n = n.saturating_add(d.page_count.saturating_mul(4096))
+        }
+    }
+    n
+}
+
+pub fn BootInfo.usable_bytes(this: BootInfo) -> u64 {
+    let n: u64 = 0
+    for d in this.memory_map {
+        if d.ty == os.efi.CONVENTIONAL {
+            n = n.saturating_add(d.page_count.saturating_mul(4096))
+        }
+    }
+    n
+}
+
+pub fn BootInfo.phys_top(this: BootInfo) -> u64 {
+    let top: u64 = 0
+    for d in this.memory_map {
+        top = std.num.max(top, d.end())
+    }
+    top
+}
+
+pub fn state_label(state: Option<bool>) -> str {
+    match state {
+        .Some(true) => "on"
+        .Some(false) => "off"
+        .None => "unknown"
+    }
+}
+
+priv fn log(text: str) needs { hw.Hw } {
+    os.utils.bootlog.log(text)
+}
+
+@derive(Copy)
+priv struct Firmware {
+    image: u64
+    systab: u64
+    services: u64
+}
+
+/// Calls a boot service by its place in the table.
+priv fn Firmware.call(this: Firmware, offset: u64, args: [u64]) -> u64 needs { hw.Hw } {
+    hw.Hw.efi_call(hw.Hw.r64(this.services + offset), args)
+}
+
+/// Runs a service whose last argument says where to store one address or number.
+priv fn Firmware.fetch(this: Firmware, offset: u64, args: [u64]) -> Option<u64> needs { hw.Hw } {
+    let out = os.efi.lend([], 8)
+    let all_: Vec<u64> = args.to_vec()
+    all_.push(out.addr)
+    let status = this.call(offset, all_)
+    let value = hw.Hw.r64(out.addr)
+    out.release()
+    if status == os.efi.SUCCESS && value != 0 { .Some(value) } else { .None }
+}
+
+priv fn Firmware.protocol(this: Firmware, handle: u64, guid: [u8]) -> Option<u64> needs { hw.Hw } {
+    if handle == 0 {
+        return .None
+    }
+    let id = os.efi.lend(guid, 16)
+    let found = this.fetch(HANDLE_PROTOCOL, [handle, id.addr])
+    id.release()
+    found
+}
+
+priv fn Firmware.handles(this: Firmware, guid: [u8]) -> Vec<u64> needs { hw.Hw } {
+    let id = os.efi.lend(guid, 16)
+    let count = os.efi.lend([], 8)
+    let list = this.fetch(LOCATE_HANDLE_BUFFER, [2, id.addr, 0, count.addr])
+    let out: Vec<u64> = Vec.new()
+    if list is .Some(at) {
+        for i in 0..std.num.min(hw.Hw.r64(count.addr), 256) {
+            out.push(hw.Hw.r64(at + i * 8))
+        }
+        let _ = this.call(FREE_POOL, [at])
+    }
+    count.release()
+    id.release()
+    out
+}
+
+/// Pages that stay ours after the firmware is gone; 0 when there are none.
+priv fn Firmware.pages(this: Firmware, bytes: u64) -> u64 needs { hw.Hw } {
+    let out = os.efi.lend([], 8)
+    let status = this.call(ALLOCATE_PAGES, [0, LOADER_DATA, rs.div_ceil_u64(bytes, 4096), out.addr])
+    let addr = hw.Hw.r64(out.addr)
+    out.release()
+    if status == os.efi.SUCCESS { addr } else { 0 }
+}
+
+/// Runs the firmware stage. An error is the status to give back to the firmware.
+pub fn start(image: u64, systab: u64) -> Result<BootInfo, u64> needs { hw.Hw } {
+    let fw = Firmware { image, systab, services: hw.Hw.r64(systab + BOOT_SERVICES) }
+    os.efi.RUNTIME.store(hw.Hw.r64(systab + RUNTIME_SERVICES))
+    log("mind_os: UEFI stage start\n")
+    fw.log_time()
+    let fb = match fw.find_screen() {
+        .Ok(fb) => fb
+        .Err(status) => {
+            fw.save_log()
+            return .Err(status)
+        }
+    }
+    os.panic_screen.set_screen(fb)
+    let (acpi_rsdp, version) = fw.find_acpi()
+    log("ACPI: ${version}, ${if acpi_rsdp != 0 { "RSDP found" } else { "RSDP MISSING" }}\n")
+    let bytes = fb.frame_bytes()
+    let backbuffer = fw.pages(bytes)
+    let background = if backbuffer != 0 { fw.pages(bytes) } else { 0 }
+    if backbuffer != 0 {
+        log("BACKBUFFER: ${bytes} bytes at 0x${rs.hex(backbuffer, 0)}\n")
+    } else {
+        log("BACKBUFFER: allocation FAILED (single buffering)\n")
+    }
+    let secure_boot = read_flag("SecureBoot")
+    let setup_mode = read_flag("SetupMode")
+    let recovery = take_recovery_request()
+    log("SECUREBOOT: ${state_label(secure_boot)}\nSETUP_MODE: ${state_label(setup_mode)}\nRECOVERY: ${if recovery { "requested" } else { "off" }}\n")
+    let boot_volume = fw.find_volume()
+    if boot_volume is .Some(v) {
+        let kind = if rs.all(v.signature, { b => b == 0 }) { "no signature" } else if v.is_gpt { "GPT" } else { "MBR" }
+        log("BOOT: volume start ${v.start_lba}, sectors ${v.sectors}, ${kind}\n")
+    } else {
+        log("BOOT: boot volume identity unavailable\n")
+    }
+    let image_path = fw.protocol(image, LOADED_IMAGE_PATH).and_then({ move at => file_path(path_bytes(at)) }) ?? DEFAULT_IMAGE_PATH
+    let (image_base, image_size): (u64, u64) = match fw.protocol(image, LOADED_IMAGE) {
+        .Some(at) => (hw.Hw.r64(at + 64), hw.Hw.r64(at + 72))
+        .None => (0, 0)
+    }
+    log("IMAGE: ${image_path} base 0x${rs.hex(image_base, 0)}, size 0x${rs.hex(image_size, 0)}\n")
+    log("UEFI: writing ${LOG_NAME}, then ExitBootServices\n")
+    fw.save_log()
+    let memory_map = fw.leave()?
+    .Ok(BootInfo { fb, backbuffer, background, memory_map, acpi_rsdp, boot_volume, secure_boot, setup_mode, recovery, image_path, image_base, image_size })
+}
+
+priv fn two(v: u8) -> str needs { hw.Hw } {
+    rs.pad_left("${v}", 2).replace(" ", "0")
+}
+
+priv fn Firmware.log_time(this: Firmware) needs { hw.Hw } {
+    let time = os.efi.lend([], 16)
+    let table = os.efi.RUNTIME.load()
+    let status = if table == 0 { LOAD_ERROR } else { hw.Hw.efi_call(hw.Hw.r64(table + GET_TIME), [time.addr, 0]) }
+    if status == os.efi.SUCCESS {
+        let t = hw.bytes(time.addr, 7)
+        log("SESSION: ${rs.u16_le(t[..2])}-${two(t[2])}-${two(t[3])} ${two(t[4])}:${two(t[5])}:${two(t[6])} (UEFI local)\n")
+    } else {
+        log("SESSION: RTC unavailable\n")
+    }
+    time.release()
+}
+
+priv fn Firmware.find_screen(this: Firmware) -> Result<os.drivers.display.FrameBufferConfig, u64> needs { hw.Hw } {
+    let handles = this.handles(GOP)
+    if handles.is_empty() {
+        log("GOP: NOT FOUND (firmware may only provide UGA)\n")
+        return .Err(os.efi.NOT_FOUND)
+    }
+    log("GOP: ${handles.len()} adapter(s)\n")
+    let status = UNSUPPORTED
+    for handle in handles {
+        let .Some(gop) = this.protocol(handle, GOP) else {
+            log("GOP: an adapter cannot be opened\n")
+            continue
+        }
+        match read_mode(gop) {
+            .Ok(fb) => {
+                log("GOP: mode ${fb.width}x${fb.height}, stride ${fb.stride} px, ${fb.format.label()}, framebuffer 0x${rs.hex(fb.base, 0)}, ${fb.size} bytes\n")
+                return .Ok(fb)
+            }
+            .Err(why) => log("GOP: ${why}\n")
+        }
+    }
+    .Err(status)
+}
+
+/// The mode the firmware set, when the kernel can draw in it.
+priv fn read_mode(gop: u64) -> Result<os.drivers.display.FrameBufferConfig, str> needs { hw.Hw } {
+    let mode = hw.Hw.r64(gop + 24)
+    if mode == 0 {
+        return .Err("no mode is set")
+    }
+    let info = hw.Hw.r64(mode + 8)
+    if info == 0 {
+        return .Err("no mode information")
+    }
+    let width = hw.Hw.r32(info + 4).to_u64()
+    let format: os.drivers.display.KernelPixelFormat = match hw.Hw.r32(info + 12) {
+        0 => .Rgb
+        1 => .Bgr
+        2 => os.drivers.display.KernelPixelFormat.from_masks(hw.Hw.r32(info + 16), hw.Hw.r32(info + 20), hw.Hw.r32(info + 24))
+        _ => return .Err("BltOnly mode, no linear framebuffer")
+    }
+    let fb = os.drivers.display.FrameBufferConfig {
+        base: hw.Hw.r64(mode + 24),
+        size: hw.Hw.r64(mode + 32),
+        width,
+        height: hw.Hw.r32(info + 8).to_u64(),
+        stride: std.num.max(hw.Hw.r32(info + 32).to_u64(), width),
+        format,
+    }
+    check_mode(fb)?
+    .Ok(fb)
+}
+
+/// Every later drawing call trusts these numbers, so a mode that does not add up is refused here.
+priv fn check_mode(fb: os.drivers.display.FrameBufferConfig) -> Result<(), str> {
+    if !fb.format.is_supported() {
+        return .Err("pixel bitmask not renderable, linear buffer unusable")
+    }
+    if fb.base == 0 || fb.width < 320 || fb.height < 200 || fb.width > 16384 || fb.height > 16384 || fb.stride > 65536 {
+        return .Err("unusable mode ${fb.width}x${fb.height}")
+    }
+    let last_row = (fb.stride * (fb.height - 1) + fb.width) * 4
+    if last_row > fb.size {
+        return .Err("the framebuffer is smaller than its mode")
+    }
+    .Ok(())
+}
+
+priv fn Firmware.find_acpi(this: Firmware) -> (u64, str) needs { hw.Hw } {
+    let found: (u64, str) = (0, "none")
+    let tables = hw.Hw.r64(this.systab + CONFIG_TABLES)
+    for i in 0..std.num.min(hw.Hw.r64(this.systab + CONFIG_COUNT), MAX_CONFIG_TABLES) {
+        let at = tables + i * 24
+        let guid = hw.bytes(at, 16)
+        if guid == ACPI_20 {
+            return (hw.Hw.r64(at + 16), "ACPI 2.0")
+        }
+        if guid == ACPI_10 {
+            found = (hw.Hw.r64(at + 16), "ACPI 1.0")
+        }
+    }
+    found
+}
+
+priv fn read_flag(name: str) -> Option<bool> needs { hw.Hw } {
+    let value = os.efi.get_variable(name, os.efi.GLOBAL_VARIABLE, 8).ok()?
+    rs.first(value).map({ move b => b != 0 })
+}
+
+/// Was a recovery start asked for? The request counts once.
+priv fn take_recovery_request() -> bool needs { hw.Hw } {
+    let requested = read_flag("MindOsRecovery") ?? false
+    if requested {
+        let _ = os.efi.set_variable("MindOsRecovery", os.efi.GLOBAL_VARIABLE, os.efi.VARIABLE_KEPT, [])
+    }
+    requested
+}
+
+priv enum PathVolume {
+    Found(os.fs.vfs.BootVolume)
+    Unpartitioned
+    Invalid(str)
+}
+
+/// A device path up to its end node.
+priv fn path_bytes(at: u64) -> Vec<u8> needs { hw.Hw } {
+    let len: u64 = 0
+    while len + 4 <= MAX_PATH_BYTES {
+        let node = hw.Hw.r16(at + len + 2).to_u64()
+        if node < 4 || hw.Hw.r8(at + len) == 0x7F {
+            break
+        }
+        len += node
+    }
+    hw.bytes(at, std.num.min(len, MAX_PATH_BYTES))
+}
+
+/// Calls `f` with type, subtype and data of each node until it answers.
+priv fn each_node<R>(path: [u8], f: (u8, u8, [u8]) -> Option<R>) -> Option<R> {
+    let at: u64 = 0
+    while at + 4 <= path.len() {
+        let len = rs.u16_le(path[at + 2..at + 4]).to_u64()
+        if len < 4 || len > path.len() - at {
+            break
+        }
+        if f(path[at], path[at + 1], path[at + 4..at + len]) is .Some(r) {
+            return .Some(r)
+        }
+        at += len
+    }
+    .None
+}
+
+/// Finds the partition in a device path, by its hard drive node.
+priv fn volume_of(path: [u8]) -> PathVolume {
+    let found = each_node(path, { kind, sub, data =>
+        if kind != 4 || sub != 1 {
+            Option<PathVolume>.None
+        } else if data.len() < 38 {
+            .Some(PathVolume.Invalid("hard drive node too short"))
+        } else {
+            let start = rs.u64_le(data[4..12])
+            let sectors = rs.u64_le(data[12..20])
+            let signature: [u8; 16] = [0u8; 16]
+            if start > std.u32.MAX.to_u64() || sectors == 0 || sectors > std.u32.MAX.to_u64() {
+                .Some(PathVolume.Invalid("invalid partition range in device path"))
+            } else if data[37] > 2 {
+                .Some(PathVolume.Invalid("unknown signature type in device path"))
+            } else {
+                if data[37] != 0 {
+                    rs.copy(mut signature, data[20..36])
+                }
+                .Some(PathVolume.Found(os.fs.vfs.BootVolume { start_lba: start.to_u32(), sectors: sectors.to_u32(), signature, is_gpt: data[37] != 1 }))
+            }
+        }
+    })
+    found ?? PathVolume.Unpartitioned
+}
+
+/// The file name in a device path.
+priv fn file_path(path: [u8]) -> Option<str> {
+    let name: Option<str> = .None
+    let _ = each_node(path, { kind, sub, data =>
+        if kind == 4 && sub == 4 {
+            let units: Vec<u16> = [rs.u16_le(data[i * 2..i * 2 + 2]) for i in 0..data.len() / 2]
+            let end = rs.position(units, { u => u == 0 }) ?? units.len()
+            let text = os.fs.unicode.utf16_to_string(units[..end])
+            if !text.is_empty() && text.len() <= 256 {
+                name = .Some(text)
+            }
+        }
+        Option<bool>.None
+    })
+    name
+}
+
+priv fn Firmware.find_volume(this: Firmware) -> Option<os.fs.vfs.BootVolume> needs { hw.Hw } {
+    let unpartitioned = false
+    let paths = [this.protocol(this.image, LOADED_IMAGE_PATH), this.protocol(this.image_device(), DEVICE_PATH), this.protocol(this.volume_handle() ?? 0, DEVICE_PATH)]
+    for path in paths {
+        if path is .Some(at) {
+            match volume_of(path_bytes(at)) {
+                .Found(volume) => return .Some(volume)
+                .Unpartitioned => { unpartitioned = true }
+                .Invalid(why) => log("BOOT: boot volume: ${why}\n")
+            }
+        }
+    }
+    if unpartitioned {
+        log("BOOT: boot volume: no hard drive node, assuming unpartitioned media\n")
+        return .Some(os.fs.vfs.BootVolume { start_lba: 0, sectors: 0, signature: [0u8; 16], is_gpt: false })
+    }
+    .None
+}
+
+/// The device the kernel was loaded from, or 0.
+priv fn Firmware.image_device(this: Firmware) -> u64 needs { hw.Hw } {
+    match this.protocol(this.image, LOADED_IMAGE) {
+        .Some(at) => hw.Hw.r64(at + 24)
+        .None => 0
+    }
+}
+
+/// A device with a file system: the one the kernel came from, else the first there is.
+priv fn Firmware.volume_handle(this: Firmware) -> Option<u64> needs { hw.Hw } {
+    let device = this.image_device()
+    if this.protocol(device, FILE_SYSTEM).is_some() {
+        return .Some(device)
+    }
+    rs.first(this.handles(FILE_SYSTEM))
+}
+
+/// A file or directory the firmware has open.
+@derive(Copy)
+priv struct FirmwareFile {
+    at: u64
+}
+
+priv fn FirmwareFile.call(this: FirmwareFile, offset: u64, args: [u64]) -> u64 needs { hw.Hw } {
+    let all_: Vec<u64> = [this.at]
+    rs.extend(mut all_, args)
+    hw.Hw.efi_call(hw.Hw.r64(this.at + offset), all_)
+}
+
+priv fn FirmwareFile.open(this: FirmwareFile, name: str, mode: u64) -> Option<FirmwareFile> needs { hw.Hw } {
+    let out = os.efi.lend([], 8)
+    let text = os.efi.lend(os.efi.utf16z(name), 0)
+    let status = this.call(FILE_OPEN, [out.addr, text.addr, mode, 0])
+    let at = hw.Hw.r64(out.addr)
+    text.release()
+    out.release()
+    if status == os.efi.SUCCESS && at != 0 { .Some(FirmwareFile { at }) } else { .None }
+}
+
+priv fn FirmwareFile.close(this: FirmwareFile) needs { hw.Hw } {
+    let _ = this.call(FILE_CLOSE, [])
+}
+
+/// Up to `limit` bytes from the start of a file that was just opened.
+priv fn FirmwareFile.read(this: FirmwareFile, limit: u64) -> Vec<u8> needs { hw.Hw } {
+    let size = os.efi.lend(rs.to_le_bytes_u64(limit), 8)
+    let data = os.efi.lend([], limit)
+    let status = this.call(FILE_READ, [size.addr, data.addr])
+    let got = if status == os.efi.SUCCESS { std.num.min(hw.Hw.r64(size.addr), limit) } else { 0 }
+    let out = hw.bytes(data.addr, got)
+    data.release()
+    size.release()
+    out
+}
+
+/// Makes the file hold exactly `data`; does not write when it already does.
+priv fn FirmwareFile.replace(this: FirmwareFile, name: str, data: [u8]) needs { hw.Hw } {
+    if this.open(name, MODE_READ) is .Some(old) {
+        let same = old.read(data.len() + 1) == data
+        old.close()
+        if same {
+            return
+        }
+    }
+    if this.open(name, MODE_WRITE) is .Some(old) {
+        // Deleting also closes it.
+        let _ = old.call(FILE_DELETE, [])
+    }
+    if this.open(name, MODE_CREATE) is .Some(file) {
+        let size = os.efi.lend(rs.to_le_bytes_u64(data.len()), 8)
+        let text = os.efi.lend(data, 0)
+        let _ = file.call(FILE_WRITE, [size.addr, text.addr])
+        text.release()
+        size.release()
+        file.close()
+    }
+}
+
+/// Leaves the log and the build mark on the volume the kernel came from.
+priv fn Firmware.save_log(this: Firmware) needs { hw.Hw } {
+    let .Some(system) = this.volume_handle().and_then({ move h => this.protocol(h, FILE_SYSTEM) }) else {
+        return
+    }
+    let out = os.efi.lend([], 8)
+    let status = hw.Hw.efi_call(hw.Hw.r64(system + 8), [system, out.addr])
+    let root = FirmwareFile { at: hw.Hw.r64(out.addr) }
+    out.release()
+    if status != os.efi.SUCCESS || root.at == 0 {
+        return
+    }
+    root.replace(LOG_NAME, os.utils.bootlog.snapshot())
+    root.replace(ID_NAME, rs.bytes_of(os.utils.buildinfo.stamp()))
+    root.close()
+}
+
+/// Takes the machine over. The firmware may still change its memory map while it is being asked to
+/// stop, so the map is read again when it refuses.
+priv fn Firmware.leave(this: Firmware) -> Result<Vec<os.efi.MemoryDescriptor>, u64> needs { hw.Hw } {
+    let buffer = hw.Hw.dma_alloc(MAX_MAP_BYTES, 4096)
+    let words = os.efi.lend([], 32)
+    if buffer == 0 {
+        return .Err(LOAD_ERROR)
+    }
+    for _ in 0..8 {
+        hw.Hw.w64(words.addr, MAX_MAP_BYTES)
+        let status = this.call(GET_MEMORY_MAP, [words.addr, buffer, words.addr + 8, words.addr + 16, words.addr + 24])
+        if status != os.efi.SUCCESS {
+            break
+        }
+        if this.call(EXIT_BOOT_SERVICES, [this.image, hw.Hw.r64(words.addr + 8)]) == os.efi.SUCCESS {
+            hw.Hw.cli()
+            let map = read_map(buffer, std.num.min(hw.Hw.r64(words.addr), MAX_MAP_BYTES), hw.Hw.r64(words.addr + 16))
+            hw.Hw.dma_free(buffer)
+            words.release()
+            return .Ok(map)
+        }
+    }
+    hw.Hw.dma_free(buffer)
+    words.release()
+    .Err(LOAD_ERROR)
+}
+
+priv fn read_map(at: u64, bytes: u64, step: u64) -> Vec<os.efi.MemoryDescriptor> needs { hw.Hw } {
+    let map: Vec<os.efi.MemoryDescriptor> = Vec.new()
+    if step < 40 {
+        return map
+    }
+    for i in 0..bytes / step {
+        let d = at + i * step
+        map.push(os.efi.MemoryDescriptor { ty: hw.Hw.r32(d), phys_start: hw.Hw.r64(d + 8), page_count: hw.Hw.r64(d + 24) })
+    }
+    map
+}
+
+priv fn node(kind: u8, sub: u8, data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [kind, sub]
+    out.push_bytes(rs.to_le_bytes_u16((data.len() + 4).to_u16()))
+    out.push_bytes(data)
+    out
+}
+
+priv fn drive_node(start: u64, sectors: u64, kind: u8) -> Vec<u8> {
+    let data: Vec<u8> = [1u8, 0, 0, 0]
+    data.push_bytes(rs.to_le_bytes_u64(start))
+    data.push_bytes(rs.to_le_bytes_u64(sectors))
+    data.push_bytes([7u8; 16])
+    data.push_bytes([2u8, kind])
+    node(4, 1, data)
+}
+
+test "a device path names the partition" {
+    let path = node(2, 1, [0u8; 8])
+    path.push_bytes(drive_node(2048, 65536, 2))
+    let .Found(v) = volume_of(path) else {
+        assert false
+        return
+    }
+    assert v.start_lba == 2048 && v.sectors == 65536 && v.is_gpt
+    assert v.signature == [7u8; 16]
+    assert (volume_of(node(2, 1, [0u8; 8])) is .Unpartitioned)
+    assert (volume_of(drive_node(1 << 40, 1, 2)) is .Invalid(_))
+    assert (volume_of(drive_node(1, 0, 2)) is .Invalid(_))
+    assert (volume_of(drive_node(1, 1, 9)) is .Invalid(_))
+    assert (volume_of(node(4, 1, [0u8; 20])) is .Invalid(_))
+    let .Found(plain) = volume_of(drive_node(1, 1, 0)) else {
+        assert false
+        return
+    }
+    assert plain.signature == [0u8; 16]
+}
+
+test "a device path names the file, and damage does not matter" {
+    let path = drive_node(1, 1, 1)
+    path.push_bytes(node(4, 4, os.efi.utf16z("\\EFI\\BOOT\\BOOTX64.EFI")))
+    assert file_path(path) == .Some("\\EFI\\BOOT\\BOOTX64.EFI")
+    assert file_path([4u8, 4, 3, 0]).is_none()
+    assert file_path([4u8, 4, 255, 255, 1]).is_none()
+    assert file_path(node(4, 4, [0x41u8])).is_none()
+    for cut in 0..path.len() {
+        let _ = file_path(path[..cut])
+        let _ = volume_of(path[..cut])
+    }
+}
+
+test "a mode larger than its buffer is refused" {
+    let good = os.drivers.display.FrameBufferConfig { base: 0x8000_0000, size: 1024 * 768 * 4, width: 1024, height: 768, stride: 1024, format: .Bgr }
+    assert check_mode(good).is_ok()
+    assert check_mode(os.drivers.display.FrameBufferConfig { size: 1024 * 767 * 4, ..good }).is_err()
+    assert check_mode(os.drivers.display.FrameBufferConfig { base: 0, ..good }).is_err()
+    assert check_mode(os.drivers.display.FrameBufferConfig { height: 0, ..good }).is_err()
+}

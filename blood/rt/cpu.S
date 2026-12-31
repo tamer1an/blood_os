@@ -218,3 +218,16 @@ FN longjmp
 # Kernel stacks are fully mapped, so there are no guard pages to probe.
 FN __chkstk
     ret
+
+# rt_call_on(stack top, a, b, f): f(a, b) on another stack.
+FN rt_call_on
+    pushq %rbp
+    movq %rsp, %rbp
+    leaq -32(%rcx), %rsp
+    movq %r9, %rax
+    movq %rdx, %rcx
+    movq %r8, %rdx
+    callq *%rax
+    movq %rbp, %rsp
+    popq %rbp
+    ret

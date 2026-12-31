@@ -1,4 +1,5 @@
-/// The firmware memory map, as the boot stage hands it over.
+/// What stays usable of UEFI after boot - the memory map, variables, reset - and how memory is lent to
+/// firmware calls.
 namespace os.efi
 
 pub const LOADER_CODE: u32 = 1
@@ -44,18 +45,18 @@ priv const SET_VARIABLE: u64 = 88
 priv const RESET_SYSTEM: u64 = 104
 
 /// Firmware reads and writes only memory it is given by address; this lends it a copy.
-priv struct Lent {
-    addr: u64
+pub struct Lent {
+    pub addr: u64
 }
 
-priv fn lend(bytes: [u8], room: u64) -> Lent needs { hw.Hw } {
+pub fn lend(bytes: [u8], room: u64) -> Lent needs { hw.Hw } {
     let addr = hw.Hw.dma_alloc(std.num.max(bytes.len(), std.num.max(room, 8)), 16)
     assert addr != 0
     hw.Hw.mem_put(addr, bytes)
     Lent { addr }
 }
 
-priv fn Lent.release(this: Lent) needs { hw.Hw } {
+pub fn Lent.release(this: Lent) needs { hw.Hw } {
     hw.Hw.dma_free(this.addr)
 }
 

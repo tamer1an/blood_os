@@ -300,6 +300,9 @@ pub fn ap_entry(index: u64) needs { hw.Hw } {
 }
 
 priv fn prepare_cpu(index: u64) -> Result<(), str> needs { hw.Hw } {
+    if !os.user.entry.init_cpu(index) {
+        return .Err("has no memory for program registers")
+    }
     os.cpu_.bind_gs(index)
     os.memory.paging.kpti.initialize_current(index, os.memory.paging.kernel_cr3())
     let _ = os.memory.paging.init_cpu_attributes()

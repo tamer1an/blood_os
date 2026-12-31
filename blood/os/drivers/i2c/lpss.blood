@@ -6,30 +6,30 @@ priv const SETTLE_ROUNDS: u32 = 100
 
 priv const SETTLE_CYCLES: u64 = 50_000
 
-pub fn caps(base: u64) -> os.drivers.i2c.lpss_spec.Caps needs { hw.Hw } {
-    os.drivers.i2c.lpss_spec.Caps.from_raw(read32(base + os.drivers.i2c.lpss_spec.PRIVATE_OFFSET + os.drivers.i2c.lpss_spec.CAPS))
+pub fn caps(base: u64) -> os.drivers.i2c.lpss_regs.Caps needs { hw.Hw } {
+    os.drivers.i2c.lpss_regs.Caps.from_raw(read32(base + os.drivers.i2c.lpss_regs.PRIVATE_OFFSET + os.drivers.i2c.lpss_regs.CAPS))
 }
 
 pub fn bring_up(base: u64) -> u32 needs { hw.Hw } {
-    let private = base + os.drivers.i2c.lpss_spec.PRIVATE_OFFSET
-    let gate = read32(private + os.drivers.i2c.lpss_spec.CLOCK_GATE)
-    write32(private + os.drivers.i2c.lpss_spec.CLOCK_GATE, gate | os.drivers.i2c.lpss_spec.CLOCK_GATE_ENABLE)
-    write32(private + os.drivers.i2c.lpss_spec.RESETS, 0)
-    write32(private + os.drivers.i2c.lpss_spec.RESETS, os.drivers.i2c.lpss_spec.RESETS_RELEASE)
-    write32(private + os.drivers.i2c.lpss_spec.REMAP_ADDR, base.to_u32())
-    write32(private + os.drivers.i2c.lpss_spec.REMAP_ADDR + 4, (base >> 32).to_u32())
+    let private = base + os.drivers.i2c.lpss_regs.PRIVATE_OFFSET
+    let gate = read32(private + os.drivers.i2c.lpss_regs.CLOCK_GATE)
+    write32(private + os.drivers.i2c.lpss_regs.CLOCK_GATE, gate | os.drivers.i2c.lpss_regs.CLOCK_GATE_ENABLE)
+    write32(private + os.drivers.i2c.lpss_regs.RESETS, 0)
+    write32(private + os.drivers.i2c.lpss_regs.RESETS, os.drivers.i2c.lpss_regs.RESETS_RELEASE)
+    write32(private + os.drivers.i2c.lpss_regs.REMAP_ADDR, base.to_u32())
+    write32(private + os.drivers.i2c.lpss_regs.REMAP_ADDR + 4, (base >> 32).to_u32())
     wait_component(base)
 }
 
 priv fn wait_component(base: u64) -> u32 needs { hw.Hw } {
     for _ in 0..SETTLE_ROUNDS {
-        let value = read32(base + os.drivers.i2c.lpss_spec.COMPONENT_TYPE)
+        let value = read32(base + os.drivers.i2c.lpss_regs.COMPONENT_TYPE)
         if value == COMPONENT_DESIGNWARE {
             return value
         }
         os.utils.timer.delay_cycles(SETTLE_CYCLES)
     }
-    read32(base + os.drivers.i2c.lpss_spec.COMPONENT_TYPE)
+    read32(base + os.drivers.i2c.lpss_regs.COMPONENT_TYPE)
 }
 
 priv fn read32(address: u64) -> u32 needs { hw.Hw } {

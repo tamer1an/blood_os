@@ -1,0 +1,80 @@
+/// Brings the machine up, from the end of the firmware stage to the first program.
+namespace os.start
+
+priv fn log(text: str) needs { hw.Hw } {
+    os.utils.bootlog.log(text)
+}
+
+/// First thing on the boot CPU: gives every global its first value.
+pub fn early() needs { hw.Hw } {
+    os.statics.init()
+    os.utils.buildinfo.load()
+    os.font.load()
+}
+
+/// Memory, protection, interrupts and the other CPUs. An error leaves the kernel unable to run.
+pub fn bring_up(boot: os.uefi.BootInfo) -> Result<(), str> needs { hw.Hw } {
+    os.sysinfo.set_memory(boot.usable_bytes(), boot.total_bytes())
+    os.memory.init_memory(boot.memory_map)?
+    os.memory.paging.init(os.memory.paging.BootRegions {
+        phys_top: boot.phys_top(),
+        executable: os.memory.regions.executable(boot.memory_map, boot.image_base, boot.image_size),
+        mmio: os.memory.regions.mmio(boot.memory_map),
+        framebuffer_base: boot.fb.base,
+        framebuffer_size: boot.fb.size,
+        acpi_rsdp: boot.acpi_rsdp,
+    })?
+    os.utils.acpi.set_rsdp(boot.acpi_rsdp)
+    os.utils.timer.init()
+    if os.utils.timer.tsc_hz() is .Some(hz) {
+        log("TIMER: monotonic TSC clock at ${hz / 1_000_000} MHz\n")
+    } else {
+        log("TIMER: TSC calibration unavailable, tick clock in use\n")
+    }
+    os.memory.paging.log_state()
+    os.kpti.protect_image(boot.image_base, boot.image_size)?
+    log("PAGING: kernel image protected, code is read-only and data is not executable\n")
+    if os.drivers.cpu_.enable_float() {
+        log("FPU: XSAVE/AVX enabled (mask 0x${rs.hex(os.fpu.mask().to_u64(), 0)})\n")
+    } else {
+        log("FPU: FXSAVE only\n")
+    }
+    os.memory.paging.kpti.set_fpu_mask(os.fpu.mask())
+    let protections = os.drivers.cpu_.enable_protections()
+    log("CPU: SMEP ${on(protections.smep)}, SMAP ${on(protections.smap)}\n")
+    log("BUILD: mind_os ${os.utils.buildinfo.stamp()}\n")
+    if os.utils.cmos.now() is .Some(t) {
+        log("SESSION: ${t.year}-${t.month}-${t.day} ${t.hour}:${t.minute}:${t.second} (RTC local)\n")
+    } else {
+        log("SESSION: RTC unavailable\n")
+    }
+    if !os.user.entry.init_cpu(0) {
+        return .Err("user entry initialisation failed")
+    }
+    os.interrupts.init(boot.acpi_rsdp)?
+    os.drivers.ps2.init_irq()
+    os.kpti.enable_cpu(0)?
+    os.interrupts.smp.init(boot.acpi_rsdp)
+    log("SCHED: task executor ready (work queue + block_on)\n")
+    let performance = os.drivers.cpu_.enable_performance()
+    log("CPU: HWP ${on(performance.hwp)}, turbo ${on(performance.turbo)}\n")
+    let cpu = os.drivers.cpu_.CpuInfo.detect()
+    os.sysinfo.set_cpu_brand(cpu.brand_str())
+    log("MACHINE: ${cpu.brand_str()} | RAM ${boot.total_bytes() >> 20u32} MB total, ${boot.usable_bytes() >> 20u32} MB usable | ${boot.memory_map.len()} memory descriptors | GOP ${boot.fb.width}x${boot.fb.height} ${boot.fb.format.label()} | secure boot ${os.uefi.state_label(boot.secure_boot)}${if boot.setup_mode == .Some(true) { ", setup mode" } else { "" }}\n")
+    .Ok(())
+}
+
+priv fn on(flag: bool) -> str {
+    if flag { "on" } else { "unavailable" }
+}
+
+/// Runs the programs that try out every way in and out of the kernel.
+pub fn smoke_test() needs { hw.Hw } {
+    match os.user.run_smoke_test() {
+        .Ok(r) => {
+            let verdict = if r.ok { "passed" } else { "FAILED" }
+            log("USER: ring 3 smoke test ${verdict} (exit 0x${rs.hex(r.exit, 0)}, wrote ${r.wrote}, read ${r.read}, faults ${r.faults}, lines ${r.lines}, ELF base 0x${rs.hex(r.base, 0)}, ${r.pages} pages, ${r.bytes} bytes, ${r.relocations} relocation(s), IF restored ${r.interrupts_restored}, fault recovered ${r.fault_recovered})\n")
+        }
+        .Err(why) => log("USER: ring 3 smoke test FAILED (${why})\n")
+    }
+}

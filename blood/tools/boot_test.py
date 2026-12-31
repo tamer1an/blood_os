@@ -6,8 +6,8 @@ import time
 from pathlib import Path
 
 OVMF = Path("/usr/share/OVMF")
-EXPECTED = ["mind_os: blood kernel entered", "mind_os: boot ok"]
-FATAL = ["[rt] halted", "blood trap"]
+EXPECTED = ["mind_os: UEFI stage start", "SMP: 3 of 3", "ring 3 smoke test passed", "mind_os: boot ok"]
+FATAL = ["[rt] halted", "blood trap", "PANIC:", "unhandled CPU exception", "smoke test FAILED"]
 TIMEOUT = 60
 
 
@@ -20,7 +20,7 @@ def main() -> int:
     log = out / "serial.log"
     log.write_bytes(b"")
     command = [
-        "qemu-system-x86_64", "-m", "256M", "-cpu", "max", "-display", "none", "-net", "none",
+        "qemu-system-x86_64", "-m", "256M", "-cpu", "max", "-smp", "4", "-display", "none", "-net", "none",
         "-no-reboot", "-serial", f"file:{log}",
         "-drive", f"if=pflash,format=raw,readonly=on,file={OVMF / 'OVMF_CODE_4M.fd'}",
         "-drive", f"if=pflash,format=raw,file={out / 'vars.fd'}",

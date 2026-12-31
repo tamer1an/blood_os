@@ -414,17 +414,33 @@ uint64_t hw_symbol(uint64_t which) {
     return (uint64_t)at[which];
 }
 
-uint32_t blood_last_trap_code(void);
+int32_t blood_last_trap_code(void);
+const char *blood_last_trap_msg(void);
 uint64_t interrupt_main(uint64_t frame, uint64_t fpu);
 void ap_main(uint64_t cpu);
+void panic_main(const uint8_t *message, uint64_t len);
+
+/* Ends the machine's work after a trap in Blood code, or because `why` already says it all. The
+ * first CPU to get here draws the panic screen; a second trap on the way there only halts. */
+static _Noreturn void stop(const char *where) {
+    static int stopping;
+    static char text[512];
+    __asm__ volatile("cli");
+    const char *why = blood_last_trap_code() ? blood_last_trap_msg() : "it returned";
+    if (!__atomic_exchange_n(&stopping, 1, __ATOMIC_SEQ_CST)) {
+        int n = snprintf(text, sizeof text, "%s: %s", where, why);
+        panic_main((const uint8_t *)text, n < (int)sizeof text ? (uint64_t)n : sizeof text - 1);
+    }
+    rt_halt(where);
+}
 uint64_t rt_interrupt(uint64_t frame, uint64_t fpu) {
     uint64_t r = interrupt_main(frame, fpu);
-    if (blood_last_trap_code()) rt_halt("an interrupt handler trapped");
+    if (blood_last_trap_code()) stop("an interrupt handler trapped");
     return r;
 }
 _Noreturn void rt_ap_main(uint64_t cpu) {
     ap_main(cpu);
-    rt_halt("an application processor stopped");
+    stop("an application processor stopped");
 }
 
 void hw_fill32(uint64_t to, uint32_t v, uint64_t n) {
@@ -443,16 +459,21 @@ uint64_t hw_efi_call(uint64_t function, const uint64_t *a, uint64_t n) {
 
 typedef uint64_t (*alloc_pages_fn)(uint32_t type, uint32_t kind, uint64_t pages, uint64_t *addr);
 uint64_t kernel_main(uint64_t image, uint64_t systab);
+uint64_t rt_call_on(uint64_t stack_top, uint64_t image, uint64_t systab, uint64_t (*f)(uint64_t, uint64_t));
 
-#define KERNEL_HEAP_BYTES (32ull << 20)
+#define KERNEL_STACK_BYTES (1ull << 20)
 uint64_t efi_main(uint64_t image, uint64_t systab) {
     uint64_t boot_services = *(uint64_t *)(systab + 96);
     alloc_pages_fn allocate = *(alloc_pages_fn *)(boot_services + 40);
-    uint64_t base = 0;
-    /* AllocateAnyPages, EfiLoaderData: survives ExitBootServices. */
-    if (allocate(0, 2, KERNEL_HEAP_BYTES / 4096, &base)) rt_halt("no memory for the kernel heap");
-    rt_heap_init(base, KERNEL_HEAP_BYTES);
-    uint64_t status = kernel_main(image, systab);
-    if (blood_last_trap_code()) rt_halt("the kernel trapped; see the report above");
-    return status;
+    /* AllocateMaxAddress, EfiLoaderData: survives ExitBootServices and lies where every device can
+     * reach it, because the heap also holds what the drivers share with their controllers. */
+    for (uint64_t bytes = 64ull << 20; bytes >= 8ull << 20; bytes /= 2) {
+        uint64_t base = 0xFFFFFFFFull;
+        if (allocate(1, 2, (bytes + KERNEL_STACK_BYTES) / 4096, &base)) continue;
+        rt_heap_init(base + KERNEL_STACK_BYTES, bytes);
+        uint64_t status = rt_call_on(base + KERNEL_STACK_BYTES, image, systab, kernel_main);
+        if (blood_last_trap_code()) stop("the kernel trapped");
+        return status;
+    }
+    rt_halt("no memory for the kernel heap");
 }
