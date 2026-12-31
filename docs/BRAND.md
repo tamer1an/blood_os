@@ -12,7 +12,8 @@ and does not pretend to be a finished product.
 
 - **Name.** "Blood OS", two words, capital B and OS. Files and links use `blood_os`. Never "Mind OS Blood".
 - **One line.** "A port of Mind OS by Andrii Diakun from Rust to Blood." It goes wherever the name appears for the
-  first time.
+  first time in a text, such as the repository description and the README. Pictures with the logo say only "A port of
+  Mind OS from Rust to the Blood language".
 - **Blood** is the programming language. No gore, no medicine, no horror.
 
 ## Kraplia
