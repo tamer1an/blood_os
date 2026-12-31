@@ -1,0 +1,252 @@
+/// A disk as the rest of the kernel sees it: whole 512-byte sectors behind one lock per disk.
+namespace os.drivers.block
+
+pub const SECTOR_SIZE: u64 = 512
+
+priv const SLOW_READ_MS: u64 = 250
+
+priv const SLOW_READ_LOGS: u32 = 6
+
+priv const LOCK_TIMEOUT_MS: u64 = 3000
+
+priv const ACCESS_LOGS: u32 = 4
+
+/// What actually stores the sectors.
+pub enum Medium {
+    Memory(MemoryDisk)
+}
+
+/// A disk in RAM, for tests. `fail_after` counts writes down to a simulated power cut.
+pub struct MemoryDisk {
+    pub data: Vec<u8>
+    pub read_only: bool
+    pub fail_after: Option<u64>
+}
+
+pub fn MemoryDisk.of(move data: Vec<u8>) -> MemoryDisk {
+    MemoryDisk { data, read_only: false, fail_after: .None }
+}
+
+/// Limits on one use of a slow disk: probing must not stall the boot. Accesses are counted per disk,
+/// so another user of the same disk shortens the budget.
+@derive(Copy)
+pub struct Budget {
+    pub deadline: u64
+    /// Value of the disk's access counter at which this use ends.
+    pub last_access: u32
+}
+
+/// A handle; clones reach the same disk.
+pub struct BlockDevice {
+    pub id: u8
+    pub model: str
+    pub inner: hw.Lock<Medium>
+    pub accesses: hw.AtomicU32
+    pub slow: hw.AtomicU32
+    pub budget: Option<Budget>
+}
+
+pub fn BlockDevice.new(id: u8, move model: str, move medium: Medium) -> BlockDevice needs { hw.Hw } {
+    BlockDevice { id, model, inner: hw.Lock.new<Medium>(medium), accesses: hw.AtomicU32.new(0), slow: hw.AtomicU32.new(0), budget: .None }
+}
+
+pub fn BlockDevice.memory(move data: Vec<u8>) -> BlockDevice needs { hw.Hw } {
+    BlockDevice.new(0, "mem", .Memory(MemoryDisk.of(data)))
+}
+
+/// The same disk, refusing further access after `budget_ms` (0: no time limit) or `max_access` accesses.
+pub fn BlockDevice.limited(this: BlockDevice, budget_ms: u64, max_access: u32) -> BlockDevice needs { hw.Hw } {
+    let out = this.clone()
+    out.budget = .Some(Budget {
+        deadline: if budget_ms == 0 {
+            std.u64.MAX
+        } else {
+            os.utils.timer.deadline_ms(budget_ms)
+        },
+        last_access: this.accesses.load().saturating_add(std.num.max(max_access, 1)),
+    })
+    out
+}
+
+pub fn BlockDevice.same(this: BlockDevice, other: BlockDevice) -> bool {
+    this.inner.slot == other.inner.slot
+}
+
+pub fn BlockDevice.exhausted(this: BlockDevice) -> bool needs { hw.Hw } {
+    this.budget is .Some(b) && (os.utils.timer.timeout_elapsed(b.deadline) || this.accesses.load() >= b.last_access)
+}
+
+priv fn begin(drive: BlockDevice, lba: u32, write: bool) -> Result<u64, os.fs.error.FsError> needs { hw.Hw } {
+    if drive.exhausted() {
+        return .Err(.Timeout)
+    }
+    if drive.accesses.fetch_add(1) < ACCESS_LOGS {
+        let verb = if write { "write" } else { "read" }
+        os.utils.bootlog.log("BLOCK: drive ${drive.id} ${verb} LBA ${lba} at ${os.utils.timer.uptime_ms()} ms\n")
+    }
+    .Ok(os.utils.timer.uptime_ms())
+}
+
+priv fn finish(drive: BlockDevice, started: u64, lba: u32) needs { hw.Hw } {
+    if drive.budget.is_none() {
+        return
+    }
+    let elapsed = os.utils.timer.uptime_ms().wrapping_sub(started)
+    if elapsed >= SLOW_READ_MS && drive.slow.fetch_add(1) < SLOW_READ_LOGS {
+        os.utils.bootlog.log("BLOCK: drive ${drive.id} access LBA ${lba} took ${elapsed} ms\n")
+    }
+}
+
+/// Runs `f` on the medium, or gives up after `LOCK_TIMEOUT_MS`.
+priv fn on_medium<R>(drive: BlockDevice, f: |mut Medium| -> R) -> Result<R, os.fs.error.FsError> needs { hw.Hw } {
+    let deadline = os.utils.timer.deadline_ms(LOCK_TIMEOUT_MS)
+    loop {
+        if drive.inner.try_with({ mut m => f(mut m) }) is .Some(r) {
+            return .Ok(r)
+        }
+        if os.utils.timer.timeout_elapsed(deadline) {
+            os.utils.bootlog.log("BLOCK: drive ${drive.id} lock timeout at ${os.utils.timer.uptime_ms()} ms\n")
+            return .Err(.Busy)
+        }
+        hw.Hw.pause()
+    }
+}
+
+pub fn BlockDevice.sectors(this: BlockDevice) -> u32 needs { hw.Hw } {
+    on_medium(this, { mut m => m.sectors() }).unwrap_or(0)
+}
+
+pub fn BlockDevice.is_removable(this: BlockDevice) -> bool needs { hw.Hw } {
+    on_medium(this, { mut m => m.is_removable() }).unwrap_or(false)
+}
+
+pub fn BlockDevice.is_online(this: BlockDevice) -> bool needs { hw.Hw } {
+    on_medium(this, { mut m => m.is_online() }).unwrap_or(false)
+}
+
+pub fn BlockDevice.size_mb(this: BlockDevice) -> u32 needs { hw.Hw } {
+    (this.sectors().to_u64() * SECTOR_SIZE / (1024 * 1024)).to_u32()
+}
+
+pub fn BlockDevice.sync(this: BlockDevice) needs { hw.Hw } {
+    let _ = on_medium(this, { mut m => m.sync() })
+}
+
+pub fn BlockDevice.read_sector(this: BlockDevice, lba: u32, mut buf_: [u8]) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    this.read_sectors(lba, 1, mut buf_)
+}
+
+pub fn BlockDevice.write_sector(this: BlockDevice, lba: u32, buf_: [u8]) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    this.write_sectors(lba, 1, buf_)
+}
+
+/// Every range is checked here, once, so no driver sees one past the end of its disk.
+priv fn check_range(m: Medium, lba: u32, count: u32, len: u64, outside: os.fs.error.FsError) -> Result<u64, os.fs.error.FsError> {
+    let .Some(bytes) = os.drivers.block_range.sector_buffer_bytes(count, SECTOR_SIZE) else {
+        return .Err(.BufferTooSmall)
+    }
+    if len < bytes {
+        return .Err(.BufferTooSmall)
+    }
+    if !os.drivers.block_range.valid_lba_range(lba, count, m.sectors()) {
+        return .Err(outside)
+    }
+    .Ok(bytes)
+}
+
+pub fn BlockDevice.read_sectors(this: BlockDevice, start_lba: u32, count: u32, mut buf_: [u8]) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    let started = begin(this, start_lba, false)?
+    let result = on_medium(this, { mut m =>
+        match check_range(m, start_lba, count, buf_.len(), .ReadError) {
+            .Ok(bytes) => m.read(start_lba, count, mut buf_[..bytes])
+            .Err(e) => Result<(), os.fs.error.FsError>.Err(e)
+        }
+    })
+    finish(this, started, start_lba)
+    result?
+}
+
+pub fn BlockDevice.write_sectors(this: BlockDevice, start_lba: u32, count: u32, buf_: [u8]) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    let started = begin(this, start_lba, true)?
+    let result = on_medium(this, { mut m =>
+        match check_range(m, start_lba, count, buf_.len(), .WriteError) {
+            .Ok(bytes) => m.write(start_lba, count, buf_[..bytes])
+            .Err(e) => Result<(), os.fs.error.FsError>.Err(e)
+        }
+    })
+    finish(this, started, start_lba)
+    result?
+}
+
+pub fn Medium.sectors(this: Medium) -> u32 {
+    match this {
+        .Memory(d) => (d.data.len() / SECTOR_SIZE).to_u32()
+    }
+}
+
+pub fn Medium.is_removable(this: Medium) -> bool {
+    match this {
+        .Memory(_) => false
+    }
+}
+
+pub fn Medium.is_online(this: Medium) -> bool {
+    match this {
+        .Memory(_) => true
+    }
+}
+
+pub fn Medium.sync(mut this: Medium) {
+    this = match move this {
+        .Memory(d) => .Memory(d)
+    }
+}
+
+priv fn Medium.read(mut this: Medium, lba: u32, _count: u32, mut buf_: [u8]) -> Result<(), os.fs.error.FsError> {
+    let result: Result<(), os.fs.error.FsError> = .Ok(())
+    this = match move this {
+        .Memory(d) => {
+            let at = lba.to_u64() * SECTOR_SIZE
+            rs.copy(mut buf_, d.data[at..at + buf_.len()])
+            .Memory(d)
+        }
+    }
+    result
+}
+
+priv fn Medium.write(mut this: Medium, lba: u32, _count: u32, buf_: [u8]) -> Result<(), os.fs.error.FsError> {
+    let result: Result<(), os.fs.error.FsError> = .Ok(())
+    this = match move this {
+        .Memory(d) => {
+            result = d.write(lba, buf_)
+            .Memory(d)
+        }
+    }
+    result
+}
+
+pub fn MemoryDisk.write(mut this: MemoryDisk, lba: u32, bytes: [u8]) -> Result<(), os.fs.error.FsError> {
+    if this.read_only {
+        return .Err(.ReadOnly)
+    }
+    if this.fail_after is .Some(left) {
+        if left == 0 {
+            return .Err(.WriteError)
+        }
+        this.fail_after = .Some(left - 1)
+    }
+    let at = lba.to_u64() * SECTOR_SIZE
+    rs.copy(mut this.data[at..at + bytes.len()], bytes)
+    .Ok(())
+}
+
+/// Every disk of the machine. `progress` runs between the slow steps.
+pub fn detect_devices(progress: () -> ()) -> Vec<BlockDevice> {
+    progress()
+    Vec.new()
+}
+
+/// USB disks only, numbered from `base`.
+pub fn detect_removable(_base: u8) -> Vec<BlockDevice> {
+    Vec.new()
+}

@@ -1,0 +1,15 @@
+namespace os.drivers.usb.error
+
+@derive(Copy, Eq, Show)
+pub enum UsbError {
+    Timeout
+    Halted
+    Babble
+    Transaction
+    Buffer
+    NoDevice
+    NoAddress
+    NoMemory
+    Unsupported
+}
+

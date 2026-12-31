@@ -1,0 +1,71 @@
+namespace os.fs.exfat.fat
+
+pub const FAT_EOC: u32 = 0xFFFF_FFFF
+
+priv const FAT_TERMINAL: u32 = 0xFFFF_FFF7
+
+pub fn read(drive: os.drivers.block.BlockDevice, layout: os.fs.exfat.layout.Layout, cluster: u32) -> Result<u32, os.fs.error.FsError> needs { hw.Hw } {
+    let offset = cluster.to_u64() * 4
+    if offset + 4 > layout.fat_sectors.to_u64() * 512 {
+        return .Err(os.fs.error.FsError.Corrupt)
+    }
+    let sector = layout.fat_lba + (offset / 512).to_u32()
+    let within = offset % 512
+    let buf_: [u8; 512] = [0u8; 512]
+    drive.read_sector(sector, mut buf_)?
+    .Ok(std.bytes.load_u32_le(buf_, within))
+}
+
+pub fn write(drive: os.drivers.block.BlockDevice, layout: os.fs.exfat.layout.Layout, cluster: u32, value: u32) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    let offset = cluster.to_u64() * 4
+    if offset + 4 > layout.fat_sectors.to_u64() * 512 {
+        return .Err(os.fs.error.FsError.Corrupt)
+    }
+    let sector = layout.fat_lba + (offset / 512).to_u32()
+    let within = offset % 512
+    let buf_: [u8; 512] = [0u8; 512]
+    drive.read_sector(sector, mut buf_)?
+    rs.copy(mut buf_[within..within + 4], rs.to_le_bytes_u32(value))
+    drive.write_sector(sector, buf_)
+}
+
+pub fn next(drive: os.drivers.block.BlockDevice, layout: os.fs.exfat.layout.Layout, cluster: u32) -> Result<Option<u32>, os.fs.error.FsError> needs { hw.Hw } {
+    let value = read(drive, layout, cluster)?
+    if value < 2 || value >= FAT_TERMINAL || !layout.valid_cluster(value) {
+        .Ok(.None)
+    } else {
+        .Ok(.Some(value))
+    }
+}
+
+pub fn collect_chain(drive: os.drivers.block.BlockDevice, layout: os.fs.exfat.layout.Layout, first: u32, limit: u64) -> Result<Vec<u32>, os.fs.error.FsError> needs { hw.Hw } {
+    if limit == 0 || !layout.valid_cluster(first) {
+        return .Ok(Vec.new())
+    }
+    let bound = std.num.min(limit, layout.cluster_count.to_u64())
+    let chain: Vec<u32> = Vec.new()
+    let current = first
+    let power: u64 = 1u64
+    let lam: u64 = 0u64
+    let tortoise = first
+    while chain.len() < bound {
+        chain.push(current)
+        match next(drive, layout, current)? {
+            .Some(value) => {
+                current = value
+                lam += 1
+                if current == tortoise {
+                    return .Err(os.fs.error.FsError.Corrupt)
+                }
+                if lam == power {
+                    tortoise = current
+                    power = power.saturating_mul(2)
+                    lam = 0
+                }
+            }
+            .None => break
+        }
+    }
+    .Ok(chain)
+}
+

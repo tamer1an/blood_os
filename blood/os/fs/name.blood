@@ -1,0 +1,32 @@
+namespace os.fs.name
+
+priv fn to_lower(c: u32) -> u32 {
+    if rs.char_is_ascii(c) {
+        return rs.char_to_ascii_lowercase(c)
+    }
+    let cp = c
+    match cp {
+        v if v >= 0x0400 && v <= 0x040F => rs.char_from_u32(cp + 0x50).unwrap_or(c)
+        v if v >= 0x0410 && v <= 0x042F => rs.char_from_u32(cp + 0x20).unwrap_or(c)
+        0x0490 => 0x491
+        _ => c
+    }
+}
+
+pub fn eq_ignore_case(a: str, b: str) -> bool {
+    let (a, b) = (rs.str_chars(a), rs.str_chars(b))
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if to_lower(a[i]) != to_lower(b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn name_matches(entry_name: str, query: str) -> bool {
+    eq_ignore_case(entry_name, query)
+}
+

@@ -451,3 +451,93 @@ pub fn bytes_of(s: str) -> Vec<u8> {
     let b: [u8] = s
     b.to_vec()
 }
+
+/// Text from UTF-16; an unpaired surrogate becomes U+FFFD.
+pub fn str_from_utf16(units: [u16]) -> str {
+    let out = empty_str()
+    let i: u64 = 0
+    while i < units.len() {
+        let u = units[i].to_u32()
+        i += 1
+        if u < 0xD800 || u > 0xDFFF {
+            out.push_scalar(u)
+        } else if u < 0xDC00 && i < units.len() && units[i] >= 0xDC00 && units[i] <= 0xDFFF {
+            out.push_scalar(0x1_0000 + ((u - 0xD800) << 10) + (units[i].to_u32() - 0xDC00))
+            i += 1
+        } else {
+            out.push_scalar(0xFFFD)
+        }
+    }
+    out
+}
+
+pub fn str_encode_utf16(s: str) -> Vec<u16> {
+    let out: Vec<u16> = Vec.new()
+    for c in str_chars(s) {
+        if c < 0x1_0000 {
+            out.push(c.to_u16())
+        } else {
+            out.push((0xD800 + ((c - 0x1_0000) >> 10)).to_u16())
+            out.push((0xDC00 + ((c - 0x1_0000) & 0x3FF)).to_u16())
+        }
+    }
+    out
+}
+
+/// `s` without the leading and trailing characters `f` accepts.
+pub fn str_trim_matches_by(s: str, f: (u32) -> bool) -> str {
+    let chars = str_chars(s)
+    let (a, b): (u64, u64) = (0, chars.len())
+    while a < b && f(chars[a]) {
+        a += 1
+    }
+    while b > a && f(chars[b - 1]) {
+        b -= 1
+    }
+    collect_str(chars[a..b])
+}
+
+/// Byte position of the last character `f` accepts.
+pub fn str_rfind_by(s: str, f: (u32) -> bool) -> Option<u64> {
+    let found: Option<u64> = .None
+    for (at, c) in str_char_indices(s) {
+        if f(c) {
+            found = .Some(at)
+        }
+    }
+    found
+}
+
+/// Lower case for Latin, Greek, Cyrillic and Armenian letters; other characters are unchanged.
+pub fn char_to_lowercase(c: u32) -> u32 {
+    if c < 0x80 {
+        return char_to_ascii_lowercase(c)
+    }
+    let even_pair = c >= 0x100 && c <= 0x12F || c >= 0x132 && c <= 0x137 || c >= 0x14A && c <= 0x177
+        || c >= 0x460 && c <= 0x481 || c >= 0x48A && c <= 0x4BF || c >= 0x4D0 && c <= 0x52F || c >= 0x1E00 && c <= 0x1E95 || c >= 0x1EA0 && c <= 0x1EFF
+    let odd_pair = c >= 0x139 && c <= 0x148 || c >= 0x179 && c <= 0x17E || c >= 0x4C1 && c <= 0x4CE
+    match c {
+        v if v >= 0xC0 && v <= 0xDE && v != 0xD7 => c + 0x20
+        0x178 => 0xFF
+        0x386 => 0x3AC
+        v if v >= 0x388 && v <= 0x38A => c + 37
+        0x38C => 0x3CC
+        0x38E | 0x38F => c + 63
+        v if v >= 0x391 && v <= 0x3AB && v != 0x3A2 => c + 0x20
+        v if v >= 0x400 && v <= 0x40F => c + 0x50
+        v if v >= 0x410 && v <= 0x42F => c + 0x20
+        0x4C0 => 0x4CF
+        v if v >= 0x531 && v <= 0x556 => c + 0x30
+        _ if even_pair => c | 1
+        _ if odd_pair => c + (c & 1)
+        _ => c
+    }
+}
+
+pub fn str_to_lowercase(s: str) -> str {
+    let out = empty_str()
+    for c in str_chars(s) {
+        out.push_scalar(char_to_lowercase(c))
+    }
+    out
+}

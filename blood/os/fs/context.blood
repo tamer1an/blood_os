@@ -1,0 +1,72 @@
+namespace os.fs.context
+
+@derive(Copy, Eq, Show, Default)
+pub struct MountKey {
+    pub drive: u8
+    pub start_lba: u32
+    pub number: u32
+}
+
+@derive(Eq, Show, Default)
+pub struct FsContext {
+    pub mount: MountKey
+    pub dir: u64
+    pub stack: Vec<(str, u64)>
+}
+
+pub fn FsContext.new(mount: MountKey, dir: u64, move stack: Vec<(str, u64)>) -> FsContext {
+    FsContext { mount, dir, stack }
+}
+
+pub fn FsContext.mount(this: FsContext) -> MountKey {
+    this.mount
+}
+
+pub fn FsContext.dir(this: FsContext) -> u64 {
+    this.dir
+}
+
+pub fn FsContext.stack(this: FsContext) -> [(str, u64)] {
+    this.stack
+}
+
+pub fn FsContext.display(this: FsContext) -> str {
+    format_path(this.mount.drive, this.stack)
+}
+
+
+@derive(Eq, Show)
+pub struct FileTarget {
+    pub mount: MountKey
+    pub dir: u64
+    pub name: str
+}
+
+pub fn FileTarget.new(mount: MountKey, dir: u64, move name: str) -> FileTarget {
+    FileTarget { mount, dir, name }
+}
+
+pub fn FileTarget.mount(this: FileTarget) -> MountKey {
+    this.mount
+}
+
+pub fn FileTarget.dir(this: FileTarget) -> u64 {
+    this.dir
+}
+
+pub fn FileTarget.name(this: FileTarget) -> str {
+    this.name.clone()
+}
+
+
+pub fn format_path(drive: u8, stack: [(str, u64)]) -> str {
+    let path: str = rs.empty_str()
+    path.push_scalar(('A' + drive % 26).to_u32())
+    path.push(":\\")
+    for (name, _) in stack {
+        path.push(name)
+        path.push_scalar('\\')
+    }
+    path
+}
+

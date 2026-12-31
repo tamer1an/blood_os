@@ -1,0 +1,168 @@
+namespace os.fs.ntfs.record
+
+pub const ATTR_DATA: u32 = 0x80
+
+pub const ATTR_VOLUME_NAME: u32 = 0x60
+
+pub const ATTR_ATTRIBUTE_LIST: u32 = 0x20
+
+pub const ATTR_INDEX_ROOT: u32 = 0x90
+
+pub const ATTR_INDEX_ALLOCATION: u32 = 0xA0
+
+pub const ATTR_END: u32 = 0xFFFF_FFFF
+
+pub const RECORD_FLAG_IN_USE: u16 = 0x0001
+
+pub const RECORD_FLAG_DIRECTORY: u16 = 0x0002
+
+@derive(Show)
+pub struct NonResident {
+    pub runs: Vec<os.fs.ntfs.runlist.Run>
+    pub lowest_vcn: u64
+    pub data_size: u64
+    pub initialized_size: u64
+}
+
+@derive(Show)
+pub struct Attribute {
+    pub kind: u32
+    pub name: Vec<u16>
+    pub resident: Option<Vec<u8>>
+    pub non_resident: Option<NonResident>
+}
+
+@derive(Show)
+pub struct FileRecord {
+    pub sequence: u16
+    pub flags: u16
+    pub base_ref: u64
+    pub attrs: Vec<Attribute>
+}
+
+pub fn FileRecord.is_dir(this: FileRecord) -> bool {
+    this.flags & RECORD_FLAG_DIRECTORY != 0
+}
+
+pub fn FileRecord.is_in_use(this: FileRecord) -> bool {
+    this.flags & RECORD_FLAG_IN_USE != 0
+}
+
+
+pub fn apply_fixup(mut buf_: [u8], sector_size: u32) -> Result<(), os.fs.error.FsError> {
+    if sector_size < 512 || buf_.len() < 8 || buf_.len() % sector_size.to_u64() != 0 {
+        return .Err(os.fs.error.FsError.Corrupt)
+    }
+    let usa_offset = std.bytes.load_u16_le(buf_, 4).to_u64()
+    let usa_count = std.bytes.load_u16_le(buf_, 6).to_u64()
+    if usa_count != 1 + buf_.len() / sector_size.to_u64() {
+        return .Err(os.fs.error.FsError.Corrupt)
+    }
+    if usa_offset + usa_count * 2 > buf_.len() {
+        return .Err(os.fs.error.FsError.Corrupt)
+    }
+    let usn = std.bytes.load_u16_le(buf_, usa_offset)
+    for index in 1..usa_count {
+        let end = index * sector_size.to_u64()
+        let slot = end - 2
+        if std.bytes.load_u16_le(buf_, slot) != usn {
+            return .Err(os.fs.error.FsError.Corrupt)
+        }
+        let replacement = std.bytes.load_u16_le(buf_, usa_offset + index * 2)
+        rs.copy(mut buf_[slot..slot + 2], rs.to_le_bytes_u16(replacement))
+    }
+    .Ok(())
+}
+
+pub fn parse(mut buf_: [u8], sector_size: u32) -> Result<FileRecord, os.fs.error.FsError> {
+    if buf_.len() < 48 || buf_[0..4] != b"FILE" {
+        return .Err(os.fs.error.FsError.Corrupt)
+    }
+    apply_fixup(mut buf_, sector_size)?
+    let sequence = std.bytes.load_u16_le(buf_, 16)
+    let attrs_offset = std.bytes.load_u16_le(buf_, 20).to_u64()
+    let flags = std.bytes.load_u16_le(buf_, 22)
+    let used_size = std.bytes.load_u32_le(buf_, 24).to_u64()
+    let base_ref = std.bytes.load_u64_le(buf_, 32)
+    if attrs_offset < 24 || used_size > buf_.len() || attrs_offset >= used_size {
+        return .Err(os.fs.error.FsError.Corrupt)
+    }
+    let attrs: Vec<Attribute> = Vec.new()
+    let total_runs: u64 = 0u64
+    let pos = attrs_offset
+    while pos + 8 <= used_size {
+        let kind = std.bytes.load_u32_le(buf_, pos)
+        if kind == ATTR_END {
+            break
+        }
+        let length = std.bytes.load_u32_le(buf_, pos + 4).to_u64()
+        if length < 24 || pos + length > used_size {
+            return .Err(os.fs.error.FsError.Corrupt)
+        }
+        let non_resident = buf_[pos + 8]
+        let name_len = buf_[pos + 9].to_u64()
+        let name_offset = std.bytes.load_u16_le(buf_, pos + 10).to_u64()
+        let name: Vec<u16> = Vec.new()
+        if name_len > 0 {
+            rs.try_reserve_exact(mut name, name_len).map_err({ move _ => os.fs.error.FsError.BufferTooSmall })?
+            if name_offset + name_len * 2 > length {
+                return .Err(os.fs.error.FsError.Corrupt)
+            }
+            for unit in 0..name_len {
+                let at = pos + name_offset + unit * 2
+                name.push(std.bytes.load_u16_le(buf_, at))
+            }
+        }
+        if non_resident == 0 {
+            if length < 24 {
+                return .Err(os.fs.error.FsError.Corrupt)
+            }
+            let value_len = std.bytes.load_u32_le(buf_, pos + 16).to_u64()
+            let value_offset = std.bytes.load_u16_le(buf_, pos + 20).to_u64()
+            if value_offset + value_len > length {
+                return .Err(os.fs.error.FsError.Corrupt)
+            }
+            let value: Vec<u8> = Vec.new()
+            rs.try_reserve_exact(mut value, value_len).map_err({ move _ => os.fs.error.FsError.BufferTooSmall })?
+            value.push_bytes(buf_[pos + value_offset..pos + value_offset + value_len])
+            if rs.try_reserve(mut attrs, 1).is_err() {
+                return .Err(os.fs.error.FsError.BufferTooSmall)
+            }
+            attrs.push(Attribute { kind, name, resident: .Some(value), non_resident: .None })
+        } else if non_resident == 1 {
+            if length < 64 {
+                return .Err(os.fs.error.FsError.Corrupt)
+            }
+            let lowest_vcn = std.bytes.load_u64_le(buf_, pos + 16)
+            let highest_vcn = std.bytes.load_u64_le(buf_, pos + 24)
+            if highest_vcn < lowest_vcn {
+                return .Err(os.fs.error.FsError.Corrupt)
+            }
+            let mapping_offset = std.bytes.load_u16_le(buf_, pos + 32).to_u64()
+            if mapping_offset >= length {
+                return .Err(os.fs.error.FsError.Corrupt)
+            }
+            let runs = os.fs.ntfs.runlist.parse(buf_[pos + mapping_offset..pos + length], lowest_vcn)?
+            total_runs = (try total_runs.checked_add(runs.len())).ok().ok_or(os.fs.error.FsError.BufferTooSmall)?
+            if total_runs > os.fs.ntfs.runlist.MAX_RUNS_PER_RECORD {
+                return .Err(os.fs.error.FsError.BufferTooSmall)
+            }
+            let data_size = std.bytes.load_u64_le(buf_, pos + 48)
+            let initialized_size = std.bytes.load_u64_le(buf_, pos + 56)
+            if rs.try_reserve(mut attrs, 1).is_err() {
+                return .Err(os.fs.error.FsError.BufferTooSmall)
+            }
+            attrs.push(Attribute {
+                kind,
+                name,
+                resident: .None,
+                non_resident: .Some(NonResident { runs, lowest_vcn, data_size, initialized_size }),
+            })
+        } else {
+            return .Err(os.fs.error.FsError.Corrupt)
+        }
+        pos += length
+    }
+    .Ok(FileRecord { sequence, flags, base_ref, attrs })
+}
+

@@ -1,0 +1,48 @@
+/// Building disk images in RAM, for the tests of everything that reads a disk.
+namespace os.units.disk
+
+/// Also gives the kernel's shared state its first values, as the boot does.
+pub fn blank(sectors: u32) -> os.drivers.block.BlockDevice needs { hw.Hw } {
+    os.statics.init()
+    os.drivers.block.BlockDevice.memory(Vec.filled(sectors.to_u64() * 512, 0u8))
+}
+
+pub fn os.drivers.block.BlockDevice.sector(this: os.drivers.block.BlockDevice, lba: u32) -> [u8; 512] needs { hw.Hw } {
+    let out: [u8; 512] = [0u8; 512]
+    rs.unwrap_ok(this.read_sector(lba, mut out))
+    out
+}
+
+/// Changes the image itself: allowed on a read-only disk.
+pub fn os.drivers.block.BlockDevice.put(this: os.drivers.block.BlockDevice, offset: u64, bytes: [u8]) needs { hw.Hw } {
+    this.inner.with({ mut medium =>
+        medium = match move medium {
+            .Memory(d) => {
+                rs.copy(mut d.data[offset..offset + bytes.len()], bytes)
+                .Memory(d)
+            }
+        }
+    })
+}
+
+pub fn os.drivers.block.BlockDevice.set_read_only(this: os.drivers.block.BlockDevice) needs { hw.Hw } {
+    this.inner.with({ mut medium =>
+        medium = match move medium {
+            .Memory(d) => {
+                d.read_only = true
+                .Memory(d)
+            }
+        }
+    })
+}
+
+pub fn os.drivers.block.BlockDevice.fill(this: os.drivers.block.BlockDevice, lba: u32, value: u8) needs { hw.Hw } {
+    let sector: [u8; 512] = [value; 512]
+    this.put(lba.to_u64() * 512, sector)
+}
+
+pub fn copy(from_: os.drivers.block.BlockDevice) -> os.drivers.block.BlockDevice needs { hw.Hw } {
+    let image: Vec<u8> = Vec.filled(from_.sectors().to_u64() * 512, 0u8)
+    rs.unwrap_ok(from_.read_sectors(0, from_.sectors(), mut image))
+    os.drivers.block.BlockDevice.memory(image)
+}

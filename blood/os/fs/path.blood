@@ -1,0 +1,131 @@
+namespace os.fs.path
+
+@derive(Eq, Show)
+pub struct PathSpec {
+    pub drive: Option<u8>
+    pub absolute: bool
+    pub segments: Vec<str>
+    pub trailing_sep: bool
+}
+
+pub struct Resolved {
+    pub dir: u64
+    pub stack: Vec<(str, u64)>
+}
+
+pub fn parse(input: str) -> PathSpec {
+    let text = input.trim()
+    let bytes: [u8] = text
+    let drive: Option<u8> = .None
+    let rest = text.clone()
+    if bytes.len() >= 2 && bytes[1] == ':' && rs.is_ascii_alphabetic_u8(bytes[0]) {
+        drive = .Some(rs.to_ascii_uppercase_u8(bytes[0]) - 'A')
+        rest = text[2..].clone()
+    }
+    let absolute = drive.is_some() || rest.starts_with("/") || rest.starts_with("\\")
+    let segments: Vec<str> = Vec.new()
+    let v1 = rs.str_split_by(rest, { c => c == '/' || c == '\\' })
+    for part in v1 {
+        if part.is_empty() || part == "." {
+            continue
+        }
+        segments.push(part.clone())
+    }
+    let trailing_sep = rest.ends_with("/") || rest.ends_with("\\")
+    PathSpec { drive, absolute, segments, trailing_sep }
+}
+
+pub fn split_parent(spec: PathSpec) -> Option<(PathSpec, str)> {
+    let count = spec.segments.len()
+    if count == 0 {
+        return .None
+    }
+    let name = spec.segments[count - 1].clone()
+    if name == ".." {
+        return .None
+    }
+    .Some((PathSpec {
+        drive: spec.drive,
+        absolute: spec.absolute,
+        segments: spec.segments[..count - 1].to_vec(),
+        trailing_sep: false,
+    }, name))
+}
+
+pub fn resolve(
+    mut fs: os.fs.volume.FileSystem,
+    drive: os.drivers.block.BlockDevice,
+    cwd: u64,
+    cwd_stack: [(str, u64)],
+    spec: PathSpec,
+) -> Result<Resolved, os.fs.error.FsError> needs { hw.Hw } {
+    let stack: Vec<(str, u64)> = if spec.absolute {
+        Vec.new()
+    } else {
+        cwd_stack.to_vec()
+    }
+    let dir: u64 = if spec.absolute {
+        fs.root()
+    } else {
+        cwd
+    }
+    for segment in spec.segments {
+        if segment == ".." {
+            match (try stack.pop()).ok() {
+                .Some((_, parent)) => { dir = parent }
+                .None => { dir = fs.root() }
+            }
+            continue
+        }
+        let entry = fs.lookup(drive, dir, segment)?
+        if !entry.is_dir {
+            return .Err(os.fs.error.FsError.DirNotFound)
+        }
+        stack.push((entry.name, dir))
+        dir = entry.node
+    }
+    .Ok(Resolved { dir, stack })
+}
+
+pub fn ensure_dir(
+    mut fs: os.fs.volume.FileSystem,
+    drive: os.drivers.block.BlockDevice,
+    cwd: u64,
+    cwd_stack: [(str, u64)],
+    spec: PathSpec,
+) -> Result<Resolved, os.fs.error.FsError> needs { hw.Hw } {
+    let stack: Vec<(str, u64)> = if spec.absolute {
+        Vec.new()
+    } else {
+        cwd_stack.to_vec()
+    }
+    let dir: u64 = if spec.absolute {
+        fs.root()
+    } else {
+        cwd
+    }
+    for segment in spec.segments {
+        if segment == ".." {
+            match (try stack.pop()).ok() {
+                .Some((_, parent)) => { dir = parent }
+                .None => { dir = fs.root() }
+            }
+            continue
+        }
+        match fs.lookup(drive, dir, segment) {
+            .Ok(entry) if entry.is_dir => {
+                stack.push((entry.name, dir))
+                dir = entry.node
+            }
+            .Ok(_) => return .Err(os.fs.error.FsError.Exists)
+            .Err(os.fs.error.FsError.NotFound) => {
+                let node = fs.create_dir(drive, dir, segment)?
+                stack.push((segment.clone(), dir))
+                dir = node
+            }
+            .Err(err) => return .Err(err)
+        }
+    }
+    .Ok(Resolved { dir, stack })
+}
+

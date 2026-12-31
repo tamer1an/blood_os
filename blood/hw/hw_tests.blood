@@ -6,6 +6,13 @@ test "a lock keeps its value between calls" {
         l.with({ mut v => v.push(2) })
         assert l.with({ mut v => v.len() }) == 2
         assert l.share().with({ mut v => v[1] }) == 2
+        {
+            let (lease, v) = l.lock()
+            defer l.unlock(move lease, move v)
+            v.push(3)
+            assert l.try_with({ mut _v => 0u64 }).is_none()
+        }
+        assert l.get().len() == 3
         l.set(Vec.new())
         assert l.with({ mut v => v.is_empty() })
     }
@@ -32,5 +39,12 @@ test "narrow atomics wrap at their own width" {
         let b = AtomicBool.new(false)
         assert !b.swap(true)
         assert b.load()
+    }
+}
+
+test "quiet returns the closure's value" {
+    provide { Hw } {
+        let r: u64 = quiet({ => 5 })
+        assert r == 5
     }
 }

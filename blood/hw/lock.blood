@@ -3,9 +3,20 @@ namespace hw
 
 priv const IF_FLAG: u64 = 1 << 9
 
+/// Runs `f` with interrupts off. Needed around any lock that an interrupt handler also takes:
+/// otherwise the handler could wait for the code it interrupted.
+pub fn quiet<R>(f: || -> R) -> R needs { Hw } {
+    let on = Hw.rflags() & IF_FLAG != 0
+    Hw.cli()
+    let r = f()
+    if on {
+        Hw.sti()
+    }
+    r
+}
+
 /// A value behind a spin lock. The slot holds a `std.hot` handle, so access is type-checked and
-/// exclusive. Interrupts stay off while it is held: a handler that needed the same lock on the same
-/// CPU would never return.
+/// exclusive. Taking the same lock twice on one CPU never returns.
 pub struct Lock<T> {
     pub slot: u64
     pub key: std.hot.BoxKey<T>
@@ -41,25 +52,15 @@ pub fn Lock.is_set<T>(l: Lock<T>) -> bool needs { Hw } {
 }
 
 pub fn Lock.with<T: std.Portable + std.Storable, R>(l: Lock<T>, f: |mut T| -> R from { f }) -> R needs { Hw } {
-    let on = Hw.rflags() & IF_FLAG != 0
     loop {
-        Hw.cli()
         match std.hot.try_box_lease<T>(Hw.slot_get(l.slot), l.key) {
             .Claimed(pair) => {
                 let (lease, v) = move pair
                 let r = f(mut v)
                 std.hot.box_restore<T>(lease, v)
-                if on {
-                    Hw.sti()
-                }
                 return r
             }
-            .Busy => {
-                if on {
-                    Hw.sti()
-                }
-                Hw.pause()
-            }
+            .Busy => Hw.pause()
             .Invalid => assert false
         }
     }
@@ -67,22 +68,52 @@ pub fn Lock.with<T: std.Portable + std.Storable, R>(l: Lock<T>, f: |mut T| -> R 
 
 /// `.None` when somebody else holds the lock.
 pub fn Lock.try_with<T: std.Portable + std.Storable, R>(l: Lock<T>, f: |mut T| -> R from { f }) -> Option<R> needs { Hw } {
-    let on = Hw.rflags() & IF_FLAG != 0
-    Hw.cli()
-    let out: Option<R> = .None
     match std.hot.try_box_lease<T>(Hw.slot_get(l.slot), l.key) {
         .Claimed(pair) => {
             let (lease, v) = move pair
-            out = .Some(f(mut v))
+            let r = f(mut v)
             std.hot.box_restore<T>(lease, v)
+            .Some(r)
         }
-        .Busy => {}
-        .Invalid => assert false
+        .Busy => .None
+        .Invalid => {
+            assert false
+            .None
+        }
     }
-    if on {
-        Hw.sti()
-    }
+}
+
+pub fn Lock.get<T: std.Portable + std.Storable + std.Clone>(l: Lock<T>) -> T needs { Hw } {
+    let (lease, v) = l.lock()
+    let out = v.clone()
+    l.unlock(lease, v)
     out
+}
+
+/// Takes the value out for a longer stretch. The lease is linear, so the compiler insists on
+/// `defer l.unlock(move lease, move v)` or an equivalent on every path.
+pub fn Lock.lock<T: std.Portable + std.Storable>(l: Lock<T>) -> (std.hot.BoxLease<T>, T) needs { Hw } {
+    loop {
+        if l.try_lock() is .Some(held) {
+            return held
+        }
+        Hw.pause()
+    }
+}
+
+pub fn Lock.try_lock<T: std.Portable + std.Storable>(l: Lock<T>) -> Option<(std.hot.BoxLease<T>, T)> needs { Hw } {
+    match std.hot.try_box_lease<T>(Hw.slot_get(l.slot), l.key) {
+        .Claimed(pair) => .Some(pair)
+        .Busy => .None
+        .Invalid => {
+            assert false
+            .None
+        }
+    }
+}
+
+pub fn Lock.unlock<T: std.Portable + std.Storable>(_l: Lock<T>, move lease: std.hot.BoxLease<T>, move v: T) {
+    std.hot.box_restore<T>(lease, v)
 }
 
 /// Consecutive locks of one type, one per CPU or process.

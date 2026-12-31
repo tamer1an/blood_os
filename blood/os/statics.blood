@@ -1,0 +1,10 @@
+/// First values for every lock and for atomics that do not start at zero.
+namespace os.statics
+
+pub fn init() needs { hw.Hw } {
+    os.drivers.usb.events.EVENTS.set(Vec.new())
+    os.utils.bootlog.LOG.set(os.utils.bootlog.BootLog { ring: Vec.new() })
+    os.utils.bootlog.REPORT.set(Vec.new())
+    os.utils.cmos.CLOCK.store(std.u32.MAX)
+    os.utils.events.EVENTS.set(Vec.new())
+}

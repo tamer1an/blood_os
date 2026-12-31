@@ -1,0 +1,1090 @@
+namespace os.fs.vfs
+
+priv const RECOVERY_MARKER: str = "MINDOS.RCV"
+
+priv const PROBE_BUDGET_MS: u64 = 2000
+
+priv const PROBE_RETRY_MS: u64 = 9000
+
+priv const MOUNT_BUDGET_MS: u64 = 6000
+
+priv const BOOT_OPEN_BUDGET_MS: u64 = 5000
+
+priv const PROBE_ACCESS_LIMIT: u32 = 512
+
+priv const MOUNT_ACCESS_LIMIT: u32 = 8192
+
+priv const BOOT_ACCESS_LIMIT: u32 = 512
+
+@derive(Copy, Eq)
+pub enum ProbeState {
+    Unknown
+    Ready
+    Stalled
+}
+
+impl std.Default for ProbeState {
+    fn default() -> ProbeState { .Unknown }
+}
+
+@derive(Default)
+pub struct DriveProbe {
+    pub parts: Vec<os.fs.partition.PartitionInfo>
+    pub labels: Vec<Option<str>>
+    pub state: ProbeState
+}
+
+pub fn DriveProbe.known(this: DriveProbe) -> bool {
+    this.state != ProbeState.Unknown
+}
+
+pub fn DriveProbe.stalled(this: DriveProbe) -> bool {
+    this.state == ProbeState.Stalled
+}
+
+
+pub struct DriveInfo {
+    pub id: u8
+    pub model: str
+    pub size_mb: u32
+    pub active: bool
+    pub mounted: Option<u32>
+    pub parts: Vec<os.fs.partition.PartitionInfo>
+    pub labels: Vec<Option<str>>
+    pub stalled: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct BootVolume {
+    pub start_lba: u32
+    pub sectors: u32
+    pub signature: [u8; 16]
+    pub is_gpt: bool
+}
+
+pub struct Mount {
+    pub drive_idx: u64
+    pub part: os.fs.partition.PartitionInfo
+    pub fs: os.fs.volume.FileSystem
+    pub writable: bool
+}
+
+pub struct OpenFile {
+    pub reader: os.fs.volume.FileReader
+    pub drive: os.drivers.block.BlockDevice
+}
+
+pub fn OpenFile.size(this: OpenFile) -> u64 {
+    this.reader.size()
+}
+
+
+pub struct OpenStream {
+    pub drive: os.drivers.block.BlockDevice
+    pub writer: os.fs.volume.FileWriter
+    pub finished: bool
+}
+
+pub fn OpenStream.write(mut this: OpenStream, data: [u8]) -> Result<u64, os.fs.error.FsError> needs { hw.Hw } {
+    this.writer.write(this.drive, data)
+}
+
+pub fn OpenStream.reserve(mut this: OpenStream, size: u64) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    this.writer.reserve(this.drive, size)
+}
+
+pub fn OpenStream.finish(mut this: OpenStream) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    if this.finished {
+        return .Ok(())
+    }
+    this.finished = true
+    this.writer.finish(this.drive)
+}
+
+
+// From the Rust `Drop` impl.
+pub fn OpenStream.drop(mut this: OpenStream) needs { hw.Hw } {
+    let _ = this.finish()
+}
+
+
+pub struct VfsState {
+    pub drives: Vec<os.drivers.block.BlockDevice>
+    pub probes: Vec<DriveProbe>
+    pub boot_volume: Option<BootVolume>
+    pub boot_drive_id: Option<u8>
+    pub mounts: Vec<Mount>
+    pub cwd: os.fs.context.FsContext
+}
+
+/// A handle on the kernel's one file service; copies reach the same state.
+pub struct VfsManager {
+    pub state: hw.Lock<VfsState>
+}
+
+pub const STATE: hw.Lock<VfsState> = hw.Lock<VfsState> { slot: 52, key: std.hot.box_key<VfsState>() }
+
+priv fn VfsManager.with_state(move state: VfsState) -> VfsManager needs { hw.Hw } {
+    STATE.set(state)
+    VfsManager { state: STATE.share() }
+}
+
+/// `.None` until `VfsManager.init` has run.
+pub fn shared() -> Option<VfsManager> needs { hw.Hw } {
+    if STATE.is_set() {
+        .Some(VfsManager { state: STATE.share() })
+    } else {
+        .None
+    }
+}
+
+pub fn VfsManager.init(boot_volume: Option<BootVolume>, progress: () -> ()) -> VfsManager needs { hw.Hw } {
+    let drives = os.drivers.block.detect_devices(progress)
+    progress()
+    let resolved = VfsManager.resolve_boot_drive(drives, boot_volume, progress)
+    let slots = drives.len()
+    let state = VfsState {
+        drives,
+        probes: [DriveProbe.default() for x2 in 0..slots],
+        boot_volume,
+        boot_drive_id: rs.map_or(resolved, Option<u8>.None, { found => .Some(found.0) }),
+        mounts: Vec.new(),
+        cwd: os.fs.context.FsContext.default(),
+    }
+    if resolved is .Some((id, fs)) {
+        if rs.position(state.drives, { drive => drive.id == id }) is .Some(index) {
+            let drive = state.drives[index]
+            let probe = probe_device(drive, PROBE_BUDGET_MS, progress)
+            let part = boot_partition(drive, probe.parts, fs)
+            let root = os.fs.fat.fs.root(fs)
+            if index < state.probes.len() {
+                state.probes[index] = probe
+            }
+            state.mounts.push(Mount { drive_idx: index, part, fs: .Fat(fs), writable: true })
+            state.cwd = os.fs.context.FsContext.new(os.fs.context.MountKey { drive: id, start_lba: part.start_lba, number: part.number }, root, Vec.new())
+            os.utils.bootlog.log("VFS: drive ${id} mounted from boot scan\n")
+            return VfsManager.with_state(state)
+        }
+    }
+    if !state.drives.is_empty() {
+        let prefer = state.cwd.mount()
+        let _ = state.mount_drive(0, prefer)
+    }
+    VfsManager.with_state(state)
+}
+
+pub fn VfsManager.resolve_boot_drive(
+    drives: [os.drivers.block.BlockDevice],
+    volume: Option<BootVolume>,
+    progress: () -> (),
+) -> Option<(u8, os.fs.fat.FatFs)> needs { hw.Hw } {
+    let by_volume: Option<(u8, os.fs.fat.FatFs)> = .None
+    let by_marker: Option<(u8, os.fs.fat.FatFs)> = .None
+    for drive in drives {
+        let id = drive.id
+        os.utils.bootlog.log("VFS: checking drive ${id} (${drive.model})\n")
+        progress()
+        let started = os.utils.timer.uptime_ms()
+        let budget = drive.limited(BOOT_OPEN_BUDGET_MS, BOOT_ACCESS_LIMIT)
+        let fs: os.fs.fat.FatFs = match os.fs.fat.FatFs.open(budget) {
+            .Ok(fs) => fs
+            .Err(error) => {
+                os.utils.bootlog.log("VFS: drive ${id}: no FAT after ${os.utils.timer.uptime_ms().wrapping_sub(started)} ms (${error})\n")
+                progress()
+                continue
+            }
+        }
+        let open_ms = os.utils.timer.uptime_ms().wrapping_sub(started)
+        let started = os.utils.timer.uptime_ms()
+        let has_marker: bool = fs.list_directory(drive, 0).map({ move entries => rs.any(entries, { file => os.fs.name.name_matches(file.name, "MINDOS.ID") }) }).unwrap_or(false)
+        let matches_volume: bool = volume.map({ move volume => os.fs.fat.FatFs.volume_matches(drive, volume) }).unwrap_or(false)
+        let t1 = if has_marker {
+            "yes"
+        } else {
+            "no"
+        }
+        let t2 = if matches_volume {
+            "yes"
+        } else {
+            "no"
+        }
+        os.utils.bootlog.log("VFS: drive ${id}: FAT open ${open_ms} ms, scan ${os.utils.timer.uptime_ms().wrapping_sub(started)} ms, marker=${t1} volume=${t2}\n")
+        progress()
+        if matches_volume && has_marker {
+            return .Some((id, fs))
+        }
+        if matches_volume && by_volume.is_none() {
+            by_volume = .Some((id, fs.clone()))
+        }
+        if has_marker && by_marker.is_none() {
+            by_marker = .Some((id, fs))
+        }
+    }
+    rs.or(by_volume, move by_marker)
+}
+
+pub fn VfsManager.drives(this: VfsManager) -> Vec<os.drivers.block.BlockDevice> needs { hw.Hw } {
+    this.state.with({ mut g => g.drives.clone() })
+}
+
+pub fn VfsManager.online_ids(this: VfsManager) -> Vec<u8> needs { hw.Hw } {
+    this.state.with({ mut g => [x1.id for x1 in g.drives if (x1).is_online()] })
+}
+
+pub fn VfsManager.boot_drive_id(this: VfsManager) -> Option<u8> needs { hw.Hw } {
+    this.state.with({ mut g => g.boot_drive_id })
+}
+
+pub fn VfsManager.boot_context(this: VfsManager) -> Option<os.fs.context.FsContext> needs { hw.Hw } {
+    let (state_lease, state) = this.state.lock()
+    defer this.state.unlock(move state_lease, move state)
+    let id = state.boot_drive_id?
+    let index = rs.position(state.mounts, { mount => rs.some_and(rs.at(state.drives, mount.drive_idx), { drive => drive.id == id }) })?
+    state.mount_context(index)
+}
+
+pub fn VfsManager.drive_info(this: VfsManager, context: os.fs.context.FsContext) -> Vec<DriveInfo> needs { hw.Hw } {
+    let (devices, current) = {
+        let (state_lease, state) = this.state.lock()
+        defer this.state.unlock(move state_lease, move state)
+        let devices = [((i1), state.drives[i1].clone()) for i1 in 0..state.drives.len() if state.drives[i1].is_online()]
+        (devices, context.mount().drive)
+    }
+    for (index, device) in devices {
+        this.ensure_probe(index, device, PROBE_BUDGET_MS, false)
+    }
+    let (state_lease, state) = this.state.lock()
+    defer this.state.unlock(move state_lease, move state)
+    let list: Vec<DriveInfo> = Vec.with_capacity(devices.len())
+    for (index, device) in devices {
+        let .Some(probe) = rs.at(state.probes, index) else {
+            continue
+        }
+        list.push(DriveInfo {
+            id: device.id,
+            model: device.model.clone(),
+            size_mb: device.size_mb(),
+            active: device.id == current,
+            mounted: state.mounted_partition(device.id, context.mount()).map({ move part => part.number }),
+            parts: probe.parts.clone(),
+            labels: probe.labels.clone(),
+            stalled: probe.stalled(),
+        })
+    }
+    list
+}
+
+pub fn VfsManager.ensure_probe(
+    this: VfsManager,
+    index: u64,
+    device: os.drivers.block.BlockDevice,
+    budget_ms: u64,
+    retry_stalled: bool,
+) needs { hw.Hw } {
+    {
+        let (state_lease, state) = this.state.lock()
+        defer this.state.unlock(move state_lease, move state)
+        let known = rs.some_and(rs.at(state.probes, index), { x => DriveProbe.known(x) })
+        let stalled = rs.some_and(rs.at(state.probes, index), { x => DriveProbe.stalled(x) })
+        if known && !(retry_stalled && stalled) {
+            return
+        }
+    }
+    let probe = probe_device(device, budget_ms, { => {} })
+    let (state_lease, state) = this.state.lock()
+    defer this.state.unlock(move state_lease, move state)
+    if (!rs.some_and(rs.at(state.drives, index), { current => current.same(device) })) {
+        return
+    }
+    if index < state.probes.len() {
+        state.probes[index] = probe
+    }
+}
+
+pub fn VfsManager.probe_by_id(this: VfsManager, drive_id: u8, budget_ms: u64, retry_stalled: bool) needs { hw.Hw } {
+    let entry: Option<(u64, os.drivers.block.BlockDevice)> = this.state.with({ mut g =>
+        rs.map_or(rs.position(g.drives, { drive => drive.id == drive_id }), Option<(u64, os.drivers.block.BlockDevice)>.None, { index => .Some((index, g.drives[index].clone())) })
+    })
+    if entry is .Some((index, device)) {
+        this.ensure_probe(index, device, budget_ms, retry_stalled)
+    }
+}
+
+pub fn VfsManager.rescan_usb(this: VfsManager) needs { hw.Hw } {
+    let fixed: u64 = this.state.with({ mut g => [x1.id for x1 in g.drives if !x1.is_removable()].len() })
+    let base = fixed.to_u8()
+    let devices = os.drivers.block.detect_removable(base)
+    this.state.with({ mut state =>
+        let added: u64 = 0
+        for device in devices {
+            match rs.position(state.drives, { drive => drive.id == device.id }) {
+                .Some(index) => {
+                    state.drives[index] = device.clone()
+                    if index < state.probes.len() {
+                        state.probes[index] = DriveProbe.default()
+                    }
+                }
+                .None => {
+                    state.drives.push(device.clone())
+                    state.probes.push(DriveProbe.default())
+                    added += 1
+                }
+            }
+        }
+        let rebound = state.rebind_boot_drive()
+        state.rebind_current()
+        os.utils.bootlog.log("VFS: USB rescan, ${state.drives.len()} drive(s), ${added} new\n")
+        os.drivers.usb.events.record_vfs(state.drives.len(), added, rebound)
+    })
+}
+
+pub fn VfsManager.current_context(this: VfsManager) -> os.fs.context.FsContext needs { hw.Hw } {
+    this.state.with({ mut g => g.cwd.clone() })
+}
+
+pub fn VfsManager.set_current_context(this: VfsManager, context: os.fs.context.FsContext) needs { hw.Hw } {
+    this.state.with({ mut g => { g.cwd = context.clone() } })
+}
+
+pub fn VfsManager.current_drive(this: VfsManager) -> Option<os.drivers.block.BlockDevice> needs { hw.Hw } {
+    this.state.with({ mut g => g.current_drive() })
+}
+
+pub fn VfsManager.partition_of(this: VfsManager, context: os.fs.context.FsContext) -> Option<os.fs.partition.PartitionInfo> needs { hw.Hw } {
+    this.state.with({ mut g => g.partition_of(context.mount()) })
+}
+
+pub fn VfsManager.mount_partition_in(this: VfsManager, context: os.fs.context.FsContext, drive_id: u8, number: u32) -> Result<os.fs.context.FsContext, os.fs.error.FsError> needs { hw.Hw } {
+    this.probe_by_id(drive_id, PROBE_RETRY_MS, true)
+    this.state.with({ mut g => g.mount_partition_key(drive_id, number, context) })
+}
+
+pub fn VfsManager.set_writable(this: VfsManager, drive_id: u8, writable: bool) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    this.state.with({ mut g => g.set_writable(drive_id, writable) })
+}
+
+pub fn VfsManager.switch_drive(this: VfsManager, drive_id: u8) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    this.probe_by_id(drive_id, PROBE_RETRY_MS, true)
+    let (state_lease, state) = this.state.lock()
+    defer this.state.unlock(move state_lease, move state)
+    let prefer = state.cwd.mount()
+    let next = state.switch_drive_key(drive_id, prefer)?
+    state.cwd = next
+    .Ok(())
+}
+
+pub fn VfsManager.switch_drive_in(this: VfsManager, context: os.fs.context.FsContext, drive_id: u8) -> Result<os.fs.context.FsContext, os.fs.error.FsError> needs { hw.Hw } {
+    this.probe_by_id(drive_id, PROBE_RETRY_MS, true)
+    this.state.with({ mut g => g.switch_drive_key(drive_id, context.mount()) })
+}
+
+pub fn VfsManager.current_path(this: VfsManager) -> str needs { hw.Hw } {
+    this.state.with({ mut g => g.cwd.display() })
+}
+
+pub fn VfsManager.list_dir_at(this: VfsManager, target: str) -> Result<(str, Vec<os.fs.entry.FsEntry>), os.fs.error.FsError> needs { hw.Hw } {
+    let (state_lease, state) = this.state.lock()
+    defer this.state.unlock(move state_lease, move state)
+    let context = state.cwd.clone()
+    state.list_dir_at(context, target)
+}
+
+pub fn VfsManager.list_dir_in(this: VfsManager, context: os.fs.context.FsContext, target: str) -> Result<(str, Vec<os.fs.entry.FsEntry>), os.fs.error.FsError> needs { hw.Hw } {
+    this.state.with({ mut g => g.list_dir_at(context, target) })
+}
+
+pub fn VfsManager.change_dir(this: VfsManager, target: str) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    let (state_lease, state) = this.state.lock()
+    defer this.state.unlock(move state_lease, move state)
+    let context = state.cwd.clone()
+    let next = state.change_dir_at(context, target)?
+    state.cwd = next
+    .Ok(())
+}
+
+pub fn VfsManager.change_dir_in(this: VfsManager, context: os.fs.context.FsContext, target: str) -> Result<os.fs.context.FsContext, os.fs.error.FsError> needs { hw.Hw } {
+    this.state.with({ mut g => g.change_dir_at(context, target) })
+}
+
+pub fn VfsManager.open_file(this: VfsManager, target: str) -> Result<os.fs.volume.FileReader, os.fs.error.FsError> needs { hw.Hw } {
+    let handle = this.open_handle(target)?
+    .Ok(handle.reader)
+}
+
+pub fn VfsManager.open_handle(this: VfsManager, target: str) -> Result<OpenFile, os.fs.error.FsError> needs { hw.Hw } {
+    let (state_lease, state) = this.state.lock()
+    defer this.state.unlock(move state_lease, move state)
+    let context = state.cwd.clone()
+    state.open_handle(context, target).map({ move p1 =>
+        let (_, handle) = p1
+        handle
+    })
+}
+
+pub fn VfsManager.open_handle_in(this: VfsManager, context: os.fs.context.FsContext, target: str) -> Result<(os.fs.context.FileTarget, OpenFile), os.fs.error.FsError> needs { hw.Hw } {
+    this.state.with({ mut g => g.open_handle(context, target) })
+}
+
+pub fn VfsManager.open_with_drive(this: VfsManager, target: str) -> Result<(os.fs.volume.FileReader, os.drivers.block.BlockDevice), os.fs.error.FsError> needs { hw.Hw } {
+    let handle = this.open_handle(target)?
+    .Ok((handle.reader, handle.drive))
+}
+
+pub fn VfsManager.open_with_drive_in(this: VfsManager, context: os.fs.context.FsContext, target: str) -> Result<(os.fs.volume.FileReader, os.drivers.block.BlockDevice), os.fs.error.FsError> needs { hw.Hw } {
+    let handle = this.open_handle_in(context, target)?.1
+    .Ok((handle.reader, handle.drive))
+}
+
+pub fn VfsManager.read_handle(this: VfsManager, mut handle: OpenFile, mut buf_: [u8]) -> Result<u64, os.fs.error.FsError> needs { hw.Hw } {
+    handle.reader.read(handle.drive, mut buf_)
+}
+
+pub fn VfsManager.read_handle_at(this: VfsManager, mut handle: OpenFile, offset: u64, mut buf_: [u8]) -> Result<u64, os.fs.error.FsError> needs { hw.Hw } {
+    handle.reader.read_at(handle.drive, offset, mut buf_)
+}
+
+pub fn VfsManager.read_file_in(this: VfsManager, context: os.fs.context.FsContext, target: str, limit: u64) -> Result<(os.fs.context.FileTarget, Vec<u8>), os.fs.error.FsError> needs { hw.Hw } {
+    let (target, handle) = this.open_handle_in(context, target)?
+    let data: Vec<u8> = Vec.new()
+    let chunk: [u8; 4096] = [0u8; 4096]
+    loop {
+        let count = this.read_handle(mut handle, mut chunk)?
+        if count == 0 {
+            break
+        }
+        if data.len() + count > limit {
+            return .Err(os.fs.error.FsError.BufferTooSmall)
+        }
+        rs.try_reserve(mut data, count).map_err({ move _ => os.fs.error.FsError.NoSpace })?
+        data.push_bytes(chunk[..count])
+    }
+    .Ok((target, data))
+}
+
+pub fn VfsManager.create_target_in(this: VfsManager, context: os.fs.context.FsContext, target: str) -> Result<os.fs.context.FileTarget, os.fs.error.FsError> needs { hw.Hw } {
+    this.state.with({ mut g => g.create_target_at(context, target) })
+}
+
+pub fn VfsManager.write_target(this: VfsManager, target: os.fs.context.FileTarget, data: [u8]) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    this.state.with({ mut g => g.write_target(target, data) })
+}
+
+pub fn VfsManager.create_stream(this: VfsManager, target: os.fs.context.FileTarget) -> Result<OpenStream, os.fs.error.FsError> needs { hw.Hw } {
+    this.state.with({ mut g => g.create_stream(target) })
+}
+
+pub fn VfsManager.write_file(this: VfsManager, target: str, data: [u8]) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    let (state_lease, state) = this.state.lock()
+    defer this.state.unlock(move state_lease, move state)
+    let context = state.cwd.clone()
+    state.write_file(context, target, data)
+}
+
+pub fn VfsManager.write_file_in(this: VfsManager, context: os.fs.context.FsContext, target: str, data: [u8]) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    this.state.with({ mut g => g.write_file(context, target, data) })
+}
+
+pub fn VfsManager.delete_file(this: VfsManager, target: str) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    let (state_lease, state) = this.state.lock()
+    defer this.state.unlock(move state_lease, move state)
+    let context = state.cwd.clone()
+    state.delete_file(context, target)
+}
+
+pub fn VfsManager.delete_file_in(this: VfsManager, context: os.fs.context.FsContext, target: str) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    this.state.with({ mut g => g.delete_file(context, target) })
+}
+
+pub fn VfsManager.delete_dir(this: VfsManager, target: str) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    let (state_lease, state) = this.state.lock()
+    defer this.state.unlock(move state_lease, move state)
+    let context = state.cwd.clone()
+    state.delete_dir(context, target)
+}
+
+pub fn VfsManager.delete_dir_in(this: VfsManager, context: os.fs.context.FsContext, target: str) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    this.state.with({ mut g => g.delete_dir(context, target) })
+}
+
+pub fn VfsManager.create_dir(this: VfsManager, target: str) -> Result<str, os.fs.error.FsError> needs { hw.Hw } {
+    let (state_lease, state) = this.state.lock()
+    defer this.state.unlock(move state_lease, move state)
+    let context = state.cwd.clone()
+    state.create_dir(context, target)
+}
+
+pub fn VfsManager.create_dir_in(this: VfsManager, context: os.fs.context.FsContext, target: str) -> Result<str, os.fs.error.FsError> needs { hw.Hw } {
+    this.state.with({ mut g => g.create_dir(context, target) })
+}
+
+pub fn VfsManager.write_recovery_marker(this: VfsManager) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    let drive = this.state.with({ mut g => g.boot_device().ok_or(os.fs.error.FsError.NoBootVolume) })?
+    if !drive.is_online() {
+        return .Err(os.fs.error.FsError.DriveOffline)
+    }
+    let fs = os.fs.fat.FatFs.open(drive)?
+    fs.write_file(drive, 0, RECOVERY_MARKER, b"1")
+}
+
+pub fn VfsManager.take_recovery_marker(this: VfsManager) -> bool needs { hw.Hw } {
+    let .Some(drive) = this.state.with({ mut g => g.boot_device() }) else {
+        return false
+    }
+    if !drive.is_online() {
+        return false
+    }
+    let .Ok(fs) = os.fs.fat.FatFs.open(drive) else {
+        return false
+    }
+    let .Ok(entry) = os.fs.fat.fs.lookup(mut fs, drive, os.fs.fat.fs.root(fs), RECOVERY_MARKER) else {
+        return false
+    }
+    let .Ok(reader) = os.fs.fat.fs.open(mut fs, drive, entry) else {
+        return false
+    }
+    let marker: [u8; 1] = [0u8; 1]
+    let _ = reader.read(drive, mut marker)
+    let _ = fs.delete_file(drive, 0, RECOVERY_MARKER)
+    true
+}
+
+pub fn VfsManager.write_boot_log(this: VfsManager, data: [u8]) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    let (drive, boot_volume) = {
+        let (state_lease, state) = this.state.lock()
+        defer this.state.unlock(move state_lease, move state)
+        (state.boot_device(), state.boot_volume)
+    }
+    let drive = drive.ok_or(os.fs.error.FsError.NoBootVolume)?
+    if !drive.is_online() {
+        return .Err(os.fs.error.FsError.DriveOffline)
+    }
+    let fs = os.fs.fat.FatFs.open(drive)?
+    let tail: str = match boot_volume {
+        .Some(volume) => "BOOT: boot volume: LBA ${volume.start_lba}, sectors ${volume.sectors}, gpt ${rs.bool_u8(volume.is_gpt)}\nBOOT: log written to boot volume, drive ${std.text.from_scalar(('A' + drive.id % 26).to_u32())} at LBA ${volume.start_lba}\n"
+        .None => "BOOT: boot volume identity unavailable\nBOOT: log written to boot volume, drive ${std.text.from_scalar(('A' + drive.id % 26).to_u32())}\n"
+    }
+    let payload: Vec<u8> = Vec.with_capacity(data.len() + tail.len())
+    payload.push_bytes(data)
+    payload.push_bytes(tail)
+    let started = os.utils.timer.uptime_ms()
+    fs.write_file(drive, 0, "BOOT.LOG", payload)?
+    os.utils.bootlog.log("BOOT: log saved in ${os.utils.timer.uptime_ms().wrapping_sub(started)} ms\n")
+    os.utils.bootlog.log(tail)
+    .Ok(())
+}
+
+pub fn VfsManager.read_next(this: VfsManager, mut reader: os.fs.volume.FileReader, mut buf_: [u8]) -> Result<u64, os.fs.error.FsError> needs { hw.Hw } {
+    let drive = this.current_drive().ok_or(os.fs.error.FsError.NoDrive)?
+    if !drive.is_online() {
+        return .Err(os.fs.error.FsError.DriveOffline)
+    }
+    reader.read(drive, mut buf_)
+}
+
+
+pub fn VfsState.mount_key(this: VfsState, index: u64) -> Option<os.fs.context.MountKey> {
+    let mount: view Mount = rs.at(this.mounts, index)?
+    let drive = rs.at(this.drives, mount.drive_idx)?
+    .Some(os.fs.context.MountKey { drive: drive.id, start_lba: mount.part.start_lba, number: mount.part.number })
+}
+
+pub fn VfsState.mount_index(this: VfsState, key: os.fs.context.MountKey) -> Option<u64> {
+    rs.find([x1 for x1 in 0..this.mounts.len()], { index => this.mount_key(index) == .Some(key) })
+}
+
+pub fn VfsState.mount_context(this: VfsState, index: u64) -> Option<os.fs.context.FsContext> {
+    let key = this.mount_key(index)?
+    let mount: view Mount = rs.at(this.mounts, index)?
+    .Some(os.fs.context.FsContext.new(key, mount.fs.root(), Vec.new()))
+}
+
+pub fn VfsState.current_drive(this: VfsState) -> Option<os.drivers.block.BlockDevice> {
+    let mount: view Mount = rs.at(this.mounts, this.mount_index(this.cwd.mount())?)?
+    rs.at(this.drives, mount.drive_idx)
+}
+
+pub fn VfsState.boot_device(this: VfsState) -> Option<os.drivers.block.BlockDevice> {
+    let id = this.boot_drive_id?
+    rs.find(this.drives, { drive => drive.id == id })
+}
+
+pub fn VfsState.partition_of(this: VfsState, key: os.fs.context.MountKey) -> Option<os.fs.partition.PartitionInfo> {
+    let index = this.mount_index(key)?
+    rs.at(this.mounts, index).map({ move mount => mount.part })
+}
+
+pub fn VfsState.mounted_partition(this: VfsState, drive_id: u8, prefer: os.fs.context.MountKey) -> Option<os.fs.partition.PartitionInfo> {
+    let index = rs.position(this.drives, { drive => drive.id == drive_id })?
+    let position = this.preferred_mount(index, prefer)?
+    rs.at(this.mounts, position).map({ move mount => mount.part })
+}
+
+pub fn VfsState.boot_drive_online(this: VfsState) -> bool needs { hw.Hw } {
+    rs.some_and(this.boot_drive_id.and_then({ move id => rs.find(this.drives, { drive => drive.id == id }) }), { drive => drive.is_online() })
+}
+
+pub fn VfsState.rebind_boot_drive(mut this: VfsState) -> Option<u8> needs { hw.Hw } {
+    if this.boot_drive_online() {
+        return .None
+    }
+    let previous = this.boot_drive_id
+    let (id, fs) = VfsManager.resolve_boot_drive(this.drives, this.boot_volume, { => {} })?
+    let index = rs.position(this.drives, { drive => drive.id == id })?
+    let parts = rs.or_default(rs.at(this.probes, index).map({ move probe => probe.parts.clone() }))
+    let drive = rs.at(this.drives, index)?
+    let part = boot_partition(drive, parts, fs)
+    this.boot_drive_id = .Some(id)
+    this.mounts.retain({ mount => mount.drive_idx != index })
+    this.mounts.push(Mount { drive_idx: index, part, fs: .Fat(fs), writable: true })
+    this.cwd = rs.or_default(this.mount_context(this.mounts.len() - 1))
+    os.utils.bootlog.log("VFS: boot volume rebound ${std.text.from_scalar(('A' + previous.unwrap_or(0) % 26).to_u32())} -> ${std.text.from_scalar(('A' + id % 26).to_u32())}\n")
+    .Some(id)
+}
+
+pub fn VfsState.rebind_current(mut this: VfsState) needs { hw.Hw } {
+    let .Some(index) = this.mount_index(this.cwd.mount()) else {
+        return
+    }
+    let .Some(drive_idx) = rs.at(this.mounts, index).map({ move mount => mount.drive_idx }) else {
+        return
+    }
+    if (rs.some_and(rs.at(this.drives, drive_idx), { drive => drive.is_online() })) {
+        return
+    }
+    let prefer = this.cwd.mount()
+    if this.mount_drive(drive_idx, prefer).is_ok() {
+        os.utils.bootlog.log("VFS: current drive rebound after rescan\n")
+    }
+}
+
+pub fn VfsState.preferred_mount(this: VfsState, drive_idx: u64, prefer: os.fs.context.MountKey) -> Option<u64> {
+    if this.mount_index(prefer) is .Some(index) {
+        if (rs.some_and(rs.at(this.mounts, index), { mount => mount.drive_idx == drive_idx })) {
+            return .Some(index)
+        }
+    }
+    rs.rposition(this.mounts, { mount => mount.drive_idx == drive_idx })
+}
+
+pub fn VfsState.drive_index(this: VfsState, drive_id: u8) -> Result<u64, os.fs.error.FsError> {
+    rs.position(this.drives, { drive => drive.id == drive_id }).ok_or(os.fs.error.FsError.DriveNotFound)
+}
+
+pub fn VfsState.load_mount(mut this: VfsState, drive_idx: u64, part: os.fs.partition.PartitionInfo) -> Result<u64, os.fs.error.FsError> needs { hw.Hw } {
+    if rs.position(this.mounts, { mount => mount.drive_idx == drive_idx && mount.part.number == part.number }) is .Some(position) {
+        return .Ok(position)
+    }
+    let drive = rs.at(this.drives, drive_idx).ok_or(os.fs.error.FsError.DriveNotFound)?
+    let id = drive.id
+    let started = os.utils.timer.uptime_ms()
+    let fs = {
+        let budget = drive.limited(MOUNT_BUDGET_MS, MOUNT_ACCESS_LIMIT)
+        open_partition(budget, part)?
+    }
+    let elapsed = os.utils.timer.uptime_ms().wrapping_sub(started)
+    let kind = fs.kind().label()
+    let writable = fs.is_writable() && part.kind != os.fs.partition.PartitionKind.Esp
+    os.utils.bootlog.log("VFS: drive ${id} mounted ${kind}, partition ${part.number} at LBA ${part.start_lba} in ${elapsed} ms\n")
+    this.mounts.push(Mount { drive_idx, part, fs, writable })
+    .Ok(this.mounts.len() - 1)
+}
+
+pub fn VfsState.ensure_mount(mut this: VfsState, drive_idx: u64, prefer: os.fs.context.MountKey) -> Result<u64, os.fs.error.FsError> needs { hw.Hw } {
+    if this.preferred_mount(drive_idx, prefer) is .Some(position) {
+        return .Ok(position)
+    }
+    this.mount_default(drive_idx)
+}
+
+pub fn VfsState.partitions_of(mut this: VfsState, drive_idx: u64) -> Result<Vec<os.fs.partition.PartitionInfo>, os.fs.error.FsError> needs { hw.Hw } {
+    if rs.at(this.probes, drive_idx) is .Some(probe) {
+        if probe.stalled() {
+            return .Err(os.fs.error.FsError.Timeout)
+        }
+        if probe.known() {
+            return .Ok(probe.parts.clone())
+        }
+    }
+    let probe: DriveProbe = {
+        let drive = rs.at(this.drives, drive_idx).ok_or(os.fs.error.FsError.DriveNotFound)?
+        probe_device(drive, PROBE_BUDGET_MS, { => {} })
+    }
+    let parts = probe.parts.clone()
+    let stalled = probe.stalled()
+    if drive_idx < this.probes.len() {
+        this.probes[drive_idx] = probe
+    }
+    if stalled {
+        .Err(os.fs.error.FsError.Timeout)
+    } else {
+        .Ok(parts)
+    }
+}
+
+pub fn VfsState.mount_default(mut this: VfsState, drive_idx: u64) -> Result<u64, os.fs.error.FsError> needs { hw.Hw } {
+    let drive = rs.at(this.drives, drive_idx).ok_or(os.fs.error.FsError.DriveNotFound)?
+    if !drive.is_online() {
+        return .Err(os.fs.error.FsError.DriveOffline)
+    }
+    let parts = this.partitions_of(drive_idx)?
+    let part: os.fs.partition.PartitionInfo = os.fs.partition.choose_default(parts).ok_or(os.fs.error.FsError.UnsupportedFs)?
+    this.load_mount(drive_idx, part)
+}
+
+pub fn VfsState.mount_drive(mut this: VfsState, idx: u64, prefer: os.fs.context.MountKey) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    let boot = rs.some_and(rs.at(this.drives, idx), { drive => Option<u8>.Some(drive.id) == this.boot_drive_id })
+    let reusable = this.preferred_mount(idx, prefer).filter({ position => boot || !this.mounts[position].part.is_system() })
+    let position: u64 = match reusable {
+        .Some(position) => position
+        .None => this.mount_default(idx)?
+    }
+    this.select_mount(position)
+    .Ok(())
+}
+
+pub fn VfsState.mount_partition_key(mut this: VfsState, drive_id: u8, number: u32, context: os.fs.context.FsContext) -> Result<os.fs.context.FsContext, os.fs.error.FsError> needs { hw.Hw } {
+    let current = context.mount()
+    if current.drive == drive_id && current.number == number && this.mount_index(current).is_some() {
+        return .Ok(context.clone())
+    }
+    let idx = this.drive_index(drive_id)?
+    if rs.position(this.mounts, { mount => mount.drive_idx == idx && mount.part.number == number }) is .Some(position) {
+        return this.mount_context(position).ok_or(os.fs.error.FsError.NoMount)
+    }
+    let drive = rs.at(this.drives, idx).ok_or(os.fs.error.FsError.DriveNotFound)?
+    if !drive.is_online() {
+        return .Err(os.fs.error.FsError.DriveOffline)
+    }
+    let parts = this.partitions_of(idx)?
+    let part: os.fs.partition.PartitionInfo = rs.find(parts, { part => part.number == number }).ok_or(os.fs.error.FsError.PartitionNotFound)?
+    if part.fs == os.fs.detect.FsKind.BitLocker {
+        return .Err(os.fs.error.FsError.Encrypted)
+    }
+    if !part.is_readable() {
+        return .Err(os.fs.error.FsError.UnsupportedFs)
+    }
+    let position = this.load_mount(idx, part)?
+    this.mount_context(position).ok_or(os.fs.error.FsError.NoMount)
+}
+
+pub fn VfsState.set_writable(mut this: VfsState, drive_id: u8, writable: bool) -> Result<(), os.fs.error.FsError> {
+    let idx: u64 = rs.position(this.drives, { drive => drive.id == drive_id }).ok_or(os.fs.error.FsError.DriveNotFound)?
+    let position: u64 = rs.position(this.mounts, { mount => mount.drive_idx == idx }).ok_or(os.fs.error.FsError.NoMount)?
+    if writable && !this.mounts[position].fs.is_writable() {
+        return .Err(os.fs.error.FsError.ReadOnlyFs)
+    }
+    this.mounts[position].writable = writable
+    .Ok(())
+}
+
+pub fn VfsState.select_mount(mut this: VfsState, index: u64) {
+    this.cwd = rs.or_default(this.mount_context(index))
+}
+
+pub fn VfsState.switch_drive_key(mut this: VfsState, drive_id: u8, prefer: os.fs.context.MountKey) -> Result<os.fs.context.FsContext, os.fs.error.FsError> needs { hw.Hw } {
+    let idx = this.drive_index(drive_id)?
+    this.mount_drive(idx, prefer)?
+    .Ok(this.cwd.clone())
+}
+
+pub fn VfsState.mount_for(mut this: VfsState, context: os.fs.context.FsContext, spec: os.fs.path.PathSpec) -> Result<u64, os.fs.error.FsError> needs { hw.Hw } {
+    match spec.drive {
+        .Some(id) => {
+            if context.mount().drive == id {
+                if this.mount_index(context.mount()) is .Some(index) {
+                    return .Ok(index)
+                }
+            }
+            let idx = this.drive_index(id)?
+            this.ensure_mount(idx, context.mount())
+        }
+        .None => this.mount_index(context.mount()).ok_or(os.fs.error.FsError.NoMount)
+    }
+}
+
+pub fn VfsState.mount_writable(this: VfsState, mount: u64) -> bool {
+    rs.some_and(rs.at(this.mounts, mount), { mount => mount.writable && mount.fs.is_writable() })
+}
+
+/// The disk under a mount.
+pub fn VfsState.disk_of(this: VfsState, mount: u64) -> Result<os.drivers.block.BlockDevice, os.fs.error.FsError> {
+    if mount >= this.mounts.len() {
+        return .Err(.NoMount)
+    }
+    rs.at(this.drives, this.mounts[mount].drive_idx).ok_or(.NoDrive)
+}
+
+pub fn VfsState.resolve_at(mut this: VfsState, mount: u64, context: os.fs.context.FsContext, spec: os.fs.path.PathSpec) -> Result<os.fs.path.Resolved, os.fs.error.FsError> needs { hw.Hw } {
+    let drive = this.disk_of(mount)?
+    let cwd = this.mounts[mount].fs.root()
+    let stack: Vec<(str, u64)> = Vec.new()
+    if this.mount_key(mount) == .Some(context.mount()) {
+        cwd = context.dir()
+        stack = context.stack().to_vec()
+    }
+    os.fs.path.resolve(mut this.mounts[mount].fs, drive, cwd, stack, spec)
+}
+
+pub fn VfsState.ensure_dir_at(mut this: VfsState, mount: u64, context: os.fs.context.FsContext, spec: os.fs.path.PathSpec) -> Result<os.fs.path.Resolved, os.fs.error.FsError> needs { hw.Hw } {
+    let drive = this.disk_of(mount)?
+    let cwd = this.mounts[mount].fs.root()
+    let stack: Vec<(str, u64)> = Vec.new()
+    if this.mount_key(mount) == .Some(context.mount()) {
+        cwd = context.dir()
+        stack = context.stack().to_vec()
+    }
+    os.fs.path.ensure_dir(mut this.mounts[mount].fs, drive, cwd, stack, spec)
+}
+
+pub fn VfsState.display_path(this: VfsState, mount: u64, stack: [(str, u64)]) -> str {
+    let id: u8 = rs.at(this.mounts, mount).and_then({ move mount => rs.at(this.drives, mount.drive_idx) }).map({ move drive => drive.id }).unwrap_or(0)
+    os.fs.context.format_path(id, stack)
+}
+
+pub fn VfsState.list_dir_at(mut this: VfsState, context: os.fs.context.FsContext, target: str) -> Result<(str, Vec<os.fs.entry.FsEntry>), os.fs.error.FsError> needs { hw.Hw } {
+    let spec = os.fs.path.parse(target)
+    let mount = this.mount_for(context, spec)?
+    let resolved = this.resolve_at(mount, context, spec)?
+    let drive = this.disk_of(mount)?
+    if !drive.is_online() {
+        return .Err(os.fs.error.FsError.DriveOffline)
+    }
+    let entries = this.mounts[mount].fs.read_dir(drive, resolved.dir)?
+    os.fs.entry.sort_for_listing(mut entries)
+    let path = this.display_path(mount, resolved.stack)
+    .Ok((path, entries))
+}
+
+pub fn VfsState.change_dir_at(mut this: VfsState, context: os.fs.context.FsContext, target: str) -> Result<os.fs.context.FsContext, os.fs.error.FsError> needs { hw.Hw } {
+    let spec = os.fs.path.parse(target)
+    let mount = this.mount_for(context, spec)?
+    let resolved = this.resolve_at(mount, context, spec)?
+    let key: os.fs.context.MountKey = this.mount_key(mount).ok_or(os.fs.error.FsError.NoMount)?
+    .Ok(os.fs.context.FsContext.new(key, resolved.dir, move resolved.stack))
+}
+
+pub fn VfsState.open_handle(mut this: VfsState, context: os.fs.context.FsContext, target: str) -> Result<(os.fs.context.FileTarget, OpenFile), os.fs.error.FsError> needs { hw.Hw } {
+    let (mount, found, parent) = this.find_file(context, target)?
+    let drive = this.disk_of(mount)?
+    let reader = this.mounts[mount].fs.open(drive, found)?
+    let key: os.fs.context.MountKey = this.mount_key(mount).ok_or(os.fs.error.FsError.NoMount)?
+    let target = os.fs.context.FileTarget.new(key, parent, move found.name)
+    .Ok((target, OpenFile { reader, drive }))
+}
+
+pub fn VfsState.find_file(mut this: VfsState, context: os.fs.context.FsContext, target: str) -> Result<(u64, os.fs.entry.FsEntry, u64), os.fs.error.FsError> needs { hw.Hw } {
+    let spec = os.fs.path.parse(target)
+    if spec.trailing_sep {
+        return .Err(os.fs.error.FsError.NotFound)
+    }
+    let (parent, name) = os.fs.path.split_parent(spec).ok_or(os.fs.error.FsError.NotFound)?
+    let mount = this.mount_for(context, spec)?
+    let resolved = this.resolve_at(mount, context, parent)?
+    let drive = this.disk_of(mount)?
+    if !drive.is_online() {
+        return .Err(os.fs.error.FsError.DriveOffline)
+    }
+    let found = this.mounts[mount].fs.lookup(drive, resolved.dir, name)?
+    if found.is_dir {
+        return .Err(os.fs.error.FsError.IsDir)
+    }
+    .Ok((mount, found, resolved.dir))
+}
+
+pub fn VfsState.create_target_at(mut this: VfsState, context: os.fs.context.FsContext, target: str) -> Result<os.fs.context.FileTarget, os.fs.error.FsError> needs { hw.Hw } {
+    let spec = os.fs.path.parse(target)
+    if spec.trailing_sep {
+        return .Err(os.fs.error.FsError.NotFound)
+    }
+    let (parent, name) = os.fs.path.split_parent(spec).ok_or(os.fs.error.FsError.NotFound)?
+    let mount = this.mount_for(context, spec)?
+    if !this.mount_writable(mount) {
+        return .Err(os.fs.error.FsError.ReadOnly)
+    }
+    let resolved = this.resolve_at(mount, context, parent)?
+    let drive = this.disk_of(mount)?
+    if !drive.is_online() {
+        return .Err(os.fs.error.FsError.DriveOffline)
+    }
+    let key: os.fs.context.MountKey = this.mount_key(mount).ok_or(os.fs.error.FsError.NoMount)?
+    .Ok(os.fs.context.FileTarget.new(key, resolved.dir, move name))
+}
+
+pub fn VfsState.write_target(mut this: VfsState, target: os.fs.context.FileTarget, data: [u8]) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    let mount: u64 = this.mount_index(target.mount()).ok_or(os.fs.error.FsError.NoMount)?
+    if !this.mount_writable(mount) {
+        return .Err(os.fs.error.FsError.ReadOnly)
+    }
+    let drive = this.disk_of(mount)?
+    if !drive.is_online() {
+        return .Err(os.fs.error.FsError.DriveOffline)
+    }
+    this.mounts[mount].fs.write_file(drive, target.dir(), target.name(), data)
+}
+
+pub fn VfsState.create_stream(mut this: VfsState, target: os.fs.context.FileTarget) -> Result<OpenStream, os.fs.error.FsError> needs { hw.Hw } {
+    let mount: u64 = this.mount_index(target.mount()).ok_or(os.fs.error.FsError.NoMount)?
+    if !this.mount_writable(mount) {
+        return .Err(os.fs.error.FsError.ReadOnly)
+    }
+    let drive = this.disk_of(mount)?
+    if !drive.is_online() {
+        return .Err(os.fs.error.FsError.DriveOffline)
+    }
+    let writer = this.mounts[mount].fs.create_writer(drive, target.dir(), target.name())?
+    .Ok(OpenStream { drive, writer, finished: false })
+}
+
+pub fn VfsState.write_file(mut this: VfsState, context: os.fs.context.FsContext, target: str, data: [u8]) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    let spec = os.fs.path.parse(target)
+    if spec.trailing_sep {
+        return .Err(os.fs.error.FsError.NotFound)
+    }
+    let (parent, name) = os.fs.path.split_parent(spec).ok_or(os.fs.error.FsError.NotFound)?
+    let mount = this.mount_for(context, spec)?
+    if !this.mount_writable(mount) {
+        return .Err(os.fs.error.FsError.ReadOnly)
+    }
+    let resolved = this.resolve_at(mount, context, parent)?
+    let drive = this.disk_of(mount)?
+    if !drive.is_online() {
+        return .Err(os.fs.error.FsError.DriveOffline)
+    }
+    this.mounts[mount].fs.write_file(drive, resolved.dir, name, data)
+}
+
+pub fn VfsState.delete_file(mut this: VfsState, context: os.fs.context.FsContext, target: str) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    let spec = os.fs.path.parse(target)
+    if spec.trailing_sep {
+        return .Err(os.fs.error.FsError.NotFound)
+    }
+    let (parent, name) = os.fs.path.split_parent(spec).ok_or(os.fs.error.FsError.NotFound)?
+    let mount = this.mount_for(context, spec)?
+    if !this.mount_writable(mount) {
+        return .Err(os.fs.error.FsError.ReadOnly)
+    }
+    let resolved = this.resolve_at(mount, context, parent)?
+    let drive = this.disk_of(mount)?
+    if !drive.is_online() {
+        return .Err(os.fs.error.FsError.DriveOffline)
+    }
+    this.mounts[mount].fs.delete_file(drive, resolved.dir, name)
+}
+
+pub fn VfsState.delete_dir(mut this: VfsState, context: os.fs.context.FsContext, target: str) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    let spec = os.fs.path.parse(target)
+    let (parent, name) = os.fs.path.split_parent(spec).ok_or(os.fs.error.FsError.InvalidName)?
+    let mount = this.mount_for(context, spec)?
+    if !this.mount_writable(mount) {
+        return .Err(os.fs.error.FsError.ReadOnly)
+    }
+    let resolved = this.resolve_at(mount, context, spec)?
+    if this.mount_key(mount) == .Some(context.mount()) && resolved.dir == context.dir() {
+        return .Err(os.fs.error.FsError.Busy)
+    }
+    let parent_resolved = this.resolve_at(mount, context, parent)?
+    let drive = this.disk_of(mount)?
+    if !drive.is_online() {
+        return .Err(os.fs.error.FsError.DriveOffline)
+    }
+    this.mounts[mount].fs.delete_dir(drive, parent_resolved.dir, name)
+}
+
+pub fn VfsState.create_dir(mut this: VfsState, context: os.fs.context.FsContext, target: str) -> Result<str, os.fs.error.FsError> needs { hw.Hw } {
+    let spec = os.fs.path.parse(target)
+    let (parent, name) = os.fs.path.split_parent(spec).ok_or(os.fs.error.FsError.InvalidName)?
+    let mount = this.mount_for(context, spec)?
+    if !this.mount_writable(mount) {
+        return .Err(os.fs.error.FsError.ReadOnly)
+    }
+    let resolved = this.ensure_dir_at(mount, context, parent)?
+    let drive = this.disk_of(mount)?
+    if !drive.is_online() {
+        return .Err(os.fs.error.FsError.DriveOffline)
+    }
+    match this.mounts[mount].fs.lookup(drive, resolved.dir, name) {
+        .Ok(_) => return .Err(os.fs.error.FsError.Exists)
+        .Err(os.fs.error.FsError.NotFound) => {}
+        .Err(err) => return .Err(err)
+    }
+    let _ = this.mounts[mount].fs.create_dir(drive, resolved.dir, name)?
+    let stack = resolved.stack
+    stack.push((name, resolved.dir))
+    .Ok(this.display_path(mount, stack))
+}
+
+
+priv fn probe_device(device: os.drivers.block.BlockDevice, budget_ms: u64, progress: () -> ()) -> DriveProbe needs { hw.Hw } {
+    let started = os.utils.timer.uptime_ms()
+    os.utils.bootlog.log("PART: drive ${device.id} probe start, ${budget_ms} ms budget\n")
+    progress()
+    let budget = device.limited(budget_ms, PROBE_ACCESS_LIMIT)
+    let parts = os.fs.partition.scan_partitions(budget)
+    progress()
+    let labels: Vec<Option<str>> = Vec.with_capacity(parts.len())
+    for part in parts {
+        if budget.exhausted() {
+            break
+        }
+        labels.push(os.fs.partition_label(budget, part))
+        progress()
+    }
+    let elapsed = os.utils.timer.uptime_ms().wrapping_sub(started)
+    let stalled = budget.exhausted()
+    let t1 = if stalled {
+        "stalled"
+    } else {
+        "ok"
+    }
+    os.utils.bootlog.log("PART: drive ${device.id} scan ${elapsed} ms, ${parts.len()} part(s), ${t1}\n")
+    progress()
+    DriveProbe {
+        parts,
+        labels,
+        state: if stalled {
+            ProbeState.Stalled
+        } else {
+            ProbeState.Ready
+        },
+    }
+}
+
+priv fn boot_partition(drive: os.drivers.block.BlockDevice, parts: [os.fs.partition.PartitionInfo], fs: os.fs.fat.FatFs) -> os.fs.partition.PartitionInfo needs { hw.Hw } {
+    rs.find(parts, { part => part.start_lba == fs.part_start_lba }).unwrap_or(os.fs.partition.PartitionInfo {
+        start_lba: fs.part_start_lba,
+        sectors: drive.sectors(),
+        kind: if fs.part_start_lba == 0 {
+            os.fs.partition.PartitionKind.Fat
+        } else {
+            os.fs.partition.PartitionKind.BasicData
+        },
+        fs: os.fs.detect.FsKind.Fat,
+        is_gpt: false,
+        number: 0,
+        signature: [0u8; 16],
+    })
+}
+
+priv fn open_partition(drive: os.drivers.block.BlockDevice, part: os.fs.partition.PartitionInfo) -> Result<os.fs.volume.FileSystem, os.fs.error.FsError> needs { hw.Hw } {
+    match part.fs {
+        os.fs.detect.FsKind.Fat => {
+            let fs: os.fs.fat.FatFs = if part.start_lba == 0 {
+                os.fs.fat.FatFs.open(drive)?
+            } else {
+                os.fs.fat.FatFs.open_at(drive, part.start_lba, part.sectors)?
+            }
+            .Ok(.Fat(fs))
+        }
+        os.fs.detect.FsKind.Ntfs => {
+            let fs = os.fs.ntfs.Ntfs.open_at(drive, part.start_lba, part.sectors)?
+            .Ok(.Ntfs(fs))
+        }
+        os.fs.detect.FsKind.ExFat => {
+            let fs = os.fs.exfat.ExFat.open_at(drive, part.start_lba, part.sectors)?
+            .Ok(.ExFat(fs))
+        }
+        os.fs.detect.FsKind.BitLocker => .Err(os.fs.error.FsError.Encrypted)
+        os.fs.detect.FsKind.Unknown => .Err(os.fs.error.FsError.UnsupportedFs)
+    }
+}
+

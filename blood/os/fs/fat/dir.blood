@@ -1,0 +1,392 @@
+namespace os.fs.fat.dir
+
+pub const LFN_UNIT_OFFSETS: [u64; 13] = [1u64, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30]
+
+priv const LFN_MAX_UNITS: u64 = 260
+
+priv const MAX_DIR_ENTRIES: u64 = 4096
+
+priv const MAX_DIR_ENTRY_BYTES: u64 = 256u64 * 1024
+
+pub struct LfnAssembler {
+    pub units: [u16; 260]
+    pub remaining: u8
+    pub checksum: u8
+    pub active: bool
+    pub ready: bool
+}
+
+pub fn LfnAssembler.new() -> LfnAssembler {
+    LfnAssembler { units: [0; 260], remaining: 0, checksum: 0, active: false, ready: false }
+}
+
+pub fn LfnAssembler.reset(mut this: LfnAssembler) {
+    this.active = false
+    this.ready = false
+    this.remaining = 0
+}
+
+pub fn LfnAssembler.feed(mut this: LfnAssembler, entry: [u8; 32]) {
+    let seq_raw = entry[0]
+    let seq = seq_raw & 0x3F
+    if seq_raw & 0x40 != 0 {
+        if seq == 0 || seq.to_u64() * 13 > LFN_MAX_UNITS {
+            this.reset()
+            return
+        }
+        this.remaining = seq
+        this.checksum = entry[13]
+        this.active = true
+        this.ready = false
+    }
+    if !this.active {
+        return
+    }
+    if seq == 0 || seq != this.remaining || entry[13] != this.checksum {
+        this.reset()
+        return
+    }
+    let base = (seq.to_u64() - 1) * 13
+    for j in 0..LFN_UNIT_OFFSETS.len() {
+        let off = LFN_UNIT_OFFSETS[j]
+        if base + j < LFN_MAX_UNITS {
+            this.units[base + j] = std.bytes.load_u16_le(entry, off)
+        }
+    }
+    this.remaining -= 1
+    if this.remaining == 0 {
+        this.ready = true
+    }
+}
+
+pub fn LfnAssembler.take(mut this: LfnAssembler, checksum: u8) -> Option<str> {
+    if !this.ready || this.checksum != checksum && this.checksum != 0 {
+        this.reset()
+        return .None
+    }
+    let name: str = rs.empty_str()
+    let i: u64 = 0
+    while i < LFN_MAX_UNITS {
+        let hi = this.units[i]
+        if hi == 0x0000 || hi == 0xFFFF {
+            break
+        }
+        let ch: u32 = if (hi >= 0xD800 && hi < 0xDC00) {
+            i += 1
+            let lo: u16 = rs.at(this.units, i).unwrap_or(0)
+            if !(lo >= 0xDC00 && lo < 0xE000) {
+                this.reset()
+                return .None
+            }
+            let cp = 0x10000 + (hi.to_u32() - 0xD800 << 10) + (lo.to_u32() - 0xDC00)
+            rs.char_from_u32(cp)?
+        } else {
+            rs.char_from_u32(hi.to_u32())?
+        }
+        name.push_scalar(ch)
+        i += 1
+    }
+    this.reset()
+    .Some(name)
+}
+
+
+pub fn short_name_checksum(short11: [u8]) -> u8 {
+    let sum: u8 = 0u8
+    for b in short11 {
+        sum = sum.rotate_right(1).wrapping_add(b)
+    }
+    sum
+}
+
+pub fn short_display_name(entry: [u8; 32]) -> str {
+    let name_part: [u8; 8] = [0u8; 8]
+    rs.copy(mut name_part, entry[0..8])
+    let ext_part: [u8; 3] = [0u8; 3]
+    rs.copy(mut ext_part, entry[8..11])
+    let base = rs.from_utf8(name_part).unwrap_or("").trim()
+    let ext = rs.from_utf8(ext_part).unwrap_or("").trim()
+    if base.is_empty() {
+        return rs.empty_str()
+    }
+    let nt_flags = entry[12]
+    let name: str = rs.empty_str()
+    let v1 = rs.str_chars(base)
+    for c in v1 {
+        name.push_scalar(if nt_flags & 0x08 != 0 {
+            rs.char_to_ascii_lowercase(c)
+        } else {
+            c
+        })
+    }
+    if !ext.is_empty() {
+        name.push_scalar('.')
+        let v2 = rs.str_chars(ext)
+        for c in v2 {
+            name.push_scalar(if nt_flags & 0x10 != 0 {
+                rs.char_to_ascii_lowercase(c)
+            } else {
+                c
+            })
+        }
+    }
+    name
+}
+
+priv fn collect_free_slots(buf_: [u8], lba: u32, count: u64, mut slots: Vec<os.fs.fat.DirSlot>) -> bool {
+    for index in 0..16 {
+        let mark = buf_[index * 32]
+        if mark == os.fs.fat.DIR_FREE_MARK || mark == os.fs.fat.DIR_DELETED_MARK {
+            slots.push(os.fs.fat.DirSlot { lba, index })
+            if slots.len() == count {
+                return true
+            }
+        } else {
+            slots.clear()
+        }
+    }
+    false
+}
+
+pub fn os.fs.fat.FatFs.list_directory(this: os.fs.fat.FatFs, drive: os.drivers.block.BlockDevice, cluster: u32) -> Result<Vec<os.fs.fat.FatFile>, os.fs.error.FsError> needs { hw.Hw } {
+    let v2 = this.entries_with_slots(drive, cluster)?
+    .Ok([x2.file.clone() for x2 in v2])
+}
+
+pub fn os.fs.fat.FatFs.entries_with_slots(this: os.fs.fat.FatFs, drive: os.drivers.block.BlockDevice, cluster: u32) -> Result<Vec<os.fs.fat.LocatedEntry>, os.fs.error.FsError> needs { hw.Hw } {
+    let files: Vec<os.fs.fat.LocatedEntry> = Vec.new()
+    let lfn = LfnAssembler.new()
+    let buf_: Vec<u8> = Vec.new()
+    let name_bytes: u64 = 0u64
+    if !this.is_fat32 && cluster == 0 {
+        let root_sectors = (this.root_entries * 32 + 511) / 512
+        let s: u32 = 0
+        while s < root_sectors {
+            let run = std.num.min((root_sectors - s), os.fs.fat.DIR_READAHEAD)
+            buf_.clear()
+            rs.resize(mut buf_, run.to_u64() * 512, 0)
+            drive.read_sectors(this.root_dir_lba + s, run, mut buf_)?
+            for index in 0..buf_.len() / 512 {
+                let chunk = buf_[index * 512..(index + 1) * 512]
+                let lba = this.root_dir_lba + s + index.to_u32()
+                if !this.parse_sector_entries(chunk, lba, mut files, mut lfn, mut name_bytes) {
+                    return .Ok(files)
+                }
+            }
+            s += run
+        }
+        return .Ok(files)
+    }
+    let cur_cluster: u32 = if cluster == 0 {
+        this.root_cluster
+    } else {
+        cluster
+    }
+    if !this.valid_cluster(cur_cluster) {
+        return .Err(os.fs.error.FsError.Corrupt)
+    }
+    let power: u32 = 1u32
+    let lam: u32 = 0u32
+    let tortoise = cur_cluster
+    loop {
+        if !this.valid_cluster(cur_cluster) {
+            return .Err(os.fs.error.FsError.Corrupt)
+        }
+        let base = this.cluster_to_lba(cur_cluster)?
+        let s: u32 = 0
+        while s < this.sectors_per_cluster {
+            let run = std.num.min((this.sectors_per_cluster - s), os.fs.fat.DIR_READAHEAD)
+            buf_.clear()
+            rs.resize(mut buf_, run.to_u64() * 512, 0)
+            drive.read_sectors(base + s, run, mut buf_)?
+            for index in 0..buf_.len() / 512 {
+                let chunk = buf_[index * 512..(index + 1) * 512]
+                let lba = base + s + index.to_u32()
+                if !this.parse_sector_entries(chunk, lba, mut files, mut lfn, mut name_bytes) {
+                    return .Ok(files)
+                }
+            }
+            s += run
+        }
+        if files.len() >= MAX_DIR_ENTRIES {
+            return .Err(os.fs.error.FsError.BufferTooSmall)
+        }
+        let .Some(next) = this.next_cluster(drive, cur_cluster)? else {
+            break
+        }
+        if !this.valid_cluster(next) {
+            return .Err(os.fs.error.FsError.Corrupt)
+        }
+        cur_cluster = next
+        lam += 1
+        if cur_cluster == tortoise {
+            return .Err(os.fs.error.FsError.Corrupt)
+        }
+        if lam == power {
+            tortoise = cur_cluster
+            power = power.saturating_mul(2)
+            lam = 0
+        }
+    }
+    .Ok(files)
+}
+
+pub fn os.fs.fat.FatFs.locate_file(this: os.fs.fat.FatFs, drive: os.drivers.block.BlockDevice, cluster: u32, name: str) -> Result<Option<os.fs.fat.LocatedEntry>, os.fs.error.FsError> needs { hw.Hw } {
+    let v2 = this.entries_with_slots(drive, cluster)?
+    .Ok(rs.find(v2, { entry => !entry.file.is_dir && (os.fs.name.name_matches(entry.file.name, name) || os.fs.name.name_matches(entry.file.short_name, name)) }))
+}
+
+pub fn os.fs.fat.FatFs.find_free_dir_slots(mut this: os.fs.fat.FatFs, drive: os.drivers.block.BlockDevice, cluster: u32, count: u64) -> Result<Option<Vec<os.fs.fat.DirSlot>>, os.fs.error.FsError> needs { hw.Hw } {
+    let slots: Vec<os.fs.fat.DirSlot> = Vec.with_capacity(count)
+    if !this.is_fat32 && cluster == 0 {
+        let root_sectors = (this.root_entries * 32 + 511) / 512
+        for s in 0..root_sectors {
+            let lba = this.root_dir_lba + s
+            let buf_: [u8; 512] = [0u8; 512]
+            drive.read_sector(lba, mut buf_)?
+            if collect_free_slots(buf_, lba, count, mut slots) {
+                return .Ok(.Some(slots))
+            }
+        }
+        return .Ok(.None)
+    }
+    let cur: u32 = if cluster == 0 {
+        this.root_cluster
+    } else {
+        cluster
+    }
+    if !this.valid_cluster(cur) {
+        return .Err(os.fs.error.FsError.Corrupt)
+    }
+    let power: u32 = 1u32
+    let lam: u32 = 0u32
+    let tortoise = cur
+    loop {
+        if !this.valid_cluster(cur) {
+            return .Err(os.fs.error.FsError.Corrupt)
+        }
+        let base = this.cluster_to_lba(cur)?
+        for s in 0..this.sectors_per_cluster {
+            let lba = base + s
+            let buf_: [u8; 512] = [0u8; 512]
+            drive.read_sector(lba, mut buf_)?
+            if collect_free_slots(buf_, lba, count, mut slots) {
+                return .Ok(.Some(slots))
+            }
+        }
+        match this.next_cluster(drive, cur)? {
+            .Some(next) => {
+                if !this.valid_cluster(next) {
+                    return .Err(os.fs.error.FsError.Corrupt)
+                }
+                cur = next
+                lam += 1
+                if cur == tortoise {
+                    return .Err(os.fs.error.FsError.Corrupt)
+                }
+                if lam == power {
+                    tortoise = cur
+                    power = power.saturating_mul(2)
+                    lam = 0
+                }
+            }
+            .None => {
+                let .Some(new) = this.take_free_cluster(drive)? else {
+                    return .Ok(.None)
+                }
+                this.write_fat_entry(drive, cur, new)?
+                this.write_fat_entry(drive, new, this.eoc())?
+                let zero: [u8; 512] = [0u8; 512]
+                let base = this.cluster_to_lba(new)?
+                for s in 0..this.sectors_per_cluster {
+                    drive.write_sector(base + s, zero)?
+                }
+                this.alloc_hint = new.saturating_add(1)
+                cur = new
+                power = 1
+                lam = 0
+                tortoise = cur
+            }
+        }
+    }
+}
+
+pub fn os.fs.fat.FatFs.write_entry_at(this: os.fs.fat.FatFs, drive: os.drivers.block.BlockDevice, slot: os.fs.fat.DirSlot, entry: [u8; 32]) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    let buf_: [u8; 512] = [0u8; 512]
+    drive.read_sector(slot.lba, mut buf_)?
+    let offset = slot.index * 32
+    rs.copy(mut buf_[offset..offset + 32], entry)
+    drive.write_sector(slot.lba, buf_)
+}
+
+pub fn os.fs.fat.FatFs.parse_sector_entries(
+    this: os.fs.fat.FatFs,
+    buf_: [u8],
+    lba: u32,
+    mut files: Vec<os.fs.fat.LocatedEntry>,
+    mut lfn: LfnAssembler,
+    mut name_bytes: u64,
+) -> bool {
+    for i in 0..16 {
+        if files.len() >= MAX_DIR_ENTRIES {
+            return false
+        }
+        let offset = i * 32
+        let entry: [u8; 32] = [0u8; 32]
+        rs.copy(mut entry, buf_[offset..offset + 32])
+        if entry[0] == 0x00 {
+            return false
+        }
+        if entry[0] == 0xE5 {
+            lfn.reset()
+            continue
+        }
+        let first: u8 = if entry[0] == 0x05 {
+            0xE5
+        } else {
+            entry[0]
+        }
+        let attr = entry[11]
+        if attr & 0x0F == 0x0F {
+            lfn.feed(entry)
+            continue
+        }
+        if attr & 0x08 != 0 {
+            lfn.reset()
+            continue
+        }
+        let short_name = short_display_name(entry)
+        if first == 0xE5 || short_name.is_empty() || short_name == "." || short_name == ".." {
+            lfn.reset()
+            continue
+        }
+        let name: str = lfn.take(short_name_checksum(entry[0..11])).unwrap_or(short_name.clone())
+        let cluster_high = std.bytes.load_u16_le(entry, 20).to_u32()
+        let cluster_low = std.bytes.load_u16_le(entry, 26).to_u32()
+        let first_cluster = cluster_high << 16 | cluster_low
+        let size = std.bytes.load_u32_le(entry, 28)
+        let is_dir = attr & 0x10 != 0
+        if first_cluster == 0 {
+            if is_dir || size != 0 {
+                lfn.reset()
+                continue
+            }
+        } else if !this.valid_cluster(first_cluster) {
+            lfn.reset()
+            continue
+        }
+        let bytes = name.len().saturating_add(short_name.len())
+        if name_bytes.saturating_add(bytes) > MAX_DIR_ENTRY_BYTES {
+            return false
+        }
+        name_bytes += bytes
+        files.push(os.fs.fat.LocatedEntry {
+            file: os.fs.fat.FatFile { name, short_name, is_dir, size, first_cluster },
+            lba,
+            index: i,
+        })
+    }
+    true
+}
+
+

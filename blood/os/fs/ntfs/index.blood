@@ -1,0 +1,74 @@
+namespace os.fs.ntfs.index
+
+@derive(Show)
+pub struct IndexEntry {
+    pub record: u64
+    pub sequence: u16
+    pub parent: u64
+    pub name: Vec<u16>
+    pub size: u64
+    pub flags: u32
+    pub namespace_: u8
+}
+
+pub fn parse_root(value: [u8]) -> Result<Vec<IndexEntry>, os.fs.error.FsError> {
+    if value.len() < 0x20 {
+        return .Err(os.fs.error.FsError.Corrupt)
+    }
+    let entries_offset = std.bytes.load_u32_le(value, 0x10).to_u64()
+    let index_length = std.bytes.load_u32_le(value, 0x14).to_u64()
+    let start: u64 = (try 0x10u64.checked_add(entries_offset)).ok().ok_or(os.fs.error.FsError.Corrupt)?
+    let end: u64 = (try 0x10u64.checked_add(index_length)).ok().ok_or(os.fs.error.FsError.Corrupt)?
+    if start > end || end > value.len() {
+        return .Err(os.fs.error.FsError.Corrupt)
+    }
+    parse_entries(value, start, end)
+}
+
+pub fn parse_block(mut buf_: [u8], sector_size: u32) -> Result<Vec<IndexEntry>, os.fs.error.FsError> {
+    if buf_.len() < 0x28 || buf_[0..4] != b"INDX" {
+        return .Err(os.fs.error.FsError.Corrupt)
+    }
+    os.fs.ntfs.record.apply_fixup(mut buf_, sector_size)?
+    let entries_offset = std.bytes.load_u32_le(buf_, 0x18).to_u64()
+    let index_length = std.bytes.load_u32_le(buf_, 0x1C).to_u64()
+    let start: u64 = (try 0x18u64.checked_add(entries_offset)).ok().ok_or(os.fs.error.FsError.Corrupt)?
+    let end: u64 = (try 0x18u64.checked_add(index_length)).ok().ok_or(os.fs.error.FsError.Corrupt)?
+    if start > end || end > buf_.len() {
+        return .Err(os.fs.error.FsError.Corrupt)
+    }
+    parse_entries(buf_, start, end)
+}
+
+priv fn parse_entries(buf_: [u8], pos0: u64, end: u64) -> Result<Vec<IndexEntry>, os.fs.error.FsError> {
+    let pos: u64 = pos0
+    let entries: Vec<IndexEntry> = Vec.new()
+    while pos + 16 <= end {
+        let file_ref = std.bytes.load_u64_le(buf_, pos)
+        let entry_len = std.bytes.load_u16_le(buf_, pos + 8).to_u64()
+        let key_len = std.bytes.load_u16_le(buf_, pos + 10).to_u64()
+        let flags = std.bytes.load_u16_le(buf_, pos + 12)
+        if entry_len < 16 || pos + entry_len > end {
+            return .Err(os.fs.error.FsError.Corrupt)
+        }
+        if flags & 0x02 != 0 {
+            break
+        }
+        if key_len >= 66 && pos + 16 + key_len <= end {
+            let key: [u8] = buf_[pos + 16..pos + 16 + key_len]
+            let file_name = os.fs.ntfs.attr.parse_file_name(key)?
+            entries.push(IndexEntry {
+                record: file_ref & 0x0000_FFFF_FFFF_FFFF,
+                sequence: (file_ref >> 48).to_u16(),
+                parent: file_name.parent & 0x0000_FFFF_FFFF_FFFF,
+                name: file_name.name,
+                size: file_name.size,
+                flags: file_name.flags,
+                namespace_: file_name.namespace_,
+            })
+        }
+        pos += entry_len
+    }
+    .Ok(entries)
+}
+

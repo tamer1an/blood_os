@@ -1,0 +1,335 @@
+namespace os.fs.partition
+
+priv const MBR_ENTRY_OFFSETS: [u64; 4] = [446u64, 462, 478, 494]
+
+priv const MBR_PARTITION_TYPE_GPT: u8 = 0xEE
+
+priv const GPT_SIGNATURE: [u8; 8] = b"EFI PART"
+
+priv const GPT_ENTRY_ARRAY_LBA: u64 = 72
+
+priv const GPT_ENTRY_COUNT: u64 = 80
+
+priv const GPT_ENTRY_SIZE: u64 = 84
+
+priv const GPT_MAX_ENTRIES: u64 = 128
+
+priv const GPT_MAX_CANDIDATES: u64 = 8
+
+priv const ESP_TYPE_GUID: [u8; 16] = [
+    0x28u8, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11, 0xBA, 0x4B, 0x00,
+    0xA0, 0xC9, 0x3E, 0xC9, 0x3B,
+]
+
+priv const BASIC_DATA_TYPE_GUID: [u8; 16] = [
+    0xA2u8, 0x0A, 0xD0, 0xEB, 0xE5, 0xB9, 0x33, 0x44, 0x87, 0xC0, 0x68,
+    0xB6, 0xB7, 0x26, 0x99, 0xC7,
+]
+
+priv const RECOVERY_TYPE_GUID: [u8; 16] = [
+    0xA4u8, 0xBB, 0x94, 0xDE, 0xD1, 0x06, 0x40, 0x4D, 0xA1, 0x6A, 0xBF,
+    0xD5, 0x01, 0x79, 0xD6, 0xAC,
+]
+
+priv const MSR_TYPE_GUID: [u8; 16] = [
+    0x16u8, 0xE3, 0xC9, 0xE3, 0x5C, 0x0B, 0xB8, 0x4D, 0x81, 0x7D, 0xF9,
+    0x2D, 0xF0, 0x02, 0x15, 0xAE,
+]
+
+@derive(Copy, Eq, Show)
+pub enum PartitionKind {
+    Esp
+    BasicData
+    Recovery
+    Msr
+    Fat
+    Other
+}
+
+@derive(Copy, Eq, Show)
+pub struct PartitionInfo {
+    pub start_lba: u32
+    pub sectors: u32
+    pub kind: PartitionKind
+    pub fs: os.fs.detect.FsKind
+    pub is_gpt: bool
+    pub number: u32
+    pub signature: [u8; 16]
+}
+
+pub fn PartitionInfo.is_fat(this: PartitionInfo) -> bool {
+    this.fs == os.fs.detect.FsKind.Fat
+}
+
+pub fn PartitionInfo.size_mb(this: PartitionInfo) -> u32 {
+    this.sectors / 2048
+}
+
+pub fn PartitionInfo.is_readable(this: PartitionInfo) -> bool {
+    this.fs.is_readable()
+}
+
+pub fn PartitionInfo.is_system(this: PartitionInfo) -> bool {
+    (this.kind is PartitionKind.Esp | PartitionKind.Recovery | PartitionKind.Msr)
+}
+
+
+pub fn choose_default(parts: [PartitionInfo]) -> Option<PartitionInfo> {
+    rs.min_by_key([x1 for x1 in parts if (x1).is_readable() && !(x1).is_system()], { part => default_rank(part.fs, part.kind) })
+}
+
+priv fn default_rank(fs: os.fs.detect.FsKind, kind: PartitionKind) -> u8 {
+    match (fs, kind) {
+        (os.fs.detect.FsKind.Ntfs | os.fs.detect.FsKind.ExFat, PartitionKind.BasicData) => 0
+        (os.fs.detect.FsKind.Fat, PartitionKind.BasicData | PartitionKind.Fat) => 1
+        (os.fs.detect.FsKind.Ntfs | os.fs.detect.FsKind.ExFat, _) => 2
+        (os.fs.detect.FsKind.Fat, _) => 3
+        _ => 4
+    }
+}
+
+pub struct GptEntry {
+    pub start: u32
+    pub sectors: u32
+    pub kind: PartitionKind
+    pub number: u32
+    pub unique: [u8; 16]
+}
+
+pub fn le_u64(bytes: [u8]) -> u64 {
+    let raw: [u8; 8] = [0u8; 8]
+    rs.copy(mut raw, bytes[..8])
+    rs.u64_le(raw)
+}
+
+pub fn scan_partitions(drive: os.drivers.block.BlockDevice) -> Vec<PartitionInfo> needs { hw.Hw } {
+    let out: Vec<PartitionInfo> = Vec.new()
+    let mbr: [u8; 512] = [0u8; 512]
+    if drive.read_sector(0, mut mbr).is_err() || mbr[510] != 0x55 || mbr[511] != 0xAA {
+        return out
+    }
+    if mbr[0] == 0xEB || mbr[0] == 0xE9 {
+        let fs = os.fs.detect.probe(drive, 0)
+        if fs != os.fs.detect.FsKind.Unknown {
+            out.push(PartitionInfo {
+                start_lba: 0,
+                sectors: drive.sectors(),
+                kind: if fs == os.fs.detect.FsKind.Fat {
+                    PartitionKind.Fat
+                } else {
+                    PartitionKind.BasicData
+                },
+                fs,
+                is_gpt: false,
+                number: 0,
+                signature: [0u8; 16],
+            })
+        }
+        return out
+    }
+    let disk_signature: [u8; 4] = [mbr[440], mbr[441], mbr[442], mbr[443]]
+    let gpt_protective: bool = false
+    let mbr_parts: Vec<PartitionInfo> = Vec.new()
+    for slot in 0..MBR_ENTRY_OFFSETS.len() {
+        let offset = MBR_ENTRY_OFFSETS[slot]
+        let kind = mbr[offset + 4]
+        let lba = std.bytes.load_u32_le(mbr, offset + 8)
+        let sectors = std.bytes.load_u32_le(mbr, offset + 12)
+        if kind == MBR_PARTITION_TYPE_GPT {
+            gpt_protective = true
+        } else if kind != 0 && lba != 0 && sectors != 0 && (rs.some_and((try lba.checked_add(sectors)).ok(), { end => end <= drive.sectors() })) {
+            let part_kind: PartitionKind = match kind {
+                0x01 | 0x04 | 0x06 | 0x0B | 0x0C | 0x0E | 0xEF => PartitionKind.Fat
+                0x07 => PartitionKind.BasicData
+                0x27 => PartitionKind.Recovery
+                _ => PartitionKind.Other
+            }
+            let signature: [u8; 16] = [0u8; 16]
+            rs.copy(mut signature[..4], disk_signature)
+            mbr_parts.push(PartitionInfo {
+                start_lba: lba,
+                sectors,
+                kind: part_kind,
+                fs: os.fs.detect.FsKind.Unknown,
+                is_gpt: false,
+                number: (slot + 1).to_u32(),
+                signature,
+            })
+        }
+    }
+    if gpt_protective {
+        match gpt_entries(drive) {
+            .Ok(entries) => {
+                for entry in entries {
+                    out.push(PartitionInfo {
+                        start_lba: entry.start,
+                        sectors: entry.sectors,
+                        kind: entry.kind,
+                        fs: os.fs.detect.FsKind.Unknown,
+                        is_gpt: true,
+                        number: entry.number,
+                        signature: entry.unique,
+                    })
+                }
+            }
+            .Err(_) => { out = mbr_parts }
+        }
+    } else {
+        out = mbr_parts
+    }
+    for part in mut out {
+        part.fs = os.fs.detect.probe(drive, part.start_lba)
+    }
+    out.sort_by_key({ p => p.start_lba })
+    out
+}
+
+pub fn gpt_entries(drive: os.drivers.block.BlockDevice) -> Result<Vec<GptEntry>, os.fs.error.FsError> needs { hw.Hw } {
+    let found: Vec<(u8, GptEntry)> = Vec.new()
+    let entry0_guid: [u8; 16] = [0u8; 16]
+    let entry0_first: u64 = 0u64
+    let entry0_last: u64 = 0u64
+    gpt_visit_entries(drive, { index, entry =>
+        if index == 0 {
+            rs.copy(mut entry0_guid, entry[0..16])
+            entry0_first = le_u64(entry[32..40])
+            entry0_last = le_u64(entry[40..48])
+        }
+        let type_guid: [u8] = entry[0..16]
+        if (rs.all(type_guid, { b => b == 0 })) {
+            return
+        }
+        let first = le_u64(entry[32..40])
+        let last = le_u64(entry[40..48])
+        if first == 0 || last < first || last >= drive.sectors().to_u64() || last > std.u32.MAX.to_u64() || last - first >= std.u32.MAX.to_u64() {
+            return
+        }
+        let (priority, kind): (u8, PartitionKind) = if type_guid == ESP_TYPE_GUID {
+            (0, PartitionKind.Esp)
+        } else if type_guid == BASIC_DATA_TYPE_GUID {
+            (1, PartitionKind.BasicData)
+        } else if type_guid == RECOVERY_TYPE_GUID {
+            (2, PartitionKind.Recovery)
+        } else if type_guid == MSR_TYPE_GUID {
+            (3, PartitionKind.Msr)
+        } else {
+            (4, PartitionKind.Other)
+        }
+        let unique: [u8; 16] = [0u8; 16]
+        rs.copy(mut unique, entry[16..32])
+        found.push((priority, GptEntry {
+            start: first.to_u32(),
+            sectors: (last - first + 1).to_u32(),
+            kind,
+            number: (index + 1).to_u32(),
+            unique,
+        }))
+    })?
+    if found.is_empty() {
+        os.utils.bootlog.log("PART: GPT header valid but no entries: entry0 guid ${rs.hex_upper((entry0_guid[0]).to_u64(), 2)}${rs.hex_upper((entry0_guid[1]).to_u64(), 2)}${rs.hex_upper((entry0_guid[2]).to_u64(), 2)}${rs.hex_upper((entry0_guid[3]).to_u64(), 2)}-${rs.hex_upper((entry0_guid[4]).to_u64(), 2)}${rs.hex_upper((entry0_guid[5]).to_u64(), 2)} first ${entry0_first} last ${entry0_last}\n")
+        return .Err(os.fs.error.FsError.NotFat)
+    }
+    found.sort_by_key({ p1 =>
+        let (priority, entry) = p1
+        (priority, entry.number)
+    })
+    .Ok([x2.1.clone() for x2 in found])
+}
+
+priv fn gpt_visit_entries(drive: os.drivers.block.BlockDevice, visit: (u64, [u8]) -> ()) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    let header: [u8; 512] = [0u8; 512]
+    if drive.read_sector(1, mut header) is .Err(err) {
+        os.utils.bootlog.log("PART: GPT: LBA1 read failed: ${err}\n")
+        return .Err(err)
+    }
+    if header[0..8] != GPT_SIGNATURE {
+        os.utils.bootlog.log("PART: GPT protective MBR but LBA1 sig ${rs.hex_upper((header[0]).to_u64(), 2)} ${rs.hex_upper((header[1]).to_u64(), 2)} ${rs.hex_upper((header[2]).to_u64(), 2)} ${rs.hex_upper((header[3]).to_u64(), 2)} ${rs.hex_upper((header[4]).to_u64(), 2)} ${rs.hex_upper((header[5]).to_u64(), 2)} ${rs.hex_upper((header[6]).to_u64(), 2)} ${rs.hex_upper((header[7]).to_u64(), 2)} (want EFI PART)\n")
+        return .Err(os.fs.error.FsError.NotFat)
+    }
+    let count_raw = std.bytes.load_u32_le(header, GPT_ENTRY_COUNT).to_u64()
+    let count = std.num.min(count_raw, GPT_MAX_ENTRIES)
+    let entry_size = std.bytes.load_u32_le(header, GPT_ENTRY_SIZE).to_u64()
+    let array_lba = std.bytes.load_u32_le(header, GPT_ENTRY_ARRAY_LBA)
+    if count == 0 || entry_size < 72 || entry_size > 512 || array_lba == 0 {
+        os.utils.bootlog.log("PART: GPT: header rejected: entries ${count_raw} size ${entry_size} array_lba ${array_lba}\n")
+        return .Err(os.fs.error.FsError.NotFat)
+    }
+    let array_bytes: u64 = (try count.checked_mul(entry_size)).ok().ok_or(os.fs.error.FsError.Corrupt)?
+    let array_sectors = rs.div_ceil_u64(array_bytes, 512).to_u32()
+    if (try array_lba.checked_add(array_sectors)).ok().map_or(true, { move end => end > drive.sectors() }) {
+        return .Err(os.fs.error.FsError.NotFat)
+    }
+    let sector_buf: [u8; 512] = [0u8; 512]
+    let sector_cache: u32 = std.u32.MAX
+    for index in 0..count {
+        let byte_offset = index * entry_size
+        let within = byte_offset % 512
+        if within + entry_size > 512 {
+            continue
+        }
+        let sector: u32 = (try array_lba.checked_add((byte_offset / 512).to_u32())).ok().ok_or(os.fs.error.FsError.Corrupt)?
+        if sector != sector_cache {
+            if drive.read_sector(sector, mut sector_buf) is .Err(err) {
+                os.utils.bootlog.log("PART: GPT: entry array read failed at LBA ${sector}: ${err}\n")
+                return .Err(err)
+            }
+            sector_cache = sector
+        }
+        visit(index, sector_buf[within..within + entry_size])
+    }
+    .Ok(())
+}
+
+pub fn mbr_has_partition(drive: os.drivers.block.BlockDevice, signature: Option<view [u8; 16]>, start_lba: u32) -> bool needs { hw.Hw } {
+    let mbr: [u8; 512] = [0u8; 512]
+    if drive.read_sector(0, mut mbr).is_err() || mbr[510] != 0x55 || mbr[511] != 0xAA {
+        return false
+    }
+    if signature is .Some(signature) {
+        if mbr[440..444] != signature[..4] {
+            return false
+        }
+    }
+    rs.any(MBR_ENTRY_OFFSETS, { p1 =>
+        let offset = p1
+        std.bytes.load_u32_le(mbr, offset + 8) == start_lba
+    })
+}
+
+pub fn gpt_has_partition(drive: os.drivers.block.BlockDevice, signature: Option<view [u8; 16]>, start_lba: u32) -> bool needs { hw.Hw } {
+    let header: [u8; 512] = [0u8; 512]
+    if drive.read_sector(1, mut header).is_err() || header[0..8] != GPT_SIGNATURE {
+        return false
+    }
+    let matched: bool = false
+    let _ = gpt_visit_entries(drive, { _, entry =>
+        if matched || le_u64(entry[32..40]) != start_lba.to_u64() {
+            return
+        }
+        if signature is .Some(signature) {
+            let unique_guid: [u8] = entry[16..32]
+            let type_guid: [u8] = entry[0..16]
+            if unique_guid != signature && type_guid != signature {
+                return
+            }
+        }
+        matched = true
+    })
+    matched
+}
+
+pub fn superfloppy_fat(drive: os.drivers.block.BlockDevice) -> bool needs { hw.Hw } {
+    let vbr: [u8; 512] = [0u8; 512]
+    if drive.read_sector(0, mut vbr).is_err() || vbr[510] != 0x55 || vbr[511] != 0xAA {
+        return false
+    }
+    if vbr[0] != 0xEB && vbr[0] != 0xE9 {
+        return false
+    }
+    let bytes_per_sector = std.bytes.load_u16_le(vbr, 11)
+    let reserved_sectors = std.bytes.load_u16_le(vbr, 14)
+    bytes_per_sector == 512 && rs.is_power_of_two_u8(vbr[13]) && reserved_sectors != 0 && (vbr[16] is 1 | 2)
+}
+
+pub const GPT_CANDIDATE_LIMIT: u64 = GPT_MAX_CANDIDATES
+

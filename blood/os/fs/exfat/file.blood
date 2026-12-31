@@ -1,0 +1,114 @@
+namespace os.fs.exfat.file
+
+pub struct ExFatReader {
+    pub layout: os.fs.exfat.layout.Layout
+    pub stream: os.fs.exfat.stream.Stream
+    pub pos: u64
+    pub cluster: u32
+    pub cluster_index: u64
+}
+
+pub fn ExFatReader.new(layout: os.fs.exfat.layout.Layout, stream: os.fs.exfat.stream.Stream) -> ExFatReader {
+    ExFatReader {
+        layout: layout.clone(),
+        stream,
+        pos: 0,
+        cluster: stream.first_cluster,
+        cluster_index: 0,
+    }
+}
+
+pub fn ExFatReader.seek_cluster(mut this: ExFatReader, drive: os.drivers.block.BlockDevice, target: u64) -> Result<u32, os.fs.error.FsError> needs { hw.Hw } {
+    if target >= this.layout.cluster_count.to_u64() {
+        return .Err(os.fs.error.FsError.Corrupt)
+    }
+    if target < this.cluster_index {
+        this.cluster = this.stream.first_cluster
+        this.cluster_index = 0
+    }
+    let power: u64 = 1u64
+    let lam: u64 = 0u64
+    let tortoise = this.cluster
+    while this.cluster_index < target {
+        let next: u32 = os.fs.exfat.fat.next(drive, this.layout, this.cluster)?.ok_or(os.fs.error.FsError.Corrupt)?
+        this.cluster = next
+        this.cluster_index += 1
+        lam += 1
+        if this.cluster == tortoise {
+            return .Err(os.fs.error.FsError.Corrupt)
+        }
+        if lam == power {
+            tortoise = this.cluster
+            power = power.saturating_mul(2)
+            lam = 0
+        }
+    }
+    .Ok(this.cluster)
+}
+
+pub fn ExFatReader.read_raw(mut this: ExFatReader, drive: os.drivers.block.BlockDevice, offset: u64, mut buf_: [u8]) -> Result<u64, os.fs.error.FsError> needs { hw.Hw } {
+    if buf_.is_empty() || offset >= this.stream.data_len {
+        return .Ok(0)
+    }
+    if this.stream.data_len > this.layout.capacity_bytes() {
+        return .Err(os.fs.error.FsError.Corrupt)
+    }
+    let available = this.stream.data_len - offset
+    let len = std.num.min(buf_.len(), available)
+    if this.stream.no_fat_chain {
+        os.fs.exfat.stream.read_contiguous(drive, this.layout, this.stream.first_cluster, offset, mut buf_[..len])?
+        return .Ok(len)
+    }
+    let cluster_size = this.layout.cluster_size.to_u64()
+    let done: u64 = 0u64
+    while done < len {
+        let pos: u64 = (try offset.checked_add(done)).ok().ok_or(os.fs.error.FsError.Corrupt)?
+        let index = pos / cluster_size
+        let within = pos % cluster_size
+        let cluster = this.seek_cluster(drive, index)?
+        let base = this.layout.cluster_lba(cluster)
+        let remaining = cluster_size - within
+        let take = std.num.min((len - done), remaining)
+        if take == 0 {
+            return .Err(os.fs.error.FsError.Corrupt)
+        }
+        let sector = (within / 512).to_u32()
+        let skip = within % 512
+        if skip == 0 && take % 512 == 0 {
+            drive.read_sectors(base + sector, (take / 512).to_u32(), mut buf_[done..done + take])?
+        } else {
+            let count = rs.div_ceil_u64((skip + take), 512).to_u32()
+            let tmp: Vec<u8> = Vec.filled(count.to_u64() * 512, 0u8)
+            drive.read_sectors(base + sector, count, mut tmp)?
+            rs.copy(mut buf_[done..done + take], tmp[skip..skip + take])
+        }
+        done += take
+    }
+    .Ok(len)
+}
+
+
+/// Past `valid_len` the clusters still hold whatever file had them before, so those bytes read as zeros.
+priv fn ExFatReader.read_at_inner(mut this: ExFatReader, drive: os.drivers.block.BlockDevice, offset: u64, mut buf_: [u8]) -> Result<u64, os.fs.error.FsError> needs { hw.Hw } {
+    let got = this.read_raw(drive, offset, mut buf_)?
+    let written = std.num.min(this.stream.valid_len.saturating_sub(offset), got)
+    rs.fill(mut buf_[written..got], 0)
+    .Ok(got)
+}
+
+pub fn ExFatReader.size(this: ExFatReader) -> u64 {
+    this.stream.data_len
+}
+
+pub fn ExFatReader.read(mut this: ExFatReader, drive: os.drivers.block.BlockDevice, mut buf_: [u8]) -> Result<u64, os.fs.error.FsError> needs { hw.Hw } {
+    let got = this.read_at_inner(drive, this.pos, mut buf_)?
+    this.pos += got
+    .Ok(got)
+}
+
+pub fn ExFatReader.read_at(mut this: ExFatReader, drive: os.drivers.block.BlockDevice, offset: u64, mut buf_: [u8]) -> Result<u64, os.fs.error.FsError> needs { hw.Hw } {
+    let got = this.read_at_inner(drive, offset, mut buf_)?
+    this.pos = offset + got
+    .Ok(got)
+}
+

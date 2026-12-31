@@ -1,0 +1,42 @@
+namespace os.fs.detect
+
+priv fn sector() -> [u8; 512] {
+    let sector = [0u8; 512]
+    sector[510] = 0x55
+    sector[511] = 0xAA
+    sector
+}
+
+test "detects ntfs" {
+    let sector = sector()
+    rs.copy(mut sector[3..11], b"NTFS    ")
+    assert probe_sector(sector) == FsKind.Ntfs
+}
+
+test "detects bitlocker" {
+    let sector = sector()
+    rs.copy(mut sector[3..11], b"-FVE-FS-")
+    assert probe_sector(sector) == FsKind.BitLocker
+    assert !FsKind.BitLocker.is_readable()
+}
+
+test "detects exfat" {
+    let sector = sector()
+    rs.copy(mut sector[3..11], b"EXFAT   ")
+    assert probe_sector(sector) == FsKind.ExFat
+}
+
+test "detects fat" {
+    let sector = sector()
+    sector[0] = 0xEB
+    rs.copy(mut sector[11..13], rs.to_le_bytes_u16(512))
+    sector[13] = 8
+    rs.copy(mut sector[14..16], rs.to_le_bytes_u16(32))
+    sector[16] = 2
+    assert probe_sector(sector) == FsKind.Fat
+}
+
+test "rejects empty signature" {
+    assert probe_sector([0u8; 512]) == FsKind.Unknown
+}
+

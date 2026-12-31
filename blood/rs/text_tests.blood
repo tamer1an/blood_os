@@ -1,0 +1,14 @@
+namespace rs
+
+test "lowercase covers the alphabets the console shows" {
+    assert str_to_lowercase("ABZ ÀÞ× ŁŻ ŠŸ ΆΩ") == "abz àþ× łż šÿ άω"
+    assert str_to_lowercase("ЇЄІҐ ЁЯ Ӏ") == "їєіґ ёя ӏ"
+    assert str_to_lowercase("mixed ї 漢") == "mixed ї 漢"
+}
+
+test "utf-16 round trip and unpaired surrogates" {
+    let units = str_encode_utf16("aї😀")
+    assert units.len() == 4
+    assert str_from_utf16(units) == "aї😀"
+    assert str_from_utf16([0xDC00u16, 65, 0xD800]) == "�A�"
+}

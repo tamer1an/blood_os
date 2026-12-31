@@ -1,0 +1,272 @@
+/// The filesystems behind one interface. Each arm takes the state out and puts it back, because a
+/// `match` cannot change what it looks at.
+namespace os.fs.volume
+
+pub enum FileReader {
+    Fat(os.fs.fat.read.FatReader)
+    ExFat(os.fs.exfat.file.ExFatReader)
+    Ntfs(os.fs.ntfs.file.NtfsReader)
+}
+
+pub enum FileWriter {
+    Fat(os.fs.fat.writer.FatWriter)
+    ExFat(os.fs.exfat.writer.ExFatWriter)
+}
+
+pub enum FileSystem {
+    Fat(os.fs.fat.FatFs)
+    ExFat(os.fs.exfat.ExFat)
+    Ntfs(os.fs.ntfs.Ntfs)
+}
+
+pub fn FileReader.size(this: FileReader) -> u64 {
+    match this {
+        .Fat(f) => f.size()
+        .ExFat(f) => f.size()
+        .Ntfs(f) => f.size()
+    }
+}
+
+pub fn FileReader.read(mut this: FileReader, drive: os.drivers.block.BlockDevice, mut buf_: [u8]) -> Result<u64, os.fs.error.FsError> needs { hw.Hw } {
+    let out: Result<u64, os.fs.error.FsError> = .Ok(0)
+    this = match move this {
+        .Fat(f) => {
+            out = f.read(drive, mut buf_)
+            .Fat(f)
+        }
+        .ExFat(f) => {
+            out = f.read(drive, mut buf_)
+            .ExFat(f)
+        }
+        .Ntfs(f) => {
+            out = f.read(drive, mut buf_)
+            .Ntfs(f)
+        }
+    }
+    out
+}
+
+pub fn FileReader.read_at(mut this: FileReader, drive: os.drivers.block.BlockDevice, offset: u64, mut buf_: [u8]) -> Result<u64, os.fs.error.FsError> needs { hw.Hw } {
+    let out: Result<u64, os.fs.error.FsError> = .Ok(0)
+    this = match move this {
+        .Fat(f) => {
+            out = f.read_at(drive, offset, mut buf_)
+            .Fat(f)
+        }
+        .ExFat(f) => {
+            out = f.read_at(drive, offset, mut buf_)
+            .ExFat(f)
+        }
+        .Ntfs(f) => {
+            out = f.read_at(drive, offset, mut buf_)
+            .Ntfs(f)
+        }
+    }
+    out
+}
+
+pub fn FileWriter.write(mut this: FileWriter, drive: os.drivers.block.BlockDevice, buf_: [u8]) -> Result<u64, os.fs.error.FsError> needs { hw.Hw } {
+    let out: Result<u64, os.fs.error.FsError> = .Ok(0)
+    this = match move this {
+        .Fat(f) => {
+            out = f.write(drive, buf_)
+            .Fat(f)
+        }
+        .ExFat(f) => {
+            out = f.write(drive, buf_)
+            .ExFat(f)
+        }
+    }
+    out
+}
+
+pub fn FileWriter.reserve(mut this: FileWriter, drive: os.drivers.block.BlockDevice, size: u64) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    let out: Result<(), os.fs.error.FsError> = .Ok(())
+    this = match move this {
+        .Fat(f) => {
+            out = f.reserve(drive, size)
+            .Fat(f)
+        }
+        .ExFat(f) => {
+            out = f.reserve(drive, size)
+            .ExFat(f)
+        }
+    }
+    out
+}
+
+pub fn FileWriter.finish(mut this: FileWriter, drive: os.drivers.block.BlockDevice) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    let out: Result<(), os.fs.error.FsError> = .Ok(())
+    this = match move this {
+        .Fat(f) => {
+            out = f.finish(drive)
+            .Fat(f)
+        }
+        .ExFat(f) => {
+            out = f.finish(drive)
+            .ExFat(f)
+        }
+    }
+    out
+}
+
+pub fn FileSystem.kind(this: FileSystem) -> os.fs.detect.FsKind {
+    match this {
+        .Fat(_) => .Fat
+        .ExFat(_) => .ExFat
+        .Ntfs(_) => .Ntfs
+    }
+}
+
+pub fn FileSystem.is_writable(this: FileSystem) -> bool {
+    match this {
+        .Fat(_) => true
+        .ExFat(_) => true
+        .Ntfs(_) => false
+    }
+}
+
+pub fn FileSystem.root(this: FileSystem) -> u64 {
+    match this {
+        .Fat(f) => os.fs.fat.fs.root(f)
+        .ExFat(f) => os.fs.exfat.fs.root(f)
+        .Ntfs(f) => f.root()
+    }
+}
+
+pub fn FileSystem.lookup(mut this: FileSystem, drive: os.drivers.block.BlockDevice, dir: u64, name: str) -> Result<os.fs.entry.FsEntry, os.fs.error.FsError> needs { hw.Hw } {
+    let out: Result<os.fs.entry.FsEntry, os.fs.error.FsError> = .Err(.ReadOnlyFs)
+    this = match move this {
+        .Fat(f) => {
+            out = os.fs.fat.fs.lookup(mut f, drive, dir, name)
+            .Fat(f)
+        }
+        .ExFat(f) => {
+            out = os.fs.exfat.fs.lookup(mut f, drive, dir, name)
+            .ExFat(f)
+        }
+        .Ntfs(f) => {
+            out = f.lookup(drive, dir, name)
+            .Ntfs(f)
+        }
+    }
+    out
+}
+
+pub fn FileSystem.read_dir(mut this: FileSystem, drive: os.drivers.block.BlockDevice, dir: u64) -> Result<Vec<os.fs.entry.FsEntry>, os.fs.error.FsError> needs { hw.Hw } {
+    let out: Result<Vec<os.fs.entry.FsEntry>, os.fs.error.FsError> = .Err(.ReadOnlyFs)
+    this = match move this {
+        .Fat(f) => {
+            out = os.fs.fat.fs.read_dir(mut f, drive, dir)
+            .Fat(f)
+        }
+        .ExFat(f) => {
+            out = os.fs.exfat.fs.read_dir(mut f, drive, dir)
+            .ExFat(f)
+        }
+        .Ntfs(f) => {
+            out = f.read_dir(drive, dir)
+            .Ntfs(f)
+        }
+    }
+    out
+}
+
+pub fn FileSystem.open(mut this: FileSystem, drive: os.drivers.block.BlockDevice, entry: os.fs.entry.FsEntry) -> Result<FileReader, os.fs.error.FsError> needs { hw.Hw } {
+    let out: Result<FileReader, os.fs.error.FsError> = .Err(.ReadOnlyFs)
+    this = match move this {
+        .Fat(f) => {
+            out = os.fs.fat.fs.open(mut f, drive, entry)
+            .Fat(f)
+        }
+        .ExFat(f) => {
+            out = os.fs.exfat.fs.open(mut f, drive, entry)
+            .ExFat(f)
+        }
+        .Ntfs(f) => {
+            out = f.open(drive, entry)
+            .Ntfs(f)
+        }
+    }
+    out
+}
+
+pub fn FileSystem.write_file(mut this: FileSystem, drive: os.drivers.block.BlockDevice, dir: u64, name: str, data: [u8]) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    let out: Result<(), os.fs.error.FsError> = .Err(.ReadOnlyFs)
+    this = match move this {
+        .Fat(f) => {
+            out = os.fs.fat.fs.write_file(mut f, drive, dir, name, data)
+            .Fat(f)
+        }
+        .ExFat(f) => {
+            out = os.fs.exfat.fs.write_file(mut f, drive, dir, name, data)
+            .ExFat(f)
+        }
+        .Ntfs(f) => .Ntfs(f)
+    }
+    out
+}
+
+pub fn FileSystem.create_writer(mut this: FileSystem, drive: os.drivers.block.BlockDevice, dir: u64, name: str) -> Result<FileWriter, os.fs.error.FsError> needs { hw.Hw } {
+    let out: Result<FileWriter, os.fs.error.FsError> = .Err(.ReadOnlyFs)
+    this = match move this {
+        .Fat(f) => {
+            out = os.fs.fat.fs.create_writer(mut f, drive, dir, name)
+            .Fat(f)
+        }
+        .ExFat(f) => {
+            out = os.fs.exfat.fs.create_writer(mut f, drive, dir, name)
+            .ExFat(f)
+        }
+        .Ntfs(f) => .Ntfs(f)
+    }
+    out
+}
+
+pub fn FileSystem.create_dir(mut this: FileSystem, drive: os.drivers.block.BlockDevice, dir: u64, name: str) -> Result<u64, os.fs.error.FsError> needs { hw.Hw } {
+    let out: Result<u64, os.fs.error.FsError> = .Err(.ReadOnlyFs)
+    this = match move this {
+        .Fat(f) => {
+            out = os.fs.fat.fs.create_dir(mut f, drive, dir, name)
+            .Fat(f)
+        }
+        .ExFat(f) => {
+            out = os.fs.exfat.fs.create_dir(mut f, drive, dir, name)
+            .ExFat(f)
+        }
+        .Ntfs(f) => .Ntfs(f)
+    }
+    out
+}
+
+pub fn FileSystem.delete_file(mut this: FileSystem, drive: os.drivers.block.BlockDevice, dir: u64, name: str) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    let out: Result<(), os.fs.error.FsError> = .Err(.ReadOnlyFs)
+    this = match move this {
+        .Fat(f) => {
+            out = os.fs.fat.fs.delete_file(mut f, drive, dir, name)
+            .Fat(f)
+        }
+        .ExFat(f) => {
+            out = os.fs.exfat.fs.delete_file(mut f, drive, dir, name)
+            .ExFat(f)
+        }
+        .Ntfs(f) => .Ntfs(f)
+    }
+    out
+}
+
+pub fn FileSystem.delete_dir(mut this: FileSystem, drive: os.drivers.block.BlockDevice, dir: u64, name: str) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    let out: Result<(), os.fs.error.FsError> = .Err(.ReadOnlyFs)
+    this = match move this {
+        .Fat(f) => {
+            out = os.fs.fat.fs.delete_dir(mut f, drive, dir, name)
+            .Fat(f)
+        }
+        .ExFat(f) => {
+            out = os.fs.exfat.fs.delete_dir(mut f, drive, dir, name)
+            .ExFat(f)
+        }
+        .Ntfs(f) => .Ntfs(f)
+    }
+    out
+}

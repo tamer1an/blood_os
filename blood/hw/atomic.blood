@@ -74,6 +74,12 @@ pub struct AtomicsU64 {
     pub len: u64
 }
 
+pub fn AtomicsU64.each(a: AtomicsU64, v: u64) needs { Hw } {
+    for i in 0..a.len {
+        a.at(i).store(v)
+    }
+}
+
 pub fn AtomicsU64.at(a: AtomicsU64, i: u64) -> AtomicU64 {
     assert i < a.len
     AtomicU64 { slot: a.slot + i }
@@ -150,6 +156,12 @@ pub fn AtomicU32.fetch_or(a: AtomicU32, v: u32) -> u32 needs { Hw } {
 pub struct AtomicsU32 {
     pub slot: u64
     pub len: u64
+}
+
+pub fn AtomicsU32.each(a: AtomicsU32, v: u32) needs { Hw } {
+    for i in 0..a.len {
+        a.at(i).store(v)
+    }
 }
 
 pub fn AtomicsU32.at(a: AtomicsU32, i: u64) -> AtomicU32 {
@@ -230,6 +242,12 @@ pub struct AtomicsU16 {
     pub len: u64
 }
 
+pub fn AtomicsU16.each(a: AtomicsU16, v: u16) needs { Hw } {
+    for i in 0..a.len {
+        a.at(i).store(v)
+    }
+}
+
 pub fn AtomicsU16.at(a: AtomicsU16, i: u64) -> AtomicU16 {
     assert i < a.len
     AtomicU16 { slot: a.slot + i }
@@ -308,6 +326,12 @@ pub struct AtomicsU8 {
     pub len: u64
 }
 
+pub fn AtomicsU8.each(a: AtomicsU8, v: u8) needs { Hw } {
+    for i in 0..a.len {
+        a.at(i).store(v)
+    }
+}
+
 pub fn AtomicsU8.at(a: AtomicsU8, i: u64) -> AtomicU8 {
     assert i < a.len
     AtomicU8 { slot: a.slot + i }
@@ -368,6 +392,12 @@ pub fn AtomicBool.fetch_or(a: AtomicBool, v: bool) -> bool needs { Hw } {
 pub struct AtomicsBool {
     pub slot: u64
     pub len: u64
+}
+
+pub fn AtomicsBool.each(a: AtomicsBool, v: bool) needs { Hw } {
+    for i in 0..a.len {
+        a.at(i).store(v)
+    }
 }
 
 pub fn AtomicsBool.at(a: AtomicsBool, i: u64) -> AtomicBool {

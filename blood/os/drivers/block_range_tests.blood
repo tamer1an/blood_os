@@ -1,0 +1,23 @@
+namespace os.drivers.block_range
+
+test "accepts ranges inside the device" {
+    assert valid_lba_range(0, 1, 1)
+    assert valid_lba_range(0, 4096, 4096)
+    assert valid_lba_range(4095, 1, 4096)
+    assert valid_lba_range(4096, 0, 4096)
+}
+
+test "rejects wrapping and past end ranges" {
+    assert !valid_lba_range(4096, 1, 4096)
+    assert !valid_lba_range(4095, 2, 4096)
+    assert !valid_lba_range(std.u32.MAX, 1, std.u32.MAX)
+    assert !valid_lba_range(std.u32.MAX - 1, 4, std.u32.MAX)
+    assert !valid_lba_range(0, 1, 0)
+}
+
+test "buffer size uses checked multiplication" {
+    assert sector_buffer_bytes(0, 512) == .Some(0)
+    assert sector_buffer_bytes(2, 512) == .Some(1024)
+    assert sector_buffer_bytes(std.u32.MAX, 512) == .Some(std.u32.MAX.to_u64() * 512)
+}
+

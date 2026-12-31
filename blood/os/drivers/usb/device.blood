@@ -1,0 +1,188 @@
+namespace os.drivers.usb.device
+
+pub const MAX_ROUTE_DEPTH: u64 = 5
+
+@derive(Copy, Eq, Show)
+pub enum DeviceSpeed {
+    Low
+    Full
+    High
+    Super
+}
+
+pub fn DeviceSpeed.name(this: DeviceSpeed) -> str {
+    match this {
+        DeviceSpeed.Low => "low"
+        DeviceSpeed.Full => "full"
+        DeviceSpeed.High => "high"
+        DeviceSpeed.Super => "super"
+    }
+}
+
+pub fn DeviceSpeed.initial_packet_size(this: DeviceSpeed) -> u16 {
+    match this {
+        DeviceSpeed.Low | DeviceSpeed.Full => 8
+        DeviceSpeed.High => 64
+        DeviceSpeed.Super => 512
+    }
+}
+
+pub fn DeviceSpeed.endpoint_zero_packet(this: DeviceSpeed, descriptor: u8) -> u16 {
+    match this {
+        DeviceSpeed.Low => 8
+        DeviceSpeed.Full => {
+            let reported = descriptor.to_u16()
+            if (reported is 8 | 16 | 32 | 64) {
+                reported
+            } else {
+                64
+            }
+        }
+        DeviceSpeed.High => 64
+        DeviceSpeed.Super => 512
+    }
+}
+
+
+@derive(Copy, Eq, Default)
+pub struct RoutePath {
+    pub ports: [u8; 5]
+    pub depth: u8
+}
+
+pub const RoutePath.EMPTY: RoutePath = RoutePath { ports: [0; 5], depth: 0 }
+pub fn RoutePath.child(this: RoutePath, port: u8) -> RoutePath {
+    let next = this
+    let depth = next.depth.to_u64()
+    if depth < MAX_ROUTE_DEPTH {
+        next.ports[depth] = port & 0x0f
+        next.depth += 1
+    }
+    next
+}
+
+pub fn RoutePath.encode(this: RoutePath) -> u32 {
+    let value: u32 = 0
+    for index in 0..this.depth.to_u64() {
+        value |= this.ports[index].to_u32() << (4 * index).to_u32()
+    }
+    value
+}
+
+pub fn RoutePath.is_empty(this: RoutePath) -> bool {
+    this.depth == 0
+}
+
+pub fn RoutePath.is_prefix_of(this: RoutePath, other: RoutePath) -> bool {
+    if this.depth > other.depth {
+        return false
+    }
+    rs.all([x1 for x1 in 0..this.depth.to_u64()], { index => this.ports[index] == other.ports[index] })
+}
+
+pub fn RoutePath.segments(this: RoutePath) -> Vec<u8> {
+    [this.ports[(x1)] for x1 in 0..this.depth.to_u64()]
+}
+
+
+@derive(Copy)
+pub struct TtRoute {
+    pub hub_address: u8
+    pub port: u8
+}
+
+@derive(Copy)
+pub struct HubRoute {
+    pub hub_address: u8
+    pub hub_port: u8
+    pub tt: Option<TtRoute>
+    pub path: RoutePath
+}
+
+pub fn HubRoute.needs_split(this: HubRoute, device_speed: DeviceSpeed) -> bool {
+    this.tt.is_some() && device_speed != DeviceSpeed.High
+}
+
+
+@derive(Copy)
+pub struct DevicePlacement {
+    pub speed: DeviceSpeed
+    pub route: Option<HubRoute>
+    pub root_port: u8
+}
+
+@derive(Copy)
+pub struct UsbDevice {
+    pub address: u8
+    pub speed: DeviceSpeed
+    pub vendor_id: u16
+    pub product_id: u16
+    pub device_class: u8
+    pub max_packet_size0: u16
+    pub config_value: u8
+    pub num_interfaces: u8
+    pub route: Option<HubRoute>
+    pub root_port: u8
+}
+
+pub fn UsbDevice.path(this: UsbDevice) -> RoutePath {
+    this.route.map_or(RoutePath.EMPTY, { move route => route.path })
+}
+
+
+@derive(Copy, Eq)
+pub struct DeviceKey {
+    pub bus: u8
+    pub device: u8
+    pub function: u8
+    pub root_port: u8
+    pub path: u32
+}
+
+pub fn DeviceKey.new(location: (u8, u8, u8), device: UsbDevice) -> DeviceKey {
+    DeviceKey {
+        bus: location.0,
+        device: location.1,
+        function: location.2,
+        root_port: device.root_port,
+        path: device.path().encode(),
+    }
+}
+
+
+@derive(Copy)
+pub struct UsbTarget {
+    pub address: u8
+    pub speed: DeviceSpeed
+    pub max_packet: u16
+    pub route: Option<HubRoute>
+}
+
+@derive(Copy, Eq)
+pub enum PipeKind {
+    Interrupt
+    Bulk
+}
+
+@derive(Copy)
+pub struct Pipe {
+    pub target: UsbTarget
+    pub endpoint: u8
+    pub max_packet: u16
+    pub interval: u8
+    pub kind: PipeKind
+    pub toggle: bool
+    pub active: bool
+}
+
+pub const MAX_PIPES: u64 = 8
+
+pub fn UsbTarget.new(address: u8, speed: DeviceSpeed, max_packet: u16, route: Option<HubRoute>) -> UsbTarget {
+    UsbTarget { address, speed, max_packet, route }
+}
+
+pub fn UsbTarget.of(device: UsbDevice) -> UsbTarget {
+    UsbTarget.new(device.address, device.speed, device.max_packet_size0, device.route)
+}
+
+

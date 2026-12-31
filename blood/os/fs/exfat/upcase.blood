@@ -1,0 +1,58 @@
+namespace os.fs.exfat.upcase
+
+priv const UPCASE_LIMIT: u64 = 128u64 * 1024
+
+pub struct UpCase {
+    pub table: Vec<u16>
+}
+
+pub fn UpCase.load(
+    drive: os.drivers.block.BlockDevice,
+    layout: os.fs.exfat.layout.Layout,
+    first_cluster: u32,
+    data_len: u64,
+) -> Result<UpCase, os.fs.error.FsError> needs { hw.Hw } {
+    let len = std.num.min(data_len, UPCASE_LIMIT)
+    let bytes: Vec<u8> = Vec.filled(len, 0u8)
+    os.fs.exfat.stream.read_contiguous(drive, layout, first_cluster, 0, mut bytes)?
+    let table: Vec<u16> = Vec.with_capacity(bytes.len() / 2)
+    for i1 in 0..bytes.len() / 2 {
+        let pair = bytes[i1 * 2..(i1 + 1) * 2]
+        table.push(std.bytes.load_u16_le(pair, 0))
+    }
+    .Ok(UpCase { table })
+}
+
+pub fn UpCase.fallback() -> UpCase {
+    UpCase { table: Vec.new() }
+}
+
+pub fn UpCase.len(this: UpCase) -> u64 {
+    this.table.len()
+}
+
+pub fn UpCase.unit(this: UpCase, unit: u16) -> u16 {
+    match rs.at(this.table, unit.to_u64()) {
+        .Some(value) => value
+        .None if unit < 0x80 => rs.to_ascii_uppercase_u8(unit.to_u8()).to_u16()
+        .None => unit
+    }
+}
+
+pub fn UpCase.name_hash(this: UpCase, units: [u16]) -> u16 {
+    let hash: u16 = 0u16
+    for unit in units {
+        let v1 = rs.to_le_bytes_u16(this.unit(unit))
+        for byte in v1 {
+            hash = hash >> 1 | (hash & 1) << 15
+            hash = hash.wrapping_add(byte.to_u16())
+        }
+    }
+    hash
+}
+
+pub fn UpCase.eq(this: UpCase, left: [u16], right: [u16]) -> bool {
+    left.len() == right.len() && rs.all_true([this.unit(left[i1]) == this.unit(right[i1]) for i1 in 0..std.num.min(left.len(), right.len())])
+}
+
+

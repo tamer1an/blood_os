@@ -1,0 +1,70 @@
+namespace os.fs.fat.fs
+
+pub fn root(fs: os.fs.fat.FatFs) -> u64 {
+    os.fs.entry.dir_node(0)
+}
+
+pub fn lookup(mut fs: os.fs.fat.FatFs, drive: os.drivers.block.BlockDevice, dir: u64, name: str) -> Result<os.fs.entry.FsEntry, os.fs.error.FsError> needs { hw.Hw } {
+    let cluster = os.fs.entry.node_cluster(dir)
+    let entries = fs.entries_with_slots(drive, cluster)?
+    for entry in entries {
+        if os.fs.name.name_matches(entry.file.name, name) || os.fs.name.name_matches(entry.file.short_name, name) {
+            return .Ok(fat_entry(entry.file))
+        }
+    }
+    .Err(os.fs.error.FsError.NotFound)
+}
+
+pub fn read_dir(mut fs: os.fs.fat.FatFs, drive: os.drivers.block.BlockDevice, dir: u64) -> Result<Vec<os.fs.entry.FsEntry>, os.fs.error.FsError> needs { hw.Hw } {
+    let cluster = os.fs.entry.node_cluster(dir)
+    let v2 = fs.entries_with_slots(drive, cluster)?
+    .Ok([fat_entry((x2).file) for x2 in v2])
+}
+
+pub fn open(mut fs: os.fs.fat.FatFs, _drive: os.drivers.block.BlockDevice, entry: os.fs.entry.FsEntry) -> Result<os.fs.volume.FileReader, os.fs.error.FsError> {
+    let cluster = os.fs.entry.node_cluster(entry.node)
+    let file = os.fs.fat.FatFile {
+        name: entry.name.clone(),
+        short_name: entry.short_name.clone(),
+        is_dir: entry.is_dir,
+        size: std.num.min(entry.size, std.u32.MAX.to_u64()).to_u32(),
+        first_cluster: cluster,
+    }
+    .Ok(.Fat(os.fs.fat.read.FatReader.new(fs.clone(), move file)))
+}
+
+pub fn write_file(
+    mut fs: os.fs.fat.FatFs,
+    drive: os.drivers.block.BlockDevice,
+    dir: u64,
+    name: str,
+    data: [u8],
+) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    fs.write_file(drive, os.fs.entry.node_cluster(dir), name, data)
+}
+
+pub fn create_writer(mut fs: os.fs.fat.FatFs, drive: os.drivers.block.BlockDevice, dir: u64, name: str) -> Result<os.fs.volume.FileWriter, os.fs.error.FsError> needs { hw.Hw } {
+    .Ok(.Fat(os.fs.fat.writer.FatWriter.create(fs.clone(), drive, os.fs.entry.node_cluster(dir), name)?))
+}
+
+pub fn create_dir(mut fs: os.fs.fat.FatFs, drive: os.drivers.block.BlockDevice, dir: u64, name: str) -> Result<u64, os.fs.error.FsError> needs { hw.Hw } {
+    let cluster = fs.create_dir(drive, os.fs.entry.node_cluster(dir), name)?
+    .Ok(os.fs.entry.dir_node(cluster))
+}
+
+pub fn delete_file(mut fs: os.fs.fat.FatFs, drive: os.drivers.block.BlockDevice, dir: u64, name: str) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    fs.delete_file(drive, os.fs.entry.node_cluster(dir), name)
+}
+
+pub fn delete_dir(mut fs: os.fs.fat.FatFs, drive: os.drivers.block.BlockDevice, dir: u64, name: str) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    fs.delete_dir(drive, os.fs.entry.node_cluster(dir), name)
+}
+
+priv fn fat_entry(file: os.fs.fat.FatFile) -> os.fs.entry.FsEntry {
+    os.fs.entry.FsEntry.new(file.name.clone(), file.short_name.clone(), file.is_dir, file.size.to_u64(), if file.is_dir {
+        os.fs.entry.dir_node(file.first_cluster)
+    } else {
+        os.fs.entry.file_node(file.first_cluster)
+    })
+}
+

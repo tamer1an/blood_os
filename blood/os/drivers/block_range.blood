@@ -1,0 +1,11 @@
+namespace os.drivers.block_range
+
+pub fn valid_lba_range(start_lba: u32, count: u32, sectors: u32) -> bool {
+    let end = start_lba.to_u64() + count.to_u64()
+    end <= sectors.to_u64()
+}
+
+pub fn sector_buffer_bytes(count: u32, sector_size: u64) -> Option<u64> {
+    (try count.to_u64().checked_mul(sector_size)).ok()
+}
+

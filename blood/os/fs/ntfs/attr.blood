@@ -1,0 +1,194 @@
+namespace os.fs.ntfs.attr
+
+priv const LIST_HEADER: u64 = 26
+
+priv const MAX_LIST_ENTRIES: u64 = 1024
+
+pub const MAX_MERGED_RUNS: u64 = 8192
+
+@derive(Show)
+pub struct ListEntry {
+    pub kind: u32
+    pub name: Vec<u16>
+    pub lowest_vcn: u64
+    pub record: u64
+    pub sequence: u16
+}
+
+@derive(Show)
+pub struct FileName {
+    pub parent: u64
+    pub size: u64
+    pub flags: u32
+    pub namespace_: u8
+    pub name: Vec<u16>
+}
+
+pub fn parse_list(bytes: [u8]) -> Result<Vec<ListEntry>, os.fs.error.FsError> {
+    let entries: Vec<ListEntry> = Vec.new()
+    let pos: u64 = 0u64
+    while pos < bytes.len() {
+        if entries.len() >= MAX_LIST_ENTRIES {
+            return .Err(os.fs.error.FsError.BufferTooSmall)
+        }
+        let remaining = bytes.len() - pos
+        if remaining < LIST_HEADER {
+            return .Err(os.fs.error.FsError.Corrupt)
+        }
+        let kind = std.bytes.load_u32_le(bytes, pos)
+        let length = std.bytes.load_u16_le(bytes, pos + 4).to_u64()
+        if length < LIST_HEADER || length > remaining {
+            return .Err(os.fs.error.FsError.Corrupt)
+        }
+        let name_len = bytes[pos + 6].to_u64()
+        let name_offset = bytes[pos + 7].to_u64()
+        let name: Vec<u16> = if name_len == 0 {
+            Vec.new()
+        } else {
+            let name_bytes: u64 = (try name_len.checked_mul(2)).ok().ok_or(os.fs.error.FsError.Corrupt)?
+            let name_end: u64 = (try name_offset.checked_add(name_bytes)).ok().ok_or(os.fs.error.FsError.Corrupt)?
+            if name_offset < LIST_HEADER || name_end > length {
+                return .Err(os.fs.error.FsError.Corrupt)
+            }
+            let units: Vec<u16> = Vec.new()
+            rs.try_reserve_exact(mut units, name_len).map_err({ move _ => os.fs.error.FsError.BufferTooSmall })?
+            for index in 0..name_len {
+                let at = pos + name_offset + index * 2
+                units.push(std.bytes.load_u16_le(bytes, at))
+            }
+            units
+        }
+        let lowest_vcn = std.bytes.load_u64_le(bytes, pos + 8)
+        let reference = std.bytes.load_u64_le(bytes, pos + 16)
+        if rs.try_reserve(mut entries, 1).is_err() {
+            return .Err(os.fs.error.FsError.BufferTooSmall)
+        }
+        entries.push(ListEntry {
+            kind,
+            name,
+            lowest_vcn,
+            record: reference & 0x0000_FFFF_FFFF_FFFF,
+            sequence: (reference >> 48).to_u16(),
+        })
+        pos += length
+    }
+    .Ok(entries)
+}
+
+pub fn merge_segments(segments: [os.fs.ntfs.record.Attribute], cluster_size: u32) -> Result<os.fs.ntfs.record.Attribute, os.fs.error.FsError> {
+    if segments.is_empty() || cluster_size == 0 {
+        return .Err(os.fs.error.FsError.Corrupt)
+    }
+    let resident: Option<Vec<u8>> = .None
+    let non_resident: Vec<os.fs.ntfs.record.NonResident> = Vec.new()
+    rs.try_reserve_exact(mut non_resident, segments.len()).map_err({ move _ => os.fs.error.FsError.BufferTooSmall })?
+    for attr in segments {
+        if attr.kind != os.fs.ntfs.record.ATTR_DATA || !attr.name.is_empty() {
+            return .Err(os.fs.error.FsError.Corrupt)
+        }
+        match (attr.resident, attr.non_resident) {
+            (.Some(value), .None) => {
+                if resident.is_some() || !non_resident.is_empty() {
+                    return .Err(os.fs.error.FsError.Corrupt)
+                }
+                let copy: Vec<u8> = Vec.new()
+                rs.try_reserve_exact(mut copy, value.len()).map_err({ move _ => os.fs.error.FsError.BufferTooSmall })?
+                copy.push_bytes(value)
+                resident = .Some(copy)
+            }
+            (.None, .Some(data)) => {
+                if resident.is_some() {
+                    return .Err(os.fs.error.FsError.Corrupt)
+                }
+                non_resident.push(data.clone())
+            }
+            _ => return .Err(os.fs.error.FsError.Corrupt)
+        }
+    }
+    if resident is .Some(value) {
+        return .Ok(os.fs.ntfs.record.Attribute {
+            kind: os.fs.ntfs.record.ATTR_DATA,
+            name: Vec.new(),
+            resident: .Some(value),
+            non_resident: .None,
+        })
+    }
+    non_resident.sort_by_key({ segment => segment.lowest_vcn })
+    if non_resident[0].lowest_vcn != 0 {
+        return .Err(os.fs.error.FsError.Corrupt)
+    }
+    let data_size = non_resident[0].data_size
+    let initialized_size = non_resident[0].initialized_size
+    if initialized_size > data_size {
+        return .Err(os.fs.error.FsError.Corrupt)
+    }
+    let total_runs: u64 = 0u64
+    for segment in non_resident {
+        total_runs = (try total_runs.checked_add(segment.runs.len())).ok().ok_or(os.fs.error.FsError.BufferTooSmall)?
+    }
+    if total_runs > MAX_MERGED_RUNS {
+        return .Err(os.fs.error.FsError.BufferTooSmall)
+    }
+    let runs: Vec<os.fs.ntfs.runlist.Run> = Vec.new()
+    rs.try_reserve_exact(mut runs, total_runs).map_err({ move _ => os.fs.error.FsError.BufferTooSmall })?
+    let expected_vcn: u64 = 0u64
+    for segment in non_resident {
+        if segment.lowest_vcn != expected_vcn {
+            return .Err(os.fs.error.FsError.Corrupt)
+        }
+        for run in segment.runs {
+            if run.clusters == 0 || run.vcn != expected_vcn {
+                return .Err(os.fs.error.FsError.Corrupt)
+            }
+            if runs.len() >= MAX_MERGED_RUNS {
+                return .Err(os.fs.error.FsError.BufferTooSmall)
+            }
+            runs.push(run)
+            expected_vcn = (try expected_vcn.checked_add(run.clusters)).ok().ok_or(os.fs.error.FsError.Corrupt)?
+        }
+    }
+    let total_bytes: u64 = (try expected_vcn.checked_mul(cluster_size.to_u64())).ok().ok_or(os.fs.error.FsError.Corrupt)?
+    if data_size > total_bytes {
+        return .Err(os.fs.error.FsError.Corrupt)
+    }
+    .Ok(os.fs.ntfs.record.Attribute {
+        kind: os.fs.ntfs.record.ATTR_DATA,
+        name: Vec.new(),
+        resident: .None,
+        non_resident: .Some(os.fs.ntfs.record.NonResident { runs, lowest_vcn: 0, data_size, initialized_size }),
+    })
+}
+
+pub fn parse_file_name(bytes: [u8]) -> Result<FileName, os.fs.error.FsError> {
+    if bytes.len() < 66 {
+        return .Err(os.fs.error.FsError.Corrupt)
+    }
+    let name_len = bytes[64].to_u64()
+    if 66 + name_len * 2 > bytes.len() {
+        return .Err(os.fs.error.FsError.Corrupt)
+    }
+    let parent = std.bytes.load_u64_le(bytes, 0)
+    let size = std.bytes.load_u64_le(bytes, 48)
+    let flags = std.bytes.load_u32_le(bytes, 56)
+    let namespace_ = bytes[65]
+    let name: Vec<u16> = Vec.new()
+    rs.try_reserve_exact(mut name, name_len).map_err({ move _ => os.fs.error.FsError.BufferTooSmall })?
+    for index in 0..name_len {
+        let at = 66 + index * 2
+        name.push(std.bytes.load_u16_le(bytes, at))
+    }
+    .Ok(FileName { parent, size, flags, namespace_, name })
+}
+
+pub fn data(record: os.fs.ntfs.record.FileRecord) -> Option<os.fs.ntfs.record.Attribute> {
+    rs.find(record.attrs, { attr => attr.kind == os.fs.ntfs.record.ATTR_DATA && attr.name.is_empty() })
+}
+
+pub fn index_root(record: os.fs.ntfs.record.FileRecord) -> Option<os.fs.ntfs.record.Attribute> {
+    rs.find(record.attrs, { attr => attr.kind == os.fs.ntfs.record.ATTR_INDEX_ROOT })
+}
+
+pub fn index_allocation(record: os.fs.ntfs.record.FileRecord) -> Option<os.fs.ntfs.record.Attribute> {
+    rs.find(record.attrs, { attr => attr.kind == os.fs.ntfs.record.ATTR_INDEX_ALLOCATION })
+}
+

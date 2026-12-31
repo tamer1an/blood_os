@@ -1,0 +1,49 @@
+namespace os.fs.context
+
+priv fn name(text: str) -> str {
+    text.clone()
+}
+
+test "empty context displays the mount root" {
+    assert FsContext.default().display() == "A:\\"
+}
+
+test "drive letters wrap after z" {
+    assert format_path(0, []) == "A:\\"
+    assert format_path(25, []) == "Z:\\"
+    assert format_path(26, []) == "A:\\"
+    assert format_path(28, []) == "C:\\"
+}
+
+test "nested stack builds a trailing separator path" {
+    let stack = [(name("Users"), 0u64), (name("mind"), 4u64)]
+    assert format_path(1, stack) == "B:\\Users\\mind\\"
+}
+
+test "context reports its identity" {
+    let key = MountKey { drive: 2, start_lba: 2048, number: 1 }
+    let stack = [(name("docs"), 7u64)]
+    let context = FsContext.new(key, 9, [("docs", 7u64)])
+    assert context.mount() == key
+    assert context.dir() == 9
+    assert context.stack().len() == 1
+    assert context.display() == "C:\\docs\\"
+}
+
+test "cloned contexts are independent" {
+    let key = MountKey.default()
+    let original = FsContext.new(key, 3, [(name("a"), 0u64)])
+    let copy = original.clone()
+    copy = FsContext.new(key, 4, [(name("b"), 0u64)])
+    assert original.display() == "A:\\a\\"
+    assert copy.display() == "A:\\b\\"
+}
+
+test "file target keeps its location" {
+    let key = MountKey { drive: 0, start_lba: 0, number: 0 }
+    let target = FileTarget.new(key, 12, name("note.txt"))
+    assert target.mount() == key
+    assert target.dir() == 12
+    assert target.name() == "note.txt"
+}
+

@@ -1,0 +1,169 @@
+namespace os.fs.exfat.stream
+
+@derive(Copy, Show)
+pub struct Stream {
+    pub first_cluster: u32
+    pub data_len: u64
+    pub valid_len: u64
+    pub no_fat_chain: bool
+}
+
+pub struct Cursor {
+    pub stream: Stream
+    pub cluster: u32
+    pub index: u64
+    pub done: bool
+}
+
+pub fn Cursor.new(stream: Stream) -> Cursor {
+    Cursor {
+        stream,
+        cluster: stream.first_cluster,
+        index: 0,
+        done: stream.first_cluster < 2 || stream.data_len == 0,
+    }
+}
+
+pub fn Cursor.cluster(this: Cursor) -> u32 {
+    this.cluster
+}
+
+pub fn Cursor.done(this: Cursor) -> bool {
+    this.done
+}
+
+pub fn Cursor.advance(mut this: Cursor, drive: os.drivers.block.BlockDevice, layout: os.fs.exfat.layout.Layout) -> Result<bool, os.fs.error.FsError> needs { hw.Hw } {
+    if this.done {
+        return .Ok(false)
+    }
+    if this.stream.data_len != std.u64.MAX && (this.index + 1) * layout.cluster_size.to_u64() >= this.stream.data_len {
+        this.done = true
+        return .Ok(false)
+    }
+    if this.index + 1 >= layout.cluster_count.to_u64() {
+        this.done = true
+        return .Ok(false)
+    }
+    let next: u32 = if this.stream.no_fat_chain {
+        this.cluster + 1
+    } else {
+        match os.fs.exfat.fat.next(drive, layout, this.cluster)? {
+            .Some(value) => value
+            .None => {
+                this.done = true
+                return .Ok(false)
+            }
+        }
+    }
+    if !layout.valid_cluster(next) {
+        this.done = true
+        return .Ok(false)
+    }
+    this.cluster = next
+    this.index += 1
+    .Ok(true)
+}
+
+
+pub fn read_contiguous(
+    drive: os.drivers.block.BlockDevice,
+    layout: os.fs.exfat.layout.Layout,
+    first_cluster: u32,
+    offset: u64,
+    mut buf_: [u8],
+) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    let cluster_size = layout.cluster_size.to_u64()
+    let pos = offset
+    let done: u64 = 0u64
+    while done < buf_.len() {
+        let index = pos / cluster_size
+        let within = pos % cluster_size
+        let cluster = first_cluster.to_u64() + index
+        if cluster > layout.last_cluster().to_u64() {
+            return .Err(os.fs.error.FsError.Corrupt)
+        }
+        let base = layout.cluster_lba(cluster.to_u32())
+        let remaining = cluster_size - within
+        let take = std.num.min((buf_.len() - done), remaining)
+        let sector = (within / 512).to_u32()
+        let skip = within % 512
+        if skip == 0 && take % 512 == 0 {
+            drive.read_sectors(base + sector, (take / 512).to_u32(), mut buf_[done..done + take])?
+        } else {
+            let count = rs.div_ceil_u64((skip + take), 512).to_u32()
+            let tmp: Vec<u8> = Vec.filled(count.to_u64() * 512, 0u8)
+            drive.read_sectors(base + sector, count, mut tmp)?
+            rs.copy(mut buf_[done..done + take], tmp[skip..skip + take])
+        }
+        pos += take
+        done += take
+    }
+    .Ok(())
+}
+
+pub fn write_contiguous(
+    drive: os.drivers.block.BlockDevice,
+    layout: os.fs.exfat.layout.Layout,
+    first_cluster: u32,
+    offset: u64,
+    buf_: [u8],
+) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    let cluster_size = layout.cluster_size.to_u64()
+    let pos = offset
+    let done: u64 = 0u64
+    while done < buf_.len() {
+        let index = pos / cluster_size
+        let within = pos % cluster_size
+        let cluster = first_cluster.to_u64() + index
+        if cluster > layout.last_cluster().to_u64() {
+            return .Err(os.fs.error.FsError.Corrupt)
+        }
+        let base = layout.cluster_lba(cluster.to_u32())
+        let remaining = cluster_size - within
+        let take = std.num.min((buf_.len() - done), remaining)
+        let sector = (within / 512).to_u32()
+        let skip = within % 512
+        if skip == 0 && take % 512 == 0 {
+            drive.write_sectors(base + sector, (take / 512).to_u32(), buf_[done..done + take])?
+        } else {
+            let count = rs.div_ceil_u64((skip + take), 512).to_u32()
+            let tmp: Vec<u8> = Vec.filled(count.to_u64() * 512, 0u8)
+            drive.read_sectors(base + sector, count, mut tmp)?
+            rs.copy(mut tmp[skip..skip + take], buf_[done..done + take])
+            drive.write_sectors(base + sector, count, tmp)?
+        }
+        pos += take
+        done += take
+    }
+    .Ok(())
+}
+
+pub fn write_clusters(drive: os.drivers.block.BlockDevice, layout: os.fs.exfat.layout.Layout, clusters: [u32], data: [u8]) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    let cluster_size = layout.cluster_size.to_u64()
+    let pos: u64 = 0u64
+    for cluster in clusters {
+        if pos >= data.len() {
+            break
+        }
+        let base = layout.cluster_lba(cluster)
+        let take = std.num.min((data.len() - pos), cluster_size)
+        let full = take / 512
+        if full > 0 {
+            drive.write_sectors(base, full.to_u32(), data[pos..pos + full * 512])?
+        }
+        let rem = take % 512
+        if rem > 0 {
+            let sector: [u8; 512] = [0u8; 512]
+            rs.copy(mut sector[..rem], data[pos + full * 512..pos + take])
+            drive.write_sector(base + full.to_u32(), sector)?
+        }
+        let zero: [u8; 512] = [0u8; 512]
+        let start = rs.div_ceil_u64(take, 512).to_u32()
+        for sector in start..layout.sectors_per_cluster {
+            drive.write_sector(base + sector, zero)?
+        }
+        pos += take
+    }
+    .Ok(())
+}
+

@@ -1,0 +1,61 @@
+namespace os.units.entry
+
+priv fn item(name: str, is_dir: bool) -> os.fs.entry.FsEntry {
+    os.fs.entry.FsEntry.new(name.clone(), rs.empty_str(), is_dir, 0, 0)
+}
+
+priv fn names(entries: [os.fs.entry.FsEntry]) -> Vec<str> {
+    [(x1).name.clone() for x1 in entries]
+}
+
+
+test "dirs come before files" {
+    let entries = [
+        item("zeta.txt", false),
+        item("alpha.txt", false),
+        item("Models", true),
+        item("Boot", true),
+    ]
+    os.fs.entry.sort_for_listing(mut entries)
+    assert names(entries) == ["Boot", "Models", "alpha.txt", "zeta.txt"]
+}
+
+test "ordering ignores case" {
+    let entries = [
+        item("gamma", false),
+        item("Beta", false),
+        item("alpha", false),
+        item("Delta", false),
+    ]
+    os.fs.entry.sort_for_listing(mut entries)
+    assert names(entries) == ["alpha", "Beta", "Delta", "gamma"]
+}
+
+test "ordering handles cyrillic" {
+    let entries = [
+        item("Ялинка", false),
+        item("абетка", false),
+        item("Бджола", false),
+    ]
+    os.fs.entry.sort_for_listing(mut entries)
+    assert names(entries) == ["абетка", "Бджола", "Ялинка"]
+}
+
+test "case only ties are deterministic" {
+    let entries = [item("readme.txt", false), item("README.txt", false)]
+    os.fs.entry.sort_for_listing(mut entries)
+    assert names(entries) == ["README.txt", "readme.txt"]
+}
+
+test "directories sort among themselves" {
+    let entries = [
+        item("b.txt", false),
+        item("Src", true),
+        item("Docs", true),
+        item("a.txt", false),
+        item("Assets", true),
+    ]
+    os.fs.entry.sort_for_listing(mut entries)
+    assert names(entries) == ["Assets", "Docs", "Src", "a.txt", "b.txt"]
+}
+

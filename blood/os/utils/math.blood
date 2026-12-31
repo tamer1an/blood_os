@@ -1,0 +1,5 @@
+namespace os.utils.math
+
+pub fn format_size(bytes: u64) -> str {
+    common.format.format_size_into(bytes)
+}

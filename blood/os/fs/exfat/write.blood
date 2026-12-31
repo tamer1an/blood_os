@@ -1,0 +1,158 @@
+namespace os.fs.exfat.write
+
+priv const INSERT_ATTEMPTS: u64 = 4
+
+pub fn insert_set(
+    mut fs: os.fs.exfat.ExFat,
+    drive: os.drivers.block.BlockDevice,
+    dir_node: u64,
+    dir_stream: os.fs.exfat.stream.Stream,
+    entries: [[u8; 32]],
+) -> Result<(Vec<os.fs.exfat.dir.EntryPos>, os.fs.exfat.stream.Stream), os.fs.error.FsError> needs { hw.Hw } {
+    let needed = entries.len().to_u32()
+    let stream = dir_stream
+    for _ in 0..INSERT_ATTEMPTS {
+        if os.fs.exfat.dir.find_free_run(drive, fs.layout, stream, needed)? is .Some(run) {
+            if run.tail.is_some() || !run.at_end {
+                os.fs.exfat.dir.write_set(drive, run.slots, entries)?
+                return .Ok((run.slots, stream))
+            }
+        }
+        stream = os.fs.exfat.clusters.extend_dir(fs, drive, stream)?
+        fs.set_node_stream(dir_node, stream)
+        fs.refresh_dir_entry(drive, dir_node, stream)?
+    }
+    .Err(os.fs.error.FsError.NoSpace)
+}
+
+pub fn write_file(
+    mut fs: os.fs.exfat.ExFat,
+    drive: os.drivers.block.BlockDevice,
+    dir_node: u64,
+    name: str,
+    data: [u8],
+) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    let node = fs.node(dir_node)?
+    if !node.is_dir {
+        return .Err(os.fs.error.FsError.DirNotFound)
+    }
+    let name = name.trim()
+    let units = os.fs.exfat.entry.encode_name(name)?
+    let hash = fs.upcase.name_hash(units)
+    let size = os.fs.exfat.clusters.cluster_size(fs.layout)
+    if size == 0 {
+        return .Err(os.fs.error.FsError.Corrupt)
+    }
+    let needed = rs.div_ceil_u64(data.len(), size).to_u32()
+    let existing = os.fs.exfat.dir.find_set(drive, fs.layout, fs.upcase, node.stream, name)?
+    if (existing is .Some(set) && set.is_dir()) {
+        return .Err(os.fs.error.FsError.Exists)
+    }
+    let allocation = os.fs.exfat.clusters.allocate(fs, drive, existing, needed)?
+    os.fs.exfat.stream.write_clusters(drive, fs.layout, allocation.clusters, data)?
+    let no_fat_chain = os.fs.exfat.clusters.finalize_chain(fs, drive, allocation.clusters)?
+    let stream = os.fs.exfat.stream.Stream {
+        first_cluster: rs.first(allocation.clusters).unwrap_or(0),
+        data_len: data.len(),
+        valid_len: data.len(),
+        no_fat_chain,
+    }
+    if existing is .Some(set) {
+        let raw = set.raw.clone()
+        os.fs.exfat.dir.refresh_stream(mut raw, stream)
+        os.fs.exfat.dir.write_set(drive, set.slots, raw)?
+        fs.update_node_at(set.pos, stream)
+        os.fs.exfat.clusters.free_clusters(fs, drive, allocation.excess)?
+        drive.sync()
+        return .Ok(())
+    }
+    let entries = os.fs.exfat.dir.build_set(units, hash, os.fs.exfat.entry.ATTR_ARCHIVE, stream)
+    match insert_set(mut fs, drive, dir_node, node.stream, entries) {
+        .Ok(_) => {
+            drive.sync()
+            .Ok(())
+        }
+        .Err(err) => {
+            os.fs.exfat.clusters.free_clusters(fs, drive, allocation.clusters)?
+            .Err(err)
+        }
+    }
+}
+
+pub fn create_dir(mut fs: os.fs.exfat.ExFat, drive: os.drivers.block.BlockDevice, dir_node: u64, name: str) -> Result<u64, os.fs.error.FsError> needs { hw.Hw } {
+    let node = fs.node(dir_node)?
+    if !node.is_dir {
+        return .Err(os.fs.error.FsError.DirNotFound)
+    }
+    let name = name.trim()
+    let units = os.fs.exfat.entry.encode_name(name)?
+    let hash = fs.upcase.name_hash(units)
+    if os.fs.exfat.dir.find_set(drive, fs.layout, fs.upcase, node.stream, name)?.is_some() {
+        return .Err(os.fs.error.FsError.Exists)
+    }
+    let size = os.fs.exfat.clusters.cluster_size(fs.layout)
+    let .Some(extra) = fs.bitmap.allocate(drive, fs.layout, 1, node.stream.first_cluster)? else {
+        return .Err(os.fs.error.FsError.NoSpace)
+    }
+    let cluster = rs.remove(mut extra, 0)
+    fs.layout.zero_cluster(drive, cluster)?
+    os.fs.exfat.fat.write(drive, fs.layout, cluster, os.fs.exfat.fat.FAT_EOC)?
+    let stream = os.fs.exfat.stream.Stream { first_cluster: cluster, data_len: size, valid_len: size, no_fat_chain: false }
+    let entries = os.fs.exfat.dir.build_set(units, hash, os.fs.exfat.entry.ATTR_DIRECTORY, stream)
+    match insert_set(mut fs, drive, dir_node, node.stream, entries) {
+        .Ok((slots, parent)) => {
+            let pos: os.fs.exfat.dir.EntryPos = rs.first(slots).ok_or(os.fs.error.FsError.NoSpace)?
+            fs.add_node(.Some((parent, pos)), stream, true)
+        }
+        .Err(err) => {
+            os.fs.exfat.clusters.free_clusters(fs, drive, [cluster])?
+            .Err(err)
+        }
+    }
+}
+
+pub fn delete_dir(mut fs: os.fs.exfat.ExFat, drive: os.drivers.block.BlockDevice, dir_node: u64, name: str) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    let node = fs.node(dir_node)?
+    if !node.is_dir {
+        return .Err(os.fs.error.FsError.DirNotFound)
+    }
+    let set: os.fs.exfat.dir.EntrySet = os.fs.exfat.dir.find_set(drive, fs.layout, fs.upcase, node.stream, name.trim())?.ok_or(os.fs.error.FsError.NotFound)?
+    if !set.is_dir() {
+        return .Err(os.fs.error.FsError.NotDir)
+    }
+    let has_entries: bool = false
+    os.fs.exfat.dir.walk_sets(drive, fs.layout, set.stream(), { _ =>
+        has_entries = true
+        .Ok(false)
+    })?
+    if has_entries {
+        return .Err(os.fs.error.FsError.DirNotEmpty)
+    }
+    let clusters = os.fs.exfat.clusters.stream_clusters(fs, drive, set.stream())?
+    let raw = set.raw.clone()
+    for entry in mut raw {
+        entry[0] &= 0x7F
+    }
+    os.fs.exfat.dir.write_set(drive, set.slots, raw)?
+    fs.forget_node(set.pos)
+    os.fs.exfat.clusters.free_clusters(fs, drive, clusters)
+}
+
+pub fn delete_file(mut fs: os.fs.exfat.ExFat, drive: os.drivers.block.BlockDevice, dir_node: u64, name: str) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    let node = fs.node(dir_node)?
+    if !node.is_dir {
+        return .Err(os.fs.error.FsError.DirNotFound)
+    }
+    let set: os.fs.exfat.dir.EntrySet = os.fs.exfat.dir.find_set(drive, fs.layout, fs.upcase, node.stream, name.trim())?.ok_or(os.fs.error.FsError.NotFound)?
+    if set.is_dir() {
+        return .Err(os.fs.error.FsError.IsDir)
+    }
+    let clusters = os.fs.exfat.clusters.stream_clusters(fs, drive, set.stream())?
+    let raw = set.raw.clone()
+    for entry in mut raw {
+        entry[0] &= 0x7F
+    }
+    os.fs.exfat.dir.write_set(drive, set.slots, raw)?
+    os.fs.exfat.clusters.free_clusters(fs, drive, clusters)
+}
+

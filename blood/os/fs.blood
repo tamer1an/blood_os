@@ -1,0 +1,11 @@
+namespace os.fs
+
+pub fn partition_label(drive: os.drivers.block.BlockDevice, part: os.fs.partition.PartitionInfo) -> Option<str> needs { hw.Hw } {
+    match part.fs {
+        os.fs.detect.FsKind.Fat => os.fs.fat.volume_label_at(drive, part.start_lba)
+        os.fs.detect.FsKind.ExFat => os.fs.exfat.volume_label_at(drive, part.start_lba)
+        os.fs.detect.FsKind.Ntfs => os.fs.ntfs.volume_label_at(drive, part.start_lba, part.sectors)
+        os.fs.detect.FsKind.BitLocker | os.fs.detect.FsKind.Unknown => .None
+    }
+}
+

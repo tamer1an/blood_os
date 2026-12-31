@@ -1,0 +1,76 @@
+namespace os.utils.events
+
+priv const CAPACITY: u64 = 64
+
+pub enum EventText {
+    Msg(common.i18n.Msg)
+    Drive { id: u8, suffix: common.i18n.Msg }
+    DriveModel { id: u8, model: str }
+    Text(str)
+}
+
+pub fn EventText.resolve(this: EventText) -> str needs { hw.Hw } {
+    match this {
+        EventText.Msg(msg) => os.utils.i18n.tr(msg).clone()
+        EventText.Drive { id, suffix } => {
+            let text = os.utils.i18n.tr(common.i18n.Msg.EventDrivePrefix).clone()
+            text.push_scalar(('A' + id % 26).to_u32())
+            text.push(os.utils.i18n.tr(suffix))
+            text
+        }
+        EventText.DriveModel { id, model } => {
+            let text = os.utils.i18n.tr(common.i18n.Msg.EventDrivePrefix).clone()
+            text.push_scalar(('A' + id % 26).to_u32())
+            text.push(": ")
+            text.push(model)
+            text
+        }
+        EventText.Text(text) => text.clone()
+    }
+}
+
+
+pub struct Event {
+    pub secs: u32
+    pub text: EventText
+    pub warn: bool
+}
+
+pub const EVENTS: hw.Lock<Vec<Event>> = hw.Lock<Vec<Event>> { slot: 1101, key: std.hot.box_key<Vec<Event>>() }
+
+pub fn record_msg(msg: common.i18n.Msg) needs { hw.Hw } {
+    push(EventText.Msg(msg), false)
+}
+
+pub fn record_event(move text: EventText) needs { hw.Hw } {
+    push(move text, false)
+}
+
+pub fn warn(move text: str) needs { hw.Hw } {
+    push(EventText.Text(text), true)
+}
+
+pub fn warn_msg(msg: common.i18n.Msg) needs { hw.Hw } {
+    push(EventText.Msg(msg), true)
+}
+
+priv fn push(move text: EventText, warn: bool) needs { hw.Hw } {
+    if (text is EventText.Text(value) && value.is_empty()) {
+        return
+    }
+    let secs = os.utils.cmos.seconds_of_day()
+    let (events_lease, events) = EVENTS.lock()
+    defer EVENTS.unlock(move events_lease, move events)
+    if events.len() >= CAPACITY {
+        let _ = rs.remove(mut events, 0)
+    }
+    events.push(Event { secs, text, warn })
+}
+
+pub fn recent(count: u64) -> Vec<Event> needs { hw.Hw } {
+    let (events_lease, events) = EVENTS.lock()
+    defer EVENTS.unlock(move events_lease, move events)
+    let start = events.len().saturating_sub(count)
+    events[start..].to_vec()
+}
+

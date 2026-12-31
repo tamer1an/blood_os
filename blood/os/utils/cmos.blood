@@ -1,0 +1,176 @@
+namespace os.utils.cmos
+
+priv const INDEX: u16 = 0x70
+
+priv const DATA: u16 = 0x71
+
+priv const REG_A: u8 = 0x0A
+
+priv const REG_B: u8 = 0x0B
+
+priv const REG_SECOND: u8 = 0x00
+
+priv const REG_MINUTE: u8 = 0x02
+
+priv const REG_HOUR: u8 = 0x04
+
+priv const REG_DAY: u8 = 0x07
+
+priv const REG_MONTH: u8 = 0x08
+
+priv const REG_YEAR: u8 = 0x09
+
+priv const REG_CENTURY: u8 = 0x32
+
+priv const UIP: u8 = 1u8 << 7
+
+priv const DM_BINARY: u8 = 1u8 << 2
+
+priv const HOUR_24: u8 = 1u8 << 1
+
+priv const HOUR_PM: u8 = 1u8 << 7
+
+priv const UIP_WAIT_TSC: u64 = 1u64 << 33
+
+priv const MIN_YEAR: u16 = 1980
+
+priv const MAX_YEAR: u16 = 2107
+
+priv const READ_ATTEMPTS: u64 = 4
+
+priv const CLOCK_CACHE_MS: u64 = 200
+
+pub const CLOCK: hw.AtomicU32 = hw.AtomicU32 { slot: 1099 }
+
+pub const CLOCK_AT: hw.AtomicU64 = hw.AtomicU64 { slot: 1100 }
+
+@derive(Copy, Eq)
+pub struct DateTime {
+    pub year: u16
+    pub month: u8
+    pub day: u8
+    pub hour: u8
+    pub minute: u8
+    pub second: u8
+}
+
+pub fn read(index: u8) -> u8 needs { hw.Hw } {
+    {
+        hw.Hw.outb(INDEX, index)
+        hw.Hw.inb(DATA)
+    }
+}
+
+pub fn update_in_progress() -> bool needs { hw.Hw } {
+    read(REG_A) & UIP != 0
+}
+
+pub fn wait_uip(expected: bool) -> bool needs { hw.Hw } {
+    let deadline = os.utils.timer.read_tsc().wrapping_add(UIP_WAIT_TSC)
+    while update_in_progress() != expected {
+        if os.utils.timer.read_tsc() >= deadline {
+            return false
+        }
+        hw.Hw.pause()
+    }
+    true
+}
+
+pub fn seconds_of_day() -> u32 needs { hw.Hw } {
+    if !os.utils.timer.has_time_source() {
+        return read_seconds_of_day()
+    }
+    let now = os.utils.timer.uptime_ms()
+    let cached = CLOCK.load()
+    if cached != std.u32.MAX && now.saturating_sub(CLOCK_AT.load()) < CLOCK_CACHE_MS {
+        return cached
+    }
+    let value = read_seconds_of_day()
+    CLOCK.store(value)
+    CLOCK_AT.store(now)
+    value
+}
+
+priv fn read_seconds_of_day() -> u32 needs { hw.Hw } {
+    let previous: Option<u32> = .None
+    let last: u32 = 0
+    for _ in 0..READ_ATTEMPTS {
+        let _ = wait_uip(false)
+        let status = read(REG_B)
+        let bcd = status & DM_BINARY == 0
+        let hour = decode_hour(status, read(REG_HOUR), bcd)
+        let minute = decode(bcd, read(REG_MINUTE)).to_u8()
+        let second = decode(bcd, read(REG_SECOND)).to_u8()
+        if hour >= 24 || minute >= 60 || second >= 60 {
+            continue
+        }
+        let value = hour.to_u32() * 3600 + minute.to_u32() * 60 + second.to_u32()
+        if previous == .Some(value) {
+            return value
+        }
+        previous = .Some(value)
+        last = value
+    }
+    last
+}
+
+priv fn decode_hour(status: u8, raw: u8, bcd: bool) -> u8 {
+    if status & HOUR_24 != 0 {
+        (decode(bcd, raw & ~HOUR_PM) % 24).to_u8()
+    } else {
+        let hour = (decode(bcd, raw & ~HOUR_PM) % 12).to_u8()
+        if raw & HOUR_PM != 0 {
+            hour + 12
+        } else {
+            hour
+        }
+    }
+}
+
+pub fn now() -> Option<DateTime> needs { hw.Hw } {
+    let reading = read_datetime()
+    for _ in 1..READ_ATTEMPTS {
+        let next = read_datetime()
+        if reading == next {
+            break
+        }
+        reading = next
+    }
+    rs.then_some(is_valid(reading), reading)
+}
+
+priv fn read_datetime() -> DateTime needs { hw.Hw } {
+    let _ = wait_uip(false)
+    let status = read(REG_B)
+    let bcd = status & DM_BINARY == 0
+    let hour_raw = read(REG_HOUR)
+    let hour = decode_hour(status, hour_raw, bcd).to_u32()
+    let year_two = decode(bcd, read(REG_YEAR))
+    let century = decode(bcd, read(REG_CENTURY))
+    let year: u32 = if (century >= 19 && century <= 21) {
+        century * 100 + year_two
+    } else {
+        2000 + year_two
+    }
+    DateTime {
+        year: year.to_u16(),
+        month: decode(bcd, read(REG_MONTH)).to_u8(),
+        day: decode(bcd, read(REG_DAY)).to_u8(),
+        hour: hour.to_u8(),
+        minute: decode(bcd, read(REG_MINUTE)).to_u8(),
+        second: decode(bcd, read(REG_SECOND)).to_u8(),
+    }
+}
+
+priv fn is_valid(value: DateTime) -> bool {
+    (value.year >= MIN_YEAR && value.year <= MAX_YEAR) && (value.month >= 1 && value.month <= 12) && (value.day >= 1 && value.day <= 31) && value.hour < 24 && value.minute < 60 && value.second < 60
+}
+
+priv fn decode(bcd: bool, value: u8) -> u32 {
+    if bcd {
+        (value >> 4).to_u32() * 10 + (value & 0x0F).to_u32()
+    } else {
+        value.to_u32()
+    }
+}
+

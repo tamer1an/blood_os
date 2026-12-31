@@ -34,10 +34,16 @@ void hw_mem_put(uint64_t to, const uint8_t *from, size_t n) { if (n) memcpy((voi
 void hw_mem_copy(uint64_t to, uint64_t from, uint64_t n) { if (n) memmove((void *)to, (void *)from, n); }
 void hw_mem_fill(uint64_t to, uint8_t v, uint64_t n) { if (n) memset((void *)to, v, n); }
 
-void hw_outb(uint16_t p, uint8_t v) { (void)p; (void)v; }
 void hw_outw(uint16_t p, uint16_t v) { (void)p; (void)v; }
 void hw_outl(uint16_t p, uint32_t v) { (void)p; (void)v; }
-uint8_t hw_inb(uint16_t p) { (void)p; return 0xFF; }
+/* The clock chip stands at 2026-01-02 03:04:05, binary, 24 h; every other port reads as empty. */
+static uint8_t clock_reg;
+void hw_outb(uint16_t p, uint8_t v) { if (p == 0x70) clock_reg = v & 0x7F; }
+uint8_t hw_inb(uint16_t p) {
+    static const uint8_t clock[] = {[0] = 5, [2] = 4, [4] = 3, [7] = 2, [8] = 1, [9] = 26, [0x0A] = 0x26, [0x0B] = 0x06, [0x32] = 20};
+    if (p == 0x71) return clock_reg < sizeof clock ? clock[clock_reg] : 0;
+    return 0xFF;
+}
 uint16_t hw_inw(uint16_t p) { (void)p; return 0xFFFF; }
 uint32_t hw_inl(uint16_t p) { (void)p; return 0xFFFFFFFF; }
 void hw_insw(uint16_t p, uint8_t *b, size_t n) { (void)p; memset(b, 0xFF, n); }

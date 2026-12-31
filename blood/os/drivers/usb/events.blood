@@ -1,0 +1,105 @@
+namespace os.drivers.usb.events
+
+priv const CAPACITY: u64 = 96
+
+@derive(Copy, Eq)
+pub enum EventKind {
+    Attach
+    Detach
+    Storage
+    Vfs
+    Boot
+}
+
+pub fn EventKind.label(this: EventKind) -> str {
+    match this {
+        EventKind.Attach => "attach"
+        EventKind.Detach => "detach"
+        EventKind.Storage => "storage"
+        EventKind.Vfs => "vfs"
+        EventKind.Boot => "boot"
+    }
+}
+
+
+@derive(Copy)
+pub enum EventData {
+    None
+    Ok
+    Failed(os.drivers.usb.error.UsbError)
+    Count(u32)
+    Millis(u32)
+    Drives { total: u32, added: u32 }
+    Boot(u8)
+}
+
+pub struct Event {
+    pub uptime_ms: u64
+    pub kind: EventKind
+    pub host: u8
+    pub location: Option<os.drivers.usb.host.PortLocation>
+    pub address: u8
+    pub stage: str
+    pub data: EventData
+}
+
+pub fn Event.line(this: Event) -> str {
+    let location: str = match this.location {
+        .Some(location) => location.label()
+        .None => "-"
+    }
+    let detail: str = match this.data {
+        EventData.None => rs.empty_str()
+        EventData.Ok => " ok"
+        EventData.Failed(error) => " failed ${error}"
+        EventData.Count(value) => " ${value}"
+        EventData.Millis(value) => " ${value} ms"
+        EventData.Drives { total, added } => " drives ${total} +${added}"
+        EventData.Boot(id) => " boot ${std.text.from_scalar(('A' + id % 26).to_u32())}"
+    }
+    "${rs.pad_left("${this.uptime_ms}", 8)} ms ${rs.pad_right("${this.kind.label()}", 8)} host ${this.host} ${location} addr ${this.address}${detail} [${this.stage}]"
+}
+
+
+pub const EVENTS: hw.Lock<Vec<Event>> = hw.Lock<Vec<Event>> { slot: 35, key: std.hot.box_key<Vec<Event>>() }
+
+pub fn record(
+    kind: EventKind,
+    host: u8,
+    location: Option<os.drivers.usb.host.PortLocation>,
+    address: u8,
+    stage: str,
+    data: EventData,
+) needs { hw.Hw } {
+    let event = Event {
+        uptime_ms: os.utils.timer.uptime_ms(),
+        kind,
+        host,
+        location,
+        address,
+        stage: stage.clone(),
+        data,
+    }
+    let _ = EVENTS.try_with({ mut events =>
+        if events.len() >= CAPACITY {
+            let _ = rs.remove(mut events, 0)
+        }
+        events.push(event.clone())
+    })
+}
+
+pub fn record_vfs(total: u64, added: u64, boot: Option<u8>) needs { hw.Hw } {
+    record(EventKind.Vfs, 0, .None, 0, "rescan", EventData.Drives { total: total.to_u32(), added: added.to_u32() })
+    if boot is .Some(id) {
+        record(EventKind.Boot, 0, .None, id, "rebind", EventData.Boot(id))
+    }
+}
+
+pub fn recent(count: u64) -> Vec<Event> needs { hw.Hw } {
+    EVENTS.try_with({ mut events => events[events.len().saturating_sub(count)..].to_vec() }) ?? Vec.new()
+}
+
+pub fn count() -> u64 needs { hw.Hw } {
+    EVENTS.try_with({ mut events => events.len() }) ?? 0
+}
+

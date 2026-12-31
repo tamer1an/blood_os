@@ -1,0 +1,375 @@
+namespace os.fs.fat.table
+
+priv const FAT_UPDATE_BATCH: u64 = 512
+
+pub fn os.fs.fat.FatFs.eoc(this: os.fs.fat.FatFs) -> u32 {
+    if this.is_fat32 {
+        os.fs.fat.FAT32_EOC
+    } else {
+        os.fs.fat.FAT16_EOC
+    }
+}
+
+pub fn os.fs.fat.FatFs.is_eoc(this: os.fs.fat.FatFs, value: u32) -> bool {
+    if this.is_fat32 {
+        value >= os.fs.fat.FAT32_EOC_MIN
+    } else {
+        value >= os.fs.fat.FAT16_EOC_MIN
+    }
+}
+
+pub fn os.fs.fat.FatFs.fat_entry_loc(this: os.fs.fat.FatFs, cluster: u32) -> Result<(u32, u64), os.fs.error.FsError> {
+    if cluster >= this.cluster_limit() {
+        return .Err(os.fs.error.FsError.Corrupt)
+    }
+    let width: u64 = if this.is_fat32 {
+        4u64
+    } else {
+        2u64
+    }
+    let offset = cluster.to_u64() * width
+    let lba: u32 = (try this.fat_start_lba.checked_add((offset / 512).to_u32())).ok().ok_or(os.fs.error.FsError.Corrupt)?
+    .Ok((lba, offset % 512))
+}
+
+pub fn os.fs.fat.FatFs.read_fat_entry_cached(
+    this: os.fs.fat.FatFs,
+    drive: os.drivers.block.BlockDevice,
+    cluster: u32,
+    mut cache: Option<(u32, [u8; 512])>,
+) -> Result<u32, os.fs.error.FsError> needs { hw.Hw } {
+    let (lba, offset) = this.fat_entry_loc(cluster)?
+    if !(cache is .Some((cached, _)) && cached == lba) {
+        let sector: [u8; 512] = [0u8; 512]
+        drive.read_sector(lba, mut sector)?
+        cache = .Some((lba, sector))
+    }
+    let .Some((_, data)) = cache else {
+        return .Err(.ReadError)
+    }
+    .Ok(if this.is_fat32 {
+        std.bytes.load_u32_le(data, offset) & os.fs.fat.FAT32_VALUE_MASK
+    } else {
+        std.bytes.load_u16_le(data, offset).to_u32()
+    })
+}
+
+pub fn os.fs.fat.FatFs.write_fat_entry(this: os.fs.fat.FatFs, drive: os.drivers.block.BlockDevice, cluster: u32, value: u32) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    let (lba, offset) = this.fat_entry_loc(cluster)?
+    let buf_: [u8; 512] = [0u8; 512]
+    drive.read_sector(lba, mut buf_)?
+    if this.is_fat32 {
+        let old = std.bytes.load_u32_le(buf_, offset)
+        let new = old & ~os.fs.fat.FAT32_VALUE_MASK | value & os.fs.fat.FAT32_VALUE_MASK
+        rs.copy(mut buf_[offset..offset + 4], rs.to_le_bytes_u32(new))
+    } else {
+        rs.copy(mut buf_[offset..offset + 2], rs.to_le_bytes_u16(value.to_u16()))
+    }
+    for copy in 0..this.num_fats {
+        let copy_lba: u32 = (try copy.checked_mul(this.sectors_per_fat)).ok().and_then({ move offset => (try lba.checked_add(offset)).ok() }).ok_or(os.fs.error.FsError.Corrupt)?
+        drive.write_sector(copy_lba, buf_)?
+    }
+    .Ok(())
+}
+
+pub fn os.fs.fat.FatFs.find_free_cluster(this: os.fs.fat.FatFs, drive: os.drivers.block.BlockDevice, start: u32) -> Result<Option<u32>, os.fs.error.FsError> needs { hw.Hw } {
+    let buf_: [u8; 512] = [0u8; 512]
+    let step: u32 = if this.is_fat32 {
+        128
+    } else {
+        256
+    }
+    let limit = 2 + this.cluster_count
+    let first = std.num.max(start, 2)
+    let sector_start = first - first % step
+    while sector_start < limit {
+        let (lba, _) = this.fat_entry_loc(sector_start)?
+        drive.read_sector(lba, mut buf_)?
+        for i in 0..step {
+            let cluster = sector_start + i
+            if cluster < first {
+                continue
+            }
+            if cluster >= limit {
+                return .Ok(.None)
+            }
+            let raw: u32 = if this.is_fat32 {
+                std.bytes.load_u32_le(buf_, i.to_u64() * 4) & os.fs.fat.FAT32_VALUE_MASK
+            } else {
+                std.bytes.load_u16_le(buf_, i.to_u64() * 2).to_u32()
+            }
+            if raw == os.fs.fat.FAT_ENTRY_FREE {
+                return .Ok(.Some(cluster))
+            }
+        }
+        sector_start += step
+    }
+    .Ok(.None)
+}
+
+pub fn os.fs.fat.FatFs.take_free_cluster(this: os.fs.fat.FatFs, drive: os.drivers.block.BlockDevice) -> Result<Option<u32>, os.fs.error.FsError> needs { hw.Hw } {
+    if this.find_free_cluster(drive, this.alloc_hint)? is .Some(cluster) {
+        return .Ok(.Some(cluster))
+    }
+    if this.alloc_hint > 2 {
+        return this.find_free_cluster(drive, 2)
+    }
+    .Ok(.None)
+}
+
+pub fn os.fs.fat.FatFs.scan_free_clusters(
+    this: os.fs.fat.FatFs,
+    drive: os.drivers.block.BlockDevice,
+    start: u32,
+    end: u32,
+    target: u64,
+    mut out: Vec<u32>,
+) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    let step: u32 = if this.is_fat32 {
+        128
+    } else {
+        256
+    }
+    let limit = std.num.min((2 + this.cluster_count), end)
+    let first = std.num.max(start, 2)
+    if first >= limit || out.len() >= target {
+        return .Ok(())
+    }
+    let buf_: [u8; 512] = [0u8; 512]
+    let sector_start = first - first % step
+    while sector_start < limit && out.len() < target {
+        let (lba, _) = this.fat_entry_loc(sector_start)?
+        drive.read_sector(lba, mut buf_)?
+        for i in 0..step {
+            let cluster = sector_start + i
+            if cluster < first {
+                continue
+            }
+            if cluster >= limit {
+                break
+            }
+            let raw: u32 = if this.is_fat32 {
+                std.bytes.load_u32_le(buf_, i.to_u64() * 4) & os.fs.fat.FAT32_VALUE_MASK
+            } else {
+                std.bytes.load_u16_le(buf_, i.to_u64() * 2).to_u32()
+            }
+            if raw == os.fs.fat.FAT_ENTRY_FREE {
+                out.push(cluster)
+                if out.len() >= target {
+                    break
+                }
+            }
+        }
+        sector_start += step
+    }
+    .Ok(())
+}
+
+pub fn os.fs.fat.FatFs.take_free_clusters(this: os.fs.fat.FatFs, drive: os.drivers.block.BlockDevice, needed: u64) -> Result<Vec<u32>, os.fs.error.FsError> needs { hw.Hw } {
+    let clusters: Vec<u32> = Vec.with_capacity(needed)
+    let hint = std.num.max(this.alloc_hint, 2)
+    let limit = 2 + this.cluster_count
+    this.scan_free_clusters(drive, hint, limit, needed, mut clusters)?
+    if clusters.len() < needed && hint > 2 {
+        this.scan_free_clusters(drive, 2, hint, needed, mut clusters)?
+    }
+    .Ok(clusters)
+}
+
+pub fn os.fs.fat.FatFs.apply_fat_updates(this: os.fs.fat.FatFs, drive: os.drivers.block.BlockDevice, mut updates: [(u32, u32)]) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    if updates.is_empty() {
+        return .Ok(())
+    }
+    updates.sort_by_key({ p1 =>
+        let (cluster, _) = p1
+        cluster
+    })
+    let buf_: [u8; 512] = [0u8; 512]
+    let index: u64 = 0u64
+    while index < updates.len() {
+        let lba = this.fat_entry_loc(updates[index].0)?.0
+        drive.read_sector(lba, mut buf_)?
+        while index < updates.len() {
+            let (cluster, value) = updates[index]
+            let (entry_lba, offset) = this.fat_entry_loc(cluster)?
+            if entry_lba != lba {
+                break
+            }
+            if this.is_fat32 {
+                let old = std.bytes.load_u32_le(buf_, offset)
+                let new = old & ~os.fs.fat.FAT32_VALUE_MASK | value & os.fs.fat.FAT32_VALUE_MASK
+                rs.copy(mut buf_[offset..offset + 4], rs.to_le_bytes_u32(new))
+            } else {
+                rs.copy(mut buf_[offset..offset + 2], rs.to_le_bytes_u16(value.to_u16()))
+            }
+            index += 1
+        }
+        for copy in 0..this.num_fats {
+            let copy_lba: u32 = (try copy.checked_mul(this.sectors_per_fat)).ok().and_then({ move offset => (try lba.checked_add(offset)).ok() }).ok_or(os.fs.error.FsError.Corrupt)?
+            drive.write_sector(copy_lba, buf_)?
+        }
+    }
+    .Ok(())
+}
+
+pub fn os.fs.fat.FatFs.allocate_chain(mut this: os.fs.fat.FatFs, drive: os.drivers.block.BlockDevice, needed: u64) -> Result<Option<Vec<u32>>, os.fs.error.FsError> needs { hw.Hw } {
+    if needed > os.fs.fat.MAX_CHAIN_CLUSTERS {
+        return .Err(os.fs.error.FsError.NoSpace)
+    }
+    let clusters = this.take_free_clusters(drive, needed)?
+    if clusters.len() < needed {
+        return .Ok(.None)
+    }
+    let updates: Vec<(u32, u32)> = Vec.with_capacity(clusters.len() * 2)
+    let previous: Option<u32> = .None
+    for cluster in clusters {
+        if previous is .Some(previous) {
+            updates.push((previous, cluster))
+        }
+        updates.push((cluster, this.eoc()))
+        previous = .Some(cluster)
+    }
+    this.apply_fat_updates(drive, mut updates)?
+    if rs.last(clusters) is .Some(last) {
+        this.alloc_hint = last + 1
+    }
+    .Ok(.Some(clusters))
+}
+
+pub fn os.fs.fat.FatFs.free_chain(this: os.fs.fat.FatFs, drive: os.drivers.block.BlockDevice, first: u32) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    if first == 0 {
+        return .Ok(())
+    }
+    if !this.valid_cluster(first) {
+        return .Err(os.fs.error.FsError.Corrupt)
+    }
+    let cache: Option<(u32, [u8; 512])> = .None
+    if this.read_fat_entry_cached(drive, first, mut cache)? == os.fs.fat.FAT_ENTRY_FREE {
+        return .Ok(())
+    }
+    let updates: Vec<(u32, u32)> = Vec.with_capacity(FAT_UPDATE_BATCH)
+    let cur = first
+    let power: u32 = 1u32
+    let lam: u32 = 0u32
+    let tortoise = first
+    while cur >= 2 {
+        if !this.valid_cluster(cur) {
+            return .Err(os.fs.error.FsError.Corrupt)
+        }
+        let next = this.read_fat_entry_cached(drive, cur, mut cache)?
+        updates.push((cur, os.fs.fat.FAT_ENTRY_FREE))
+        if updates.len() >= FAT_UPDATE_BATCH {
+            this.apply_fat_updates(drive, mut updates)?
+            updates.clear()
+        }
+        if this.is_eoc(next) || next == 0 {
+            break
+        }
+        if !this.valid_cluster(next) {
+            return .Err(os.fs.error.FsError.Corrupt)
+        }
+        cur = next
+        lam += 1
+        if cur == tortoise {
+            return .Err(os.fs.error.FsError.Corrupt)
+        }
+        if lam == power {
+            tortoise = cur
+            power = power.saturating_mul(2)
+            lam = 0
+        }
+    }
+    this.apply_fat_updates(drive, mut updates)
+}
+
+pub fn os.fs.fat.FatFs.cluster_chain(this: os.fs.fat.FatFs, drive: os.drivers.block.BlockDevice, first: u32, limit: u64) -> Result<Vec<u32>, os.fs.error.FsError> needs { hw.Hw } {
+    if first == 0 || limit == 0 {
+        return .Ok(Vec.new())
+    }
+    if !this.valid_cluster(first) {
+        return .Err(os.fs.error.FsError.Corrupt)
+    }
+    if limit > os.fs.fat.MAX_CHAIN_CLUSTERS {
+        return .Err(os.fs.error.FsError.NoSpace)
+    }
+    let max = std.num.min(limit, this.cluster_count.to_u64())
+    let chain: Vec<u32> = Vec.with_capacity(std.num.min(max, 4096))
+    let cache: Option<(u32, [u8; 512])> = .None
+    let cur = first
+    let power: u64 = 1u64
+    let lam: u64 = 0u64
+    let tortoise = first
+    for _ in 0..max {
+        if !this.valid_cluster(cur) {
+            return .Err(os.fs.error.FsError.Corrupt)
+        }
+        chain.push(cur)
+        let next = this.read_fat_entry_cached(drive, cur, mut cache)?
+        if this.is_eoc(next) || next == 0 {
+            break
+        }
+        if !this.valid_cluster(next) {
+            return .Err(os.fs.error.FsError.Corrupt)
+        }
+        cur = next
+        lam += 1
+        if cur == tortoise {
+            return .Err(os.fs.error.FsError.Corrupt)
+        }
+        if lam == power {
+            tortoise = cur
+            power = power.saturating_mul(2)
+            lam = 0
+        }
+    }
+    .Ok(chain)
+}
+
+pub fn os.fs.fat.FatFs.free_bytes(this: os.fs.fat.FatFs, drive: os.drivers.block.BlockDevice) -> Result<u64, os.fs.error.FsError> needs { hw.Hw } {
+    let entries_per_sector: u32 = if this.is_fat32 {
+        128
+    } else {
+        256
+    }
+    let width: u64 = if this.is_fat32 {
+        4
+    } else {
+        2
+    }
+    let limit = 2 + this.cluster_count
+    let buf_: Vec<u8> = Vec.new()
+    let free: u64 = 0u64
+    let sector: u32 = 0u32
+    while sector * entries_per_sector < limit {
+        let needed = rs.div_ceil_u32((limit - sector * entries_per_sector), entries_per_sector)
+        let count = std.num.min(needed, 32)
+        let (lba, _) = this.fat_entry_loc(sector * entries_per_sector)?
+        buf_.clear()
+        rs.resize(mut buf_, count.to_u64() * 512, 0)
+        drive.read_sectors(lba, count, mut buf_)?
+        for chunk in 0..count {
+            for entry in 0..entries_per_sector {
+                let cluster = (sector + chunk) * entries_per_sector + entry
+                if cluster < 2 {
+                    continue
+                }
+                if cluster >= limit {
+                    break
+                }
+                let offset = chunk.to_u64() * 512 + entry.to_u64() * width
+                let raw: u32 = if this.is_fat32 {
+                    std.bytes.load_u32_le(buf_, offset) & os.fs.fat.FAT32_VALUE_MASK
+                } else {
+                    std.bytes.load_u16_le(buf_, offset).to_u32()
+                }
+                if raw == os.fs.fat.FAT_ENTRY_FREE {
+                    free += 1
+                }
+            }
+        }
+        sector += count
+    }
+    .Ok(free * this.sectors_per_cluster.to_u64() * 512)
+}
+
+

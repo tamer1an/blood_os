@@ -1,0 +1,19 @@
+namespace os.fs.unicode
+
+pub fn utf16_to_string(units: [u16]) -> str {
+    rs.str_from_utf16(units)
+}
+
+pub fn utf16le_bytes_to_string(bytes: [u8]) -> str {
+    let units: Vec<u16> = Vec.with_capacity(bytes.len() / 2)
+    for i1 in 0..bytes.len() / 2 {
+        let pair = bytes[i1 * 2..(i1 + 1) * 2]
+        units.push(std.bytes.load_u16_le(pair, 0))
+    }
+    utf16_to_string(units)
+}
+
+pub fn string_to_utf16(text: str) -> Vec<u16> {
+    rs.str_encode_utf16(text)
+}
+

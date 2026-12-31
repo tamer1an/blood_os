@@ -1,0 +1,17 @@
+namespace os.drivers.usb.protocol
+
+test "set report targets interface output buffer" {
+    let encoded = SetupPacket.set_report(3, 1).encode()
+    assert encoded == [0x21u8, 0x09, 0x00, 0x02, 0x03, 0x00, 0x01, 0x00]
+}
+
+test "set report keeps value and length in little endian" {
+    let encoded = SetupPacket.set_report(0x0102, 0x0304).encode()
+    assert encoded[2] == 0x00
+    assert encoded[3] == 0x02
+    assert encoded[4] == 0x02
+    assert encoded[5] == 0x01
+    assert encoded[6] == 0x04
+    assert encoded[7] == 0x03
+}
+

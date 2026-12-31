@@ -1,0 +1,192 @@
+namespace os.units.fat
+
+priv const SECTOR: u64 = 512
+
+priv const TOTAL_SECTORS: u32 = 256
+
+priv const FAT_LBA: u32 = 1
+
+priv const ROOT_LBA: u32 = 2
+
+
+
+
+
+
+
+priv fn boot_sector() -> [u8; 512] {
+    let boot: [u8; 512] = [0u8; 512]
+    boot[0] = 0xEB
+    boot[1] = 0x3C
+    boot[2] = 0x90
+    rs.copy(mut boot[11..13], rs.to_le_bytes_u16(512u16))
+    boot[13] = 1
+    rs.copy(mut boot[14..16], rs.to_le_bytes_u16(1u16))
+    boot[16] = 1
+    rs.copy(mut boot[17..19], rs.to_le_bytes_u16(16u16))
+    rs.copy(mut boot[19..21], rs.to_le_bytes_u16(TOTAL_SECTORS.to_u16()))
+    rs.copy(mut boot[22..24], rs.to_le_bytes_u16(1u16))
+    boot[510] = 0x55
+    boot[511] = 0xAA
+    boot
+}
+
+priv fn short_entry(name: [u8; 11], attr: u8, cluster: u32, size: u32) -> [u8; 32] {
+    let entry: [u8; 32] = [0u8; 32]
+    rs.copy(mut entry[0..11], name)
+    entry[11] = attr
+    rs.copy(mut entry[20..22], rs.to_le_bytes_u16((cluster >> 16).to_u16()))
+    rs.copy(mut entry[26..28], rs.to_le_bytes_u16((cluster & 0xFFFF).to_u16()))
+    rs.copy(mut entry[28..32], rs.to_le_bytes_u32(size))
+    entry
+}
+
+priv fn put_root_entry(mut root: [u8; 512], index: u64, entry: [u8; 32]) {
+    let at = index * 32
+    rs.copy(mut root[at..at + 32], entry)
+}
+
+priv fn image() -> os.drivers.block.BlockDevice needs { hw.Hw } {
+    let disk = os.units.disk.blank(TOTAL_SECTORS)
+    disk.put(0, boot_sector())
+    let fat: [u8; 512] = [0u8; 512]
+    rs.copy(mut fat[0..2], rs.to_le_bytes_u16(0xFFF8u16))
+    rs.copy(mut fat[2..4], rs.to_le_bytes_u16(0xFFFFu16))
+    disk.put((FAT_LBA).to_u64() * 512, fat)
+    disk
+}
+
+priv fn set_fat16(mut disk: os.drivers.block.BlockDevice, cluster: u32, value: u16) needs { hw.Hw } {
+    let fat = disk.sector(FAT_LBA)
+    let at = cluster.to_u64() * 2
+    rs.copy(mut fat[at..at + 2], rs.to_le_bytes_u16(value))
+    disk.put((FAT_LBA).to_u64() * 512, fat)
+}
+
+test "rejects cyclic directory chain" {
+    provide { hw.Hw } {
+        let disk = image()
+        let root: [u8; 512] = [0u8; 512]
+        put_root_entry(mut root, 0, short_entry(b"LOOP       ", 0x10, 2, 0))
+        disk.put((ROOT_LBA).to_u64() * 512, root)
+        let directory: [u8; 512] = [0u8; 512]
+        for index in 0..16 {
+            let name: [u8; 11] = b"FILE0000TXT"
+            name[4] = 'A' + index.to_u8()
+            rs.copy(mut directory[index * 32..index * 32 + 32], short_entry(name, 0x20, 0, 0))
+        }
+        let data_lba = ROOT_LBA + 1
+        disk.put((data_lba).to_u64() * 512, directory)
+        set_fat16(mut disk, 2, 2)
+        let fs = rs.unwrap_ok(os.fs.fat.FatFs.open_at(disk, 0, TOTAL_SECTORS))
+        let entries = rs.unwrap_ok(fs.list_directory(disk, 0))
+        assert entries.len() == 1
+        assert entries[0].is_dir
+        assert rs.unwrap_err(fs.list_directory(disk, entries[0].first_cluster)) == os.fs.error.FsError.Corrupt
+    }
+}
+
+test "rejects invalid cluster from directory or node" {
+    provide { hw.Hw } {
+        let disk = image()
+        let root: [u8; 512] = [0u8; 512]
+        put_root_entry(mut root, 0, short_entry(b"BAD     BIN", 0x20, 0x8000_0000, 512))
+        disk.put((ROOT_LBA).to_u64() * 512, root)
+        let fs = rs.unwrap_ok(os.fs.fat.FatFs.open_at(disk, 0, TOTAL_SECTORS))
+        assert rs.unwrap_ok(fs.list_directory(disk, 0)).is_empty()
+        assert rs.unwrap_err(fs.cluster_to_lba(0x8000_0000)) == os.fs.error.FsError.Corrupt
+        let fake = os.fs.entry.FsEntry.new("x", "x", false, 512, os.fs.entry.file_node(0x8000_0000))
+        let reader = rs.unwrap_ok(os.fs.fat.fs.open(mut fs, disk, fake))
+        let buf_: [u8; 512] = [0u8; 512]
+        assert rs.unwrap_err(reader.read(disk, mut buf_)) == os.fs.error.FsError.Corrupt
+    }
+}
+
+test "rejects geometry overflow and oversized image read" {
+    provide { hw.Hw } {
+        let disk = image()
+        let boot = disk.sector(0)
+        boot[16] = 2
+        rs.copy(mut boot[36..40], rs.to_le_bytes_u32(0x8000_0000u32))
+        rs.copy(mut boot[22..24], rs.to_le_bytes_u16(0u16))
+        disk.put(0, boot)
+        assert os.fs.fat.FatFs.open_at(disk, 0, TOTAL_SECTORS).is_err()
+        let disk = image()
+        set_fat16(mut disk, 2, 0xFFFF)
+        let root: [u8; 512] = [0u8; 512]
+        put_root_entry(mut root, 0, short_entry(b"BIG     BIN", 0x20, 2, 0xFFFF_FFFF))
+        disk.put((ROOT_LBA).to_u64() * 512, root)
+        let fs = rs.unwrap_ok(os.fs.fat.FatFs.open_at(disk, 0, TOTAL_SECTORS))
+        assert rs.unwrap_err(fs.read_file_path_limited(disk, "\\BIG.BIN", 2048)) == os.fs.error.FsError.BufferTooSmall
+    }
+}
+
+
+priv fn roll(mut seed: u64) -> u64 {
+    seed ^= seed << 13u32
+    seed ^= seed >> 7u32
+    seed ^= seed << 17u32
+    seed
+}
+
+/// Overwrites a few bytes, biased to values that sit on a boundary.
+priv fn corrupt(disk: os.drivers.block.BlockDevice, areas: [(u64, u64)], mut seed: u64) needs { hw.Hw } {
+    let edges: [u8; 8] = [0x00, 0x01, 0x7F, 0x80, 0xFE, 0xFF, 0x20, 0x10]
+    for _ in 0..1 + roll(mut seed) % 6 {
+        let (start, len) = areas[roll(mut seed) % areas.len()]
+        let run = 1 + roll(mut seed) % 4
+        let value: u8 = if roll(mut seed) % 2 == 0 { edges[roll(mut seed) % 8] } else { roll(mut seed).to_u8() }
+        for i in 0..run {
+            disk.put(start + (roll(mut seed) % (len - run)) / run * run + i, [value])
+        }
+    }
+}
+
+priv fn explore(mut fs: os.fs.volume.FileSystem, disk: os.drivers.block.BlockDevice, dir: u64, depth: u64) needs { hw.Hw } {
+    let .Ok(entries) = fs.read_dir(disk, dir) else { return }
+    let buffer: [u8; 700] = [0u8; 700]
+    for entry in entries[..std.num.min(entries.len(), 12)] {
+        let _ = fs.lookup(disk, dir, entry.name)
+        if entry.is_dir && depth > 0 {
+            explore(mut fs, disk, entry.node, depth - 1)
+        } else if fs.open(disk, entry) is .Ok(reader) {
+            let _ = reader.read(disk, mut buffer)
+            let _ = reader.read_at(disk, entry.size / 2, mut buffer)
+            let _ = reader.read_at(disk, entry.size.saturating_sub(3), mut buffer)
+            let _ = reader.read_at(disk, std.u64.MAX - 5, mut buffer)
+        }
+    }
+}
+
+test "corrupted volumes never trap" {
+    provide { hw.Hw } {
+        let seed: u64 = 0xD1B5_4A32_D192_ED03
+        let mounted: u64 = 0
+        for _ in 0..300 {
+            let disk = image()
+            if os.fs.fat.FatFs.open_at(disk, 0, TOTAL_SECTORS) is .Ok(volume) {
+                let fs = os.fs.volume.FileSystem.Fat(volume)
+                let root = fs.root()
+                rs.unwrap_ok(fs.write_file(disk, root, "a longer name.bin", Vec.filled(1500, 7u8)))
+                let sub: u64 = rs.unwrap_ok(fs.create_dir(disk, root, "sub"))
+                rs.unwrap_ok(fs.write_file(disk, sub, "two.bin", b"two"))
+            }
+            corrupt(disk, [(11, 40), (512, 64), (1024, 256), (1536, 2048)], mut seed)
+            if os.fs.fat.FatFs.open_at(disk, 0, TOTAL_SECTORS) is .Ok(volume) {
+                mounted += 1
+                let fs = os.fs.volume.FileSystem.Fat(volume)
+                let root = fs.root()
+                explore(mut fs, disk, root, 2)
+                let _ = fs.write_file(disk, root, "two.bin", Vec.filled(2600, 1u8))
+                let _ = fs.create_dir(disk, root, "new")
+                let _ = fs.delete_file(disk, root, "a longer name.bin")
+                let _ = fs.delete_dir(disk, root, "sub")
+                if fs.create_writer(disk, root, "w.bin") is .Ok(writer) {
+                    let _ = writer.write(disk, Vec.filled(1300, 2u8))
+                    let _ = writer.finish(disk)
+                }
+            }
+        }
+        assert mounted > 300 / 4
+    }
+}

@@ -1,0 +1,366 @@
+namespace os.fs.ntfs
+
+priv const ROOT_RECORD: u64 = 5
+
+priv const VOLUME_RECORD: u64 = 3
+
+priv const UPCASE_RECORD: u64 = 10
+
+priv const UPCASE_BYTES: u64 = 128u64 * 1024
+
+priv const MAX_INDEX_BLOCKS: u64 = 4096
+
+priv const MAX_INDEX_ENTRIES: u64 = 2048
+
+priv const MAX_ATTRIBUTE_LIST_BYTES: u64 = 128u64 * 1024
+
+priv const MAX_DATA_SEGMENTS: u64 = 512
+
+priv const MAX_DATA_EXTENSIONS: u64 = 256
+
+priv const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x1000_0000
+
+priv const NAMESPACE_DOS: u8 = 2
+
+priv const NODE_RECORD_MASK: u64 = 0x0000_FFFF_FFFF_FFFF
+
+pub struct Ntfs {
+    pub part_start: u32
+    pub part_total: u32
+    pub boot: os.fs.ntfs.boot.Boot
+    pub mft: os.fs.ntfs.mft.Mft
+    pub upcase: Vec<u16>
+    pub cache: Option<(u64, os.fs.ntfs.record.FileRecord)>
+}
+
+pub fn volume_label_at(drive: os.drivers.block.BlockDevice, part_start: u32, part_total: u32) -> Option<str> needs { hw.Hw } {
+    let sector: [u8; 512] = [0u8; 512]
+    drive.read_sector(part_start, mut sector).ok()?
+    let boot: os.fs.ntfs.boot.Boot = os.fs.ntfs.boot.parse(sector).ok()?
+    let mft: os.fs.ntfs.mft.Mft = os.fs.ntfs.mft.Mft.open(drive, part_start, part_total, boot).ok()?
+    let raw: Vec<u8> = mft.read_record(drive, part_start, VOLUME_RECORD).ok()?
+    let record: os.fs.ntfs.record.FileRecord = os.fs.ntfs.record.parse(mut raw, boot.bytes_per_sector).ok()?
+    let attr: view os.fs.ntfs.record.Attribute = rs.find(record.attrs, { attr => attr.kind == os.fs.ntfs.record.ATTR_VOLUME_NAME })?
+    let text = os.fs.unicode.utf16le_bytes_to_string(attr.resident?)
+    let text = text.trim()
+    if text.is_empty() {
+        .None
+    } else {
+        .Some(text.clone())
+    }
+}
+
+pub fn Ntfs.open_at(drive: os.drivers.block.BlockDevice, part_start: u32, part_total: u32) -> Result<Ntfs, os.fs.error.FsError> needs { hw.Hw } {
+    let sector: [u8; 512] = [0u8; 512]
+    drive.read_sector(part_start, mut sector)?
+    let boot = os.fs.ntfs.boot.parse(sector)?
+    let mft = os.fs.ntfs.mft.Mft.open(drive, part_start, part_total, boot)?
+    let fs = Ntfs {
+        part_start,
+        part_total,
+        boot,
+        mft,
+        upcase: Vec.new(),
+        cache: .None,
+    }
+    fs.upcase = fs.load_upcase(drive).unwrap_or(Vec.new())
+    os.utils.bootlog.log("NTFS: mounted at LBA ${part_start}, cluster ${boot.cluster_size}, mft LCN ${boot.mft_lcn}, record ${boot.mft_record_size}, upcase ${fs.upcase.len()}\n")
+    .Ok(fs)
+}
+
+pub fn Ntfs.record(mut this: Ntfs, drive: os.drivers.block.BlockDevice, number: u64) -> Result<os.fs.ntfs.record.FileRecord, os.fs.error.FsError> needs { hw.Hw } {
+    if this.cache is .Some((cached, record)) {
+        if cached == number {
+            return .Ok(record.clone())
+        }
+    }
+    let raw = this.mft.read_record(drive, this.part_start, number)?
+    let record = os.fs.ntfs.record.parse(mut raw, this.boot.bytes_per_sector)?
+    if !record.is_in_use() {
+        return .Err(os.fs.error.FsError.NotFound)
+    }
+    this.cache = .Some((number, record.clone()))
+    .Ok(record)
+}
+
+pub fn Ntfs.read_attr(this: Ntfs, drive: os.drivers.block.BlockDevice, attr: os.fs.ntfs.record.Attribute, limit: u64) -> Result<Vec<u8>, os.fs.error.FsError> needs { hw.Hw } {
+    if attr.resident is .Some(value) {
+        let len = std.num.min(value.len(), limit)
+        let buf_: Vec<u8> = Vec.new()
+        rs.try_reserve_exact(mut buf_, len).map_err({ move _ => os.fs.error.FsError.BufferTooSmall })?
+        buf_.push_bytes(value[..len])
+        return .Ok(buf_)
+    }
+    let .Some(non_resident) = attr.non_resident else {
+        return .Err(os.fs.error.FsError.Corrupt)
+    }
+    let size = std.num.min(non_resident.data_size, limit)
+    let length: u64 = rs.try_u64_u(size).map_err({ move _ => os.fs.error.FsError.BufferTooSmall })?
+    let buf_: Vec<u8> = Vec.new()
+    rs.try_reserve_exact(mut buf_, length).map_err({ move _ => os.fs.error.FsError.BufferTooSmall })?
+    rs.resize(mut buf_, length, 0)
+    let got = os.fs.ntfs.runlist.read_at(drive, this.part_start, this.part_total, this.boot.cluster_size, non_resident.runs, 0, non_resident.data_size, mut buf_)?
+    buf_.truncate(got)
+    .Ok(buf_)
+}
+
+pub fn Ntfs.load_upcase(mut this: Ntfs, drive: os.drivers.block.BlockDevice) -> Result<Vec<u16>, os.fs.error.FsError> needs { hw.Hw } {
+    let record = this.record(drive, UPCASE_RECORD)?
+    let .Some(data) = os.fs.ntfs.attr.data(record) else {
+        return .Ok(Vec.new())
+    }
+    let bytes = this.read_attr(drive, data, UPCASE_BYTES)?
+    let units: Vec<u16> = Vec.new()
+    rs.try_reserve_exact(mut units, bytes.len() / 2).map_err({ move _ => os.fs.error.FsError.BufferTooSmall })?
+    for i1 in 0..bytes.len() / 2 {
+        let pair = bytes[i1 * 2..(i1 + 1) * 2]
+        units.push(std.bytes.load_u16_le(pair, 0))
+    }
+    .Ok(units)
+}
+
+pub fn Ntfs.data_attribute(
+    this: Ntfs,
+    drive: os.drivers.block.BlockDevice,
+    record_number: u64,
+    record: os.fs.ntfs.record.FileRecord,
+) -> Result<Option<os.fs.ntfs.record.Attribute>, os.fs.error.FsError> needs { hw.Hw } {
+    let .Some(list_attr) = rs.find(record.attrs, { attr => attr.kind == os.fs.ntfs.record.ATTR_ATTRIBUTE_LIST }) else {
+        return .Ok(os.fs.ntfs.attr.data(record))
+    }
+    if list_attr.non_resident is .Some(non_resident) {
+        if non_resident.data_size > MAX_ATTRIBUTE_LIST_BYTES {
+            return .Err(os.fs.error.FsError.BufferTooSmall)
+        }
+    }
+    if list_attr.resident is .Some(value) {
+        if value.len() > MAX_ATTRIBUTE_LIST_BYTES {
+            return .Err(os.fs.error.FsError.BufferTooSmall)
+        }
+    }
+    let list_bytes = this.read_attr(drive, list_attr, MAX_ATTRIBUTE_LIST_BYTES)?
+    let entries = os.fs.ntfs.attr.parse_list(list_bytes)?
+    let segments: Vec<os.fs.ntfs.record.Attribute> = Vec.new()
+    let total_runs: u64 = 0u64
+    for attr in record.attrs {
+        if attr.kind == os.fs.ntfs.record.ATTR_DATA && attr.name.is_empty() {
+            add_segment(mut segments, mut total_runs, attr.clone())?
+        }
+    }
+    let visited: Vec<(u64, u64)> = Vec.new()
+    rs.try_reserve_exact(mut visited, MAX_DATA_EXTENSIONS).map_err({ move _ => os.fs.error.FsError.BufferTooSmall })?
+    for entry in entries {
+        if entry.kind != os.fs.ntfs.record.ATTR_DATA || !entry.name.is_empty() {
+            continue
+        }
+        if entry.record == record_number {
+            continue
+        }
+        if rs.has(visited, (entry.record, entry.lowest_vcn)) {
+            continue
+        }
+        if visited.len() >= MAX_DATA_EXTENSIONS {
+            return .Err(os.fs.error.FsError.BufferTooSmall)
+        }
+        visited.push((entry.record, entry.lowest_vcn))
+        let raw = this.mft.read_record(drive, this.part_start, entry.record)?
+        let extension = os.fs.ntfs.record.parse(mut raw, this.boot.bytes_per_sector)?
+        if extension.base_ref & NODE_RECORD_MASK != record_number || (extension.base_ref >> 48).to_u16() != record.sequence || !extension.is_in_use() {
+            return .Err(os.fs.error.FsError.Corrupt)
+        }
+        if entry.sequence != 0 && extension.sequence != entry.sequence {
+            return .Err(os.fs.error.FsError.NotFound)
+        }
+        for attr in extension.attrs {
+            if attr.kind == os.fs.ntfs.record.ATTR_DATA && attr.name.is_empty() {
+                let lowest = rs.map_or(attr.non_resident, 0u64, { data => data.lowest_vcn })
+                if lowest == entry.lowest_vcn {
+                    add_segment(mut segments, mut total_runs, attr.clone())?
+                }
+            }
+        }
+    }
+    if segments.is_empty() {
+        return .Ok(.None)
+    }
+    let merged = os.fs.ntfs.attr.merge_segments(segments, this.boot.cluster_size)?
+    let runs = rs.map_or(merged.non_resident, 0u64, { data => data.runs.len() })
+    os.utils.bootlog.log("NTFS: record ${record_number} attribute list, ${segments.len()} data segment(s), ${runs} run(s)\n")
+    .Ok(.Some(merged))
+}
+
+pub fn Ntfs.entries(mut this: Ntfs, drive: os.drivers.block.BlockDevice, dir: u64) -> Result<Vec<os.fs.ntfs.index.IndexEntry>, os.fs.error.FsError> needs { hw.Hw } {
+    let record_number = node_record(dir)
+    let record = this.record(drive, record_number)?
+    if !record.is_dir() {
+        return .Err(os.fs.error.FsError.DirNotFound)
+    }
+    let out: Vec<os.fs.ntfs.index.IndexEntry> = Vec.new()
+    if os.fs.ntfs.attr.index_root(record) is .Some(root) {
+        let value: [u8] = root.resident.ok_or(os.fs.error.FsError.Corrupt)?
+        rs.extend(mut out, os.fs.ntfs.index.parse_root(value)?)
+        if out.len() > MAX_INDEX_ENTRIES {
+            return .Err(os.fs.error.FsError.BufferTooSmall)
+        }
+    }
+    let skipped: u32 = 0u32
+    if os.fs.ntfs.attr.index_allocation(record) is .Some(allocation) {
+        let .Some(non_resident) = allocation.non_resident else {
+            return .Err(os.fs.error.FsError.Corrupt)
+        }
+        let block_size = this.boot.index_record_size.to_u64()
+        if block_size == 0 {
+            return .Err(os.fs.error.FsError.Corrupt)
+        }
+        let size: u64 = if non_resident.initialized_size == 0 {
+            non_resident.data_size
+        } else {
+            std.num.min(non_resident.data_size, non_resident.initialized_size)
+        }
+        let partition_bytes = this.part_total.to_u64() * 512
+        if size > partition_bytes {
+            return .Err(os.fs.error.FsError.Corrupt)
+        }
+        let count = rs.div_ceil_u64(size, block_size)
+        if count > MAX_INDEX_BLOCKS {
+            return .Err(os.fs.error.FsError.Corrupt)
+        }
+        let buf_: Vec<u8> = Vec.filled(block_size, 0u8)
+        for index in 0..count {
+            let offset = index * block_size
+            let got = os.fs.ntfs.runlist.read_at(drive, this.part_start, this.part_total, this.boot.cluster_size, non_resident.runs, offset, size, mut buf_)?
+            if got < buf_.len() || buf_[0..4] != b"INDX" {
+                skipped += 1
+                continue
+            }
+            match os.fs.ntfs.index.parse_block(mut buf_, this.boot.bytes_per_sector) {
+                .Ok(entries) => {
+                    if out.len().saturating_add(entries.len()) > MAX_INDEX_ENTRIES {
+                        return .Err(os.fs.error.FsError.BufferTooSmall)
+                    }
+                    rs.extend(mut out, entries)
+                }
+                .Err(os.fs.error.FsError.Corrupt) => { skipped += 1 }
+                .Err(err) => return .Err(err)
+            }
+        }
+    }
+    out.retain({ entry => entry.parent == record_number })
+    dedupe_entries(mut out)
+    if out.is_empty() && skipped > 0 {
+        os.utils.bootlog.log("NTFS: dir ${record_number} index unreadable, ${skipped} block(s) skipped\n")
+        return .Err(os.fs.error.FsError.Corrupt)
+    }
+    if skipped > 0 {
+        os.utils.bootlog.log("NTFS: dir ${record_number} index partial, ${skipped} block(s) skipped\n")
+    }
+    .Ok(out)
+}
+
+pub fn Ntfs.find(mut this: Ntfs, drive: os.drivers.block.BlockDevice, dir: u64, name: str) -> Result<os.fs.ntfs.index.IndexEntry, os.fs.error.FsError> needs { hw.Hw } {
+    let query = os.fs.unicode.string_to_utf16(name)
+    let v1 = this.entries(drive, dir)?
+    for entry in v1 {
+        if entry.namespace_ != NAMESPACE_DOS && name_eq(entry.name, query, this.upcase) {
+            return .Ok(entry.clone())
+        }
+    }
+    .Err(os.fs.error.FsError.NotFound)
+}
+
+
+priv fn add_segment(
+    mut segments: Vec<os.fs.ntfs.record.Attribute>,
+    mut total_runs: u64,
+    move segment: os.fs.ntfs.record.Attribute,
+) -> Result<(), os.fs.error.FsError> {
+    if segments.len() >= MAX_DATA_SEGMENTS {
+        return .Err(os.fs.error.FsError.BufferTooSmall)
+    }
+    let runs = if segment.non_resident is .Some(data) { data.runs.len() } else { 0 }
+    let next_runs: u64 = (try total_runs.checked_add(runs)).ok().ok_or(os.fs.error.FsError.BufferTooSmall)?
+    if next_runs > os.fs.ntfs.attr.MAX_MERGED_RUNS {
+        return .Err(os.fs.error.FsError.BufferTooSmall)
+    }
+    if rs.try_reserve(mut segments, 1).is_err() {
+        return .Err(os.fs.error.FsError.BufferTooSmall)
+    }
+    segments.push(move segment)
+    total_runs = next_runs
+    .Ok(())
+}
+
+priv fn upcase_unit(unit: u16, table: [u16]) -> u16 {
+    match rs.at(table, unit.to_u64()) {
+        .Some(value) => value
+        .None if unit < 128 => rs.to_ascii_uppercase_u8(unit.to_u8()).to_u16()
+        .None => unit
+    }
+}
+
+priv fn name_eq(a: [u16], b: [u16], table: [u16]) -> bool {
+    a.len() == b.len() && rs.all_true([upcase_unit(a[i1], table) == upcase_unit(b[i1], table) for i1 in 0..std.num.min(a.len(), b.len())])
+}
+
+priv fn node_from(entry: os.fs.ntfs.index.IndexEntry) -> u64 {
+    entry.sequence.to_u64() << 48 | entry.record & NODE_RECORD_MASK
+}
+
+priv fn node_record(node: u64) -> u64 {
+    node & NODE_RECORD_MASK
+}
+
+priv fn node_sequence(node: u64) -> u16 {
+    (node >> 48).to_u16()
+}
+
+/// Sorts by record and name, then drops repeats.
+priv fn dedupe_entries(mut entries: Vec<os.fs.ntfs.index.IndexEntry>) {
+    entries.sort_by({ left, right => rs.then_with(left.record.cmp(right.record), { => left.name.cmp(right.name) }) })
+    let kept: Vec<os.fs.ntfs.index.IndexEntry> = Vec.with_capacity(entries.len())
+    for entry in entries {
+        let n = kept.len()
+        if n == 0 || kept[n - 1].record != entry.record || kept[n - 1].name != entry.name {
+            kept.push(entry.clone())
+        }
+    }
+    entries = kept
+}
+
+priv fn to_entry(entry: os.fs.ntfs.index.IndexEntry) -> os.fs.entry.FsEntry {
+    os.fs.entry.FsEntry.new(os.fs.unicode.utf16_to_string(entry.name), rs.empty_str(), entry.flags & FILE_ATTRIBUTE_DIRECTORY != 0, entry.size, node_from(entry))
+}
+
+pub fn Ntfs.kind(this: Ntfs) -> os.fs.detect.FsKind {
+    os.fs.detect.FsKind.Ntfs
+}
+
+pub fn Ntfs.root(this: Ntfs) -> u64 {
+    ROOT_RECORD
+}
+
+pub fn Ntfs.lookup(mut this: Ntfs, drive: os.drivers.block.BlockDevice, dir: u64, name: str) -> Result<os.fs.entry.FsEntry, os.fs.error.FsError> needs { hw.Hw } {
+    let entry = this.find(drive, dir, name)?
+    .Ok(to_entry(entry))
+}
+
+pub fn Ntfs.read_dir(mut this: Ntfs, drive: os.drivers.block.BlockDevice, dir: u64) -> Result<Vec<os.fs.entry.FsEntry>, os.fs.error.FsError> needs { hw.Hw } {
+    let v2 = this.entries(drive, dir)?
+    .Ok([to_entry(x2) for x2 in v2 if (x2).namespace_ != NAMESPACE_DOS])
+}
+
+pub fn Ntfs.open(mut this: Ntfs, drive: os.drivers.block.BlockDevice, entry: os.fs.entry.FsEntry) -> Result<os.fs.volume.FileReader, os.fs.error.FsError> needs { hw.Hw } {
+    let record_number = node_record(entry.node)
+    let record = this.record(drive, record_number)?
+    let sequence = node_sequence(entry.node)
+    if sequence != 0 && record.sequence != sequence {
+        return .Err(os.fs.error.FsError.NotFound)
+    }
+    if record.base_ref != 0 {
+        return .Err(os.fs.error.FsError.UnsupportedFeature)
+    }
+    let data = this.data_attribute(drive, record_number, record)?
+    let reader = os.fs.ntfs.file.NtfsReader.open(data, this.part_start, this.part_total, this.boot)?
+    .Ok(.Ntfs(reader))
+}
+

@@ -62,7 +62,7 @@ pub fn Config.from_gguf<S: lm.source.TensorSource>(gguf: lm.gguf.Gguf<S>) -> Res
     let hidden = integer(gguf, architecture.key("embedding_length"))?
     let context_key = architecture.key("context_length")
     let context_length = optional_integer(gguf, context_key)?
-    if (context_length == .Some(0) || rs.some_and(context_length, { move length => length > std.u32.MAX.to_u64() })) {
+    if (context_length == .Some(0) || rs.some_and(context_length, { length => length > std.u32.MAX.to_u64() })) {
         return .Err(ConfigError.Shape(context_key))
     }
     let feed_forward = integer(gguf, architecture.key("feed_forward_length"))?

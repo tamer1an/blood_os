@@ -3,7 +3,7 @@
 - [x] Prove Blood boots under UEFI (ADR 0001)
 - [x] 1 rt + build: `make` gives BOOTX64.EFI, boot test asserts on serial output
 - [x] 2 common, with its Rust tests ported
-- [ ] 3 fs parsers (pure), with tests; audit findings fixed
+- [x] 3 fs parsers and VFS on memory disks, with the Rust tests, corruption tests; audit findings fixed
 - [ ] 4 user: ELF loader and rights (pure), with tests; audit findings fixed
 - [ ] 5 boot: GOP framebuffer, memory map, ExitBootServices
 - [ ] 6 memory: frames, paging, heap

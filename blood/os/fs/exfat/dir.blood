@@ -1,0 +1,458 @@
+namespace os.fs.exfat.dir
+
+priv const MAX_ENTRIES: u64 = 4096
+
+priv const MAX_DIR_BYTES: u64 = 256u64 * 1024
+
+priv const MAX_SECONDARY: u64 = 18
+
+@derive(Copy, Eq, Show)
+pub struct EntryPos {
+    pub lba: u32
+    pub index: u8
+}
+
+pub fn EntryPos.key(this: EntryPos) -> u64 {
+    this.lba.to_u64() << 8 | this.index.to_u64()
+}
+
+
+pub struct EntrySet {
+    pub pos: EntryPos
+    pub slots: Vec<EntryPos>
+    pub raw: Vec<[u8; 32]>
+    pub attributes: u16
+    pub first_cluster: u32
+    pub data_len: u64
+    pub valid_len: u64
+    pub no_fat_chain: bool
+    pub name: Vec<u16>
+}
+
+pub fn EntrySet.is_dir(this: EntrySet) -> bool {
+    this.attributes & os.fs.exfat.entry.ATTR_DIRECTORY != 0
+}
+
+pub fn EntrySet.stream(this: EntrySet) -> os.fs.exfat.stream.Stream {
+    os.fs.exfat.stream.Stream {
+        first_cluster: this.first_cluster,
+        data_len: this.data_len,
+        valid_len: this.valid_len,
+        no_fat_chain: this.no_fat_chain,
+    }
+}
+
+
+pub struct DirWalker {
+    pub cursor: os.fs.exfat.stream.Cursor
+    pub layout: os.fs.exfat.layout.Layout
+    pub data_len: u64
+    pub sector: u32
+    pub index: u8
+    pub lba: u32
+    pub buf_: [u8; 512]
+    pub valid: bool
+    pub offset: u64
+}
+
+pub fn DirWalker.new(stream: os.fs.exfat.stream.Stream, layout: os.fs.exfat.layout.Layout) -> DirWalker {
+    let cursor = os.fs.exfat.stream.Cursor.new(stream)
+    let lba: u32 = if cursor.done() {
+        0
+    } else {
+        layout.cluster_lba(cursor.cluster())
+    }
+    DirWalker {
+        cursor,
+        layout: layout.clone(),
+        data_len: stream.data_len,
+        sector: 0,
+        index: 0,
+        lba,
+        buf_: [0u8; 512],
+        valid: false,
+        offset: 0,
+    }
+}
+
+pub fn DirWalker.next_entry(mut this: DirWalker, drive: os.drivers.block.BlockDevice) -> Result<Option<(EntryPos, [u8; 32])>, os.fs.error.FsError> needs { hw.Hw } {
+    if this.cursor.done() {
+        return .Ok(.None)
+    }
+    if this.data_len != std.u64.MAX && (try this.offset.checked_add(32)).ok().map_or(true, { move end => end > this.data_len }) {
+        return .Ok(.None)
+    }
+    if !this.valid {
+        drive.read_sector(this.lba, mut this.buf_)?
+        this.valid = true
+    }
+    let pos = EntryPos { lba: this.lba, index: this.index }
+    let start = this.index.to_u64() * 32
+    let entry: [u8; 32] = [0u8; 32]
+    rs.copy(mut entry, this.buf_[start..start + 32])
+    this.offset += 32
+    this.index += 1
+    if this.index == 16 {
+        this.index = 0
+        this.valid = false
+        this.sector += 1
+        if this.sector >= this.layout.sectors_per_cluster {
+            this.sector = 0
+            let _ = this.cursor.advance(drive, this.layout)?
+            if !this.cursor.done() {
+                this.lba = this.layout.cluster_lba(this.cursor.cluster())
+            }
+        } else {
+            this.lba += 1
+        }
+    }
+    .Ok(.Some((pos, entry)))
+}
+
+
+pub fn walk_sets(
+    drive: os.drivers.block.BlockDevice,
+    layout: os.fs.exfat.layout.Layout,
+    stream: os.fs.exfat.stream.Stream,
+    visit: (EntrySet) -> Result<bool, os.fs.error.FsError>,
+) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    let walker = DirWalker.new(stream, layout)
+    let seen: u64 = 0u64
+    let bytes: u64 = 0u64
+    while walker.next_entry(drive)? is .Some((pos, entry)) {
+        seen += 1
+        if seen > MAX_ENTRIES {
+            break
+        }
+        if entry[0] == os.fs.exfat.entry.ENTRY_END {
+            break
+        }
+        if entry[0] == os.fs.exfat.entry.ENTRY_FILE {
+            if read_set(drive, layout, mut walker, pos, entry)? is .Some(set) {
+                let used = set.raw.len().saturating_mul(32).saturating_add(set.name.len().saturating_mul(2)).saturating_add(64)
+                bytes = bytes.saturating_add(used)
+                if bytes > MAX_DIR_BYTES {
+                    return .Err(os.fs.error.FsError.BufferTooSmall)
+                }
+                if !visit(set)? {
+                    break
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn read_set(
+    drive: os.drivers.block.BlockDevice,
+    layout: os.fs.exfat.layout.Layout,
+    mut walker: DirWalker,
+    pos: EntryPos,
+    primary: [u8; 32],
+) -> Result<Option<EntrySet>, os.fs.error.FsError> needs { hw.Hw } {
+    let count = primary[1].to_u64()
+    if !(count >= 2 && count <= MAX_SECONDARY) {
+        return .Ok(.None)
+    }
+    let slots: Vec<EntryPos> = Vec.with_capacity(count + 1)
+    let raw: Vec<[u8; 32]> = Vec.with_capacity(count + 1)
+    slots.push(pos)
+    raw.push(primary)
+    for _ in 0..count {
+        let .Some((slot, entry)) = walker.next_entry(drive)? else {
+            return .Ok(.None)
+        }
+        slots.push(slot)
+        raw.push(entry)
+    }
+    if raw[1][0] != os.fs.exfat.entry.ENTRY_STREAM {
+        return .Ok(.None)
+    }
+    let name_len = raw[1][3].to_u64()
+    if name_len == 0 || name_len > 255 {
+        return .Ok(.None)
+    }
+    let name_entries = rs.div_ceil_u64(name_len, 15)
+    if name_entries + 1 != count {
+        return .Ok(.None)
+    }
+    for i1 in 0..(raw.len()).saturating_sub(2) {
+        let entry = raw[(i1 + 2)]
+        if entry[0] != os.fs.exfat.entry.ENTRY_NAME {
+            return .Ok(.None)
+        }
+    }
+    let expected = std.bytes.load_u16_le(primary, 2)
+    if os.fs.exfat.entry.checksum(raw) != expected {
+        return .Ok(.None)
+    }
+    let name: Vec<u16> = Vec.with_capacity(name_len)
+    for i2 in 0..(raw.len()).saturating_sub(2) {
+        let entry = raw[(i2 + 2)]
+        for unit in 0..15 {
+            if name.len() == name_len {
+                break
+            }
+            let at = 2 + unit * 2
+            name.push(std.bytes.load_u16_le(entry, at))
+        }
+    }
+    let attributes = std.bytes.load_u16_le(primary, 4)
+    let flags = raw[1][1]
+    let valid_len = std.bytes.load_u64_le(raw[1], 8)
+    let first_cluster = std.bytes.load_u32_le(raw[1], 20)
+    let data_len = std.bytes.load_u64_le(raw[1], 24)
+    let no_fat_chain = flags & os.fs.exfat.entry.FLAG_NO_FAT_CHAIN != 0 && flags & os.fs.exfat.entry.FLAG_ALLOCATION != 0
+    if data_len > layout.capacity_bytes() {
+        return .Err(os.fs.error.FsError.Corrupt)
+    }
+    if data_len > 0 && !layout.valid_cluster(first_cluster) {
+        return .Ok(.None)
+    }
+    let first_cluster: u32 = if data_len == 0 {
+        0
+    } else {
+        first_cluster
+    }
+    .Ok(.Some(EntrySet {
+        pos,
+        slots,
+        raw,
+        attributes,
+        first_cluster,
+        data_len,
+        valid_len: std.num.min(valid_len, data_len),
+        no_fat_chain,
+        name,
+    }))
+}
+
+pub fn find_set(
+    drive: os.drivers.block.BlockDevice,
+    layout: os.fs.exfat.layout.Layout,
+    upcase: os.fs.exfat.upcase.UpCase,
+    stream: os.fs.exfat.stream.Stream,
+    name: str,
+) -> Result<Option<EntrySet>, os.fs.error.FsError> needs { hw.Hw } {
+    let query = os.fs.unicode.string_to_utf16(name)
+    let found: Option<EntrySet> = .None
+    walk_sets(drive, layout, stream, { set =>
+        if upcase.eq(set.name, query) {
+            found = .Some(set.clone())
+            return .Ok(false)
+        }
+        .Ok(true)
+    })?
+    .Ok(found)
+}
+
+pub fn read_set_at(
+    drive: os.drivers.block.BlockDevice,
+    layout: os.fs.exfat.layout.Layout,
+    stream: os.fs.exfat.stream.Stream,
+    pos: EntryPos,
+) -> Result<Option<EntrySet>, os.fs.error.FsError> needs { hw.Hw } {
+    let walker = DirWalker.new(stream, layout)
+    let seen: u64 = 0u64
+    while walker.next_entry(drive)? is .Some((slot, entry)) {
+        seen += 1
+        if seen > MAX_ENTRIES || entry[0] == os.fs.exfat.entry.ENTRY_END {
+            break
+        }
+        if slot == pos && entry[0] == os.fs.exfat.entry.ENTRY_FILE {
+            return read_set(drive, layout, mut walker, slot, entry)
+        }
+    }
+    .Ok(.None)
+}
+
+pub struct SlotRun {
+    pub slots: Vec<EntryPos>
+    pub tail: Option<EntryPos>
+    pub at_end: bool
+}
+
+pub fn find_free_run(
+    drive: os.drivers.block.BlockDevice,
+    layout: os.fs.exfat.layout.Layout,
+    stream: os.fs.exfat.stream.Stream,
+    needed: u32,
+) -> Result<Option<SlotRun>, os.fs.error.FsError> needs { hw.Hw } {
+    let walker = DirWalker.new(stream, layout)
+    let slots: Vec<EntryPos> = Vec.new()
+    let at_end: bool = false
+    let seen: u64 = 0u64
+    while walker.next_entry(drive)? is .Some((pos, entry)) {
+        seen += 1
+        if seen > MAX_ENTRIES {
+            break
+        }
+        if os.fs.exfat.entry.is_free(entry) {
+            if slots.is_empty() {
+                at_end = entry[0] == os.fs.exfat.entry.ENTRY_END
+            }
+            slots.push(pos)
+            if slots.len().to_u32() == needed {
+                let tail: Option<EntryPos> = walker.next_entry(drive)?.map({ move p1 =>
+                    let (slot, _) = p1
+                    slot
+                })
+                return .Ok(.Some(SlotRun { slots, tail, at_end }))
+            }
+        } else {
+            slots.clear()
+            at_end = false
+        }
+    }
+    .Ok(.None)
+}
+
+pub fn write_entry(drive: os.drivers.block.BlockDevice, pos: EntryPos, entry: [u8; 32]) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    let buf_: [u8; 512] = [0u8; 512]
+    drive.read_sector(pos.lba, mut buf_)?
+    let at = pos.index.to_u64() * 32
+    rs.copy(mut buf_[at..at + 32], entry)
+    drive.write_sector(pos.lba, buf_)
+}
+
+pub fn write_set(drive: os.drivers.block.BlockDevice, slots: [EntryPos], entries: [[u8; 32]]) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    for i1 in 0..std.num.min(slots.len(), entries.len()) {
+        let pos = slots[i1]
+        let entry = entries[i1]
+        write_entry(drive, pos, entry)?
+    }
+    .Ok(())
+}
+
+pub fn stream_flags(stream: os.fs.exfat.stream.Stream) -> u8 {
+    if stream.data_len == 0 || stream.first_cluster < 2 {
+        return 0
+    }
+    os.fs.exfat.entry.FLAG_ALLOCATION | (if stream.no_fat_chain {
+        os.fs.exfat.entry.FLAG_NO_FAT_CHAIN
+    } else {
+        0
+    })
+}
+
+pub fn build_set(name: [u16], hash: u16, attributes: u16, stream: os.fs.exfat.stream.Stream) -> Vec<[u8; 32]> needs { hw.Hw } {
+    let name_count = rs.div_ceil_u64(name.len(), 15)
+    let entries: Vec<[u8; 32]> = Vec.with_capacity(2 + name_count)
+    let now = os.fs.exfat.entry.timestamp()
+    let primary: [u8; 32] = [0u8; 32]
+    primary[0] = os.fs.exfat.entry.ENTRY_FILE
+    primary[1] = (1 + name_count).to_u8()
+    rs.copy(mut primary[4..6], rs.to_le_bytes_u16(attributes))
+    rs.copy(mut primary[8..12], rs.to_le_bytes_u32(now))
+    rs.copy(mut primary[12..16], rs.to_le_bytes_u32(now))
+    rs.copy(mut primary[16..20], rs.to_le_bytes_u32(now))
+    entries.push(primary)
+    let secondary: [u8; 32] = [0u8; 32]
+    secondary[0] = os.fs.exfat.entry.ENTRY_STREAM
+    secondary[1] = stream_flags(stream)
+    secondary[3] = name.len().to_u8()
+    rs.copy(mut secondary[4..6], rs.to_le_bytes_u16(hash))
+    rs.copy(mut secondary[8..16], rs.to_le_bytes_u64(stream.valid_len))
+    rs.copy(mut secondary[20..24], rs.to_le_bytes_u32(stream.first_cluster))
+    rs.copy(mut secondary[24..32], rs.to_le_bytes_u64(stream.data_len))
+    entries.push(secondary)
+    for i1 in 0..rs.div_ceil_u64(name.len(), 15) {
+        let chunk = name[i1 * 15..std.num.min((i1 + 1) * 15, name.len())]
+        let name_entry: [u8; 32] = [0u8; 32]
+        name_entry[0] = os.fs.exfat.entry.ENTRY_NAME
+        for index in 0..chunk.len() {
+            let unit = chunk[index]
+            let at = 2 + index * 2
+            rs.copy(mut name_entry[at..at + 2], rs.to_le_bytes_u16(unit))
+        }
+        entries.push(name_entry)
+    }
+    let sum = os.fs.exfat.entry.checksum(entries)
+    rs.copy(mut entries[0][2..4], rs.to_le_bytes_u16(sum))
+    entries
+}
+
+pub fn refresh_stream(mut raw: [[u8; 32]], stream: os.fs.exfat.stream.Stream) {
+    raw[1][1] = stream_flags(stream)
+    rs.copy(mut raw[1][8..16], rs.to_le_bytes_u64(stream.valid_len))
+    rs.copy(mut raw[1][20..24], rs.to_le_bytes_u32(stream.first_cluster))
+    rs.copy(mut raw[1][24..32], rs.to_le_bytes_u64(stream.data_len))
+    let sum = os.fs.exfat.entry.checksum(raw)
+    rs.copy(mut raw[0][2..4], rs.to_le_bytes_u16(sum))
+}
+
+@derive(Copy, Show)
+pub struct RootAttr {
+    pub first_cluster: u32
+    pub data_len: u64
+}
+
+pub fn find_root_attr(
+    drive: os.drivers.block.BlockDevice,
+    layout: os.fs.exfat.layout.Layout,
+    root: os.fs.exfat.stream.Stream,
+    kind: u8,
+    flags: Option<u8>,
+) -> Result<Option<RootAttr>, os.fs.error.FsError> needs { hw.Hw } {
+    let walker = DirWalker.new(root, layout)
+    let seen: u64 = 0u64
+    while walker.next_entry(drive)? is .Some((_, entry)) {
+        seen += 1
+        if seen > MAX_ENTRIES || entry[0] == os.fs.exfat.entry.ENTRY_END {
+            break
+        }
+        if entry[0] != kind {
+            continue
+        }
+        if (rs.some_and(flags, { value => entry[1] != value })) {
+            continue
+        }
+        let first = std.bytes.load_u32_le(entry, 20)
+        let len = std.bytes.load_u64_le(entry, 24)
+        if len > layout.capacity_bytes() || len > 0 && !layout.valid_cluster(first) {
+            return .Err(os.fs.error.FsError.Corrupt)
+        }
+        return .Ok(.Some(RootAttr { first_cluster: first, data_len: len }))
+    }
+    .Ok(.None)
+}
+
+pub fn volume_label(
+    drive: os.drivers.block.BlockDevice,
+    layout: os.fs.exfat.layout.Layout,
+    root: os.fs.exfat.stream.Stream,
+) -> Result<Option<str>, os.fs.error.FsError> needs { hw.Hw } {
+    let walker = DirWalker.new(root, layout)
+    let seen: u64 = 0u64
+    while walker.next_entry(drive)? is .Some((_, entry)) {
+        seen += 1
+        if seen > MAX_ENTRIES || entry[0] == os.fs.exfat.entry.ENTRY_END {
+            break
+        }
+        if entry[0] != os.fs.exfat.entry.ENTRY_VOLUME_LABEL {
+            continue
+        }
+        let count = std.num.min(entry[1].to_u64(), 11)
+        if count == 0 {
+            return .Ok(.None)
+        }
+        let units: Vec<u16> = [std.bytes.load_u16_le(((entry[2..2 + count * 2][i1 * 2..(i1 + 1) * 2])), 0) for i1 in 0..entry[2..2 + count * 2].len() / 2]
+        let text = os.fs.unicode.utf16_to_string(units)
+        let text = text.trim()
+        if text.is_empty() {
+            return .Ok(.None)
+        }
+        return .Ok(.Some(text.clone()))
+    }
+    .Ok(.None)
+}
+
+pub fn root_stream(first_cluster: u32) -> os.fs.exfat.stream.Stream {
+    os.fs.exfat.stream.Stream {
+        first_cluster,
+        data_len: std.u64.MAX,
+        valid_len: std.u64.MAX,
+        no_fat_chain: false,
+    }
+}
+

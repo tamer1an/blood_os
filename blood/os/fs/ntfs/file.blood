@@ -1,0 +1,135 @@
+namespace os.fs.ntfs.file
+
+priv const READAHEAD_BYTES: u64 = 128u64 * 512
+
+pub struct NtfsReader {
+    pub part_start: u32
+    pub part_total: u32
+    pub cluster_size: u32
+    pub runs: Vec<os.fs.ntfs.runlist.Run>
+    pub resident: Option<Vec<u8>>
+    pub data_size: u64
+    pub initialized_size: u64
+    pub position: u64
+    pub cache: Vec<u8>
+    pub cache_offset: u64
+}
+
+pub fn NtfsReader.open(
+    data: Option<os.fs.ntfs.record.Attribute>,
+    part_start: u32,
+    part_total: u32,
+    boot: os.fs.ntfs.boot.Boot,
+) -> Result<NtfsReader, os.fs.error.FsError> {
+    let .Some(data) = data else {
+        return .Ok(NtfsReader.empty(part_start, part_total, boot))
+    }
+    if data.resident is .Some(value) {
+        return .Ok(NtfsReader {
+            part_start,
+            part_total,
+            cluster_size: boot.cluster_size,
+            runs: Vec.new(),
+            data_size: value.len(),
+            initialized_size: value.len(),
+            resident: .Some(value.clone()),
+            position: 0,
+            cache: Vec.new(),
+            cache_offset: 0,
+        })
+    }
+    let .Some(non_resident) = data.non_resident else {
+        return .Err(os.fs.error.FsError.Corrupt)
+    }
+    .Ok(NtfsReader {
+        part_start,
+        part_total,
+        cluster_size: boot.cluster_size,
+        runs: non_resident.runs.clone(),
+        resident: .None,
+        data_size: non_resident.data_size,
+        initialized_size: non_resident.initialized_size,
+        position: 0,
+        cache: Vec.new(),
+        cache_offset: 0,
+    })
+}
+
+pub fn NtfsReader.empty(part_start: u32, part_total: u32, boot: os.fs.ntfs.boot.Boot) -> NtfsReader {
+    NtfsReader {
+        part_start,
+        part_total,
+        cluster_size: boot.cluster_size,
+        runs: Vec.new(),
+        resident: .Some(Vec.new()),
+        data_size: 0,
+        initialized_size: 0,
+        position: 0,
+        cache: Vec.new(),
+        cache_offset: 0,
+    }
+}
+
+pub fn NtfsReader.fill(mut this: NtfsReader, drive: os.drivers.block.BlockDevice) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    let remaining = this.data_size.saturating_sub(this.position)
+    if remaining == 0 {
+        return .Ok(())
+    }
+    let take = std.num.min(remaining, READAHEAD_BYTES)
+    this.cache.clear()
+    rs.resize(mut this.cache, take, 0)
+    let got = os.fs.ntfs.runlist.read_at(drive, this.part_start, this.part_total, this.cluster_size, this.runs, this.position, this.data_size, mut this.cache)?
+    if got == 0 {
+        this.cache.clear()
+        return .Ok(())
+    }
+    this.cache.truncate(got)
+    let initialized = this.initialized_size.saturating_sub(this.position)
+    if initialized < got {
+        rs.fill(mut this.cache[initialized..], 0)
+    }
+    .Ok(())
+}
+
+
+pub fn NtfsReader.size(this: NtfsReader) -> u64 {
+    this.data_size
+}
+
+pub fn NtfsReader.read(mut this: NtfsReader, drive: os.drivers.block.BlockDevice, mut buf_: [u8]) -> Result<u64, os.fs.error.FsError> needs { hw.Hw } {
+    if buf_.is_empty() {
+        return .Ok(0)
+    }
+    if this.resident is .Some(resident) {
+        let start = std.num.min(this.position, resident.len())
+        let take = std.num.min(buf_.len(), resident.len() - start)
+        rs.copy(mut buf_[..take], resident[start..start + take])
+        this.position += take
+        return .Ok(take)
+    }
+    if this.cache_offset >= this.cache.len() {
+        this.cache_offset = 0
+        this.fill(drive)?
+        if this.cache.is_empty() {
+            return .Ok(0)
+        }
+    }
+    let take = std.num.min(std.num.min(buf_.len(), this.cache.len() - this.cache_offset), this.data_size.saturating_sub(this.position))
+    if take == 0 {
+        return .Ok(0)
+    }
+    rs.copy(mut buf_[..take], this.cache[this.cache_offset..this.cache_offset + take])
+    this.cache_offset += take
+    this.position += take
+    .Ok(take)
+}
+
+pub fn NtfsReader.read_at(mut this: NtfsReader, drive: os.drivers.block.BlockDevice, offset: u64, mut buf_: [u8]) -> Result<u64, os.fs.error.FsError> needs { hw.Hw } {
+    if offset != this.position {
+        this.position = offset
+        this.cache.clear()
+        this.cache_offset = 0
+    }
+    this.read(drive, mut buf_)
+}
+

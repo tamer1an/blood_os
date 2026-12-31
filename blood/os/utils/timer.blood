@@ -1,0 +1,169 @@
+namespace os.utils.timer
+
+pub const TICK_HZ: u64 = 100
+
+pub const FALLBACK_SPINS: u64 = 50_000_000
+
+priv const PIT_HZ: u64 = 1_193_182
+
+priv const PIT_CALIBRATION_MS: u64 = 50
+
+priv const PIT_CHANNEL2: u16 = 0x42
+
+priv const PIT_COMMAND: u16 = 0x43
+
+priv const PIT_MODE0: u8 = 0xB0
+
+priv const PORT_61: u16 = 0x61
+
+priv const PIT_GATE: u8 = 0x01
+
+priv const PIT_SPEAKER: u8 = 0x02
+
+priv const PIT_OUT: u8 = 0x20
+
+priv const CALIBRATION_GUARD_CYCLES: u64 = 2_000_000_000
+
+priv const TICK_WINDOW_DIVISOR: u64 = 20
+
+pub const TICKS: hw.AtomicU64 = hw.AtomicU64 { slot: 1109 }
+
+pub const TICKING: hw.AtomicBool = hw.AtomicBool { slot: 1110 }
+
+pub const TSC_HZ: hw.AtomicU64 = hw.AtomicU64 { slot: 1111 }
+
+pub const BOOT_TSC: hw.AtomicU64 = hw.AtomicU64 { slot: 1112 }
+
+pub const LAST_TICK_TSC: hw.AtomicU64 = hw.AtomicU64 { slot: 1113 }
+
+pub fn read_tsc() -> u64 needs { hw.Hw } {
+    hw.Hw.rdtsc()
+}
+
+pub fn init() needs { hw.Hw } {
+    BOOT_TSC.store(read_tsc())
+    if calibrate_tsc() is .Some(hz) {
+        TSC_HZ.store(hz)
+    }
+}
+
+pub fn delay_cycles(cycles: u64) needs { hw.Hw } {
+    let start = read_tsc()
+    while read_tsc().wrapping_sub(start) < cycles {
+        hw.Hw.pause()
+    }
+}
+
+pub fn delay_ms(ms: u64) needs { hw.Hw } {
+    let .Some(hz) = tsc_hz() else {
+        return
+    }
+    delay_cycles(ms / 1000 * hz + ms % 1000 * hz / 1000)
+}
+
+pub fn set_ticking(active: bool) needs { hw.Hw } {
+    TICKING.store(active)
+}
+
+pub fn is_ticking() -> bool needs { hw.Hw } {
+    TICKING.load()
+}
+
+pub fn ticks_recent() -> bool needs { hw.Hw } {
+    if !is_ticking() {
+        return false
+    }
+    let hz = TSC_HZ.load()
+    let last = LAST_TICK_TSC.load()
+    if hz == 0 || last == 0 {
+        return false
+    }
+    read_tsc().wrapping_sub(last) <= hz / TICK_WINDOW_DIVISOR
+}
+
+pub fn tick() needs { hw.Hw } {
+    LAST_TICK_TSC.store(read_tsc())
+    let _ = TICKS.fetch_add(1)
+}
+
+pub fn ticks() -> u64 needs { hw.Hw } {
+    TICKS.load()
+}
+
+pub fn uptime_ms() -> u64 needs { hw.Hw } {
+    elapsed_us() / 1000
+}
+
+pub fn deadline_ms(ms: u64) -> u64 needs { hw.Hw } {
+    uptime_ms().saturating_add(ms)
+}
+
+pub fn timeout_elapsed(deadline: u64) -> bool needs { hw.Hw } {
+    uptime_ms() >= deadline
+}
+
+pub fn remaining_ms(deadline: u64) -> u64 needs { hw.Hw } {
+    let now = uptime_ms()
+    if now >= deadline {
+        0
+    } else {
+        deadline - now
+    }
+}
+
+pub fn tsc_hz() -> Option<u64> needs { hw.Hw } {
+    let hz = TSC_HZ.load()
+    rs.then_some((hz != 0), hz)
+}
+
+pub fn has_time_source() -> bool needs { hw.Hw } {
+    TSC_HZ.load() != 0 || is_ticking()
+}
+
+priv fn elapsed_us() -> u64 needs { hw.Hw } {
+    let hz = TSC_HZ.load()
+    if hz != 0 {
+        let delta = read_tsc().wrapping_sub(BOOT_TSC.load())
+        delta / hz * 1_000_000 + delta % hz * 1_000_000 / hz
+    } else {
+        ticks() * 1_000_000 / TICK_HZ
+    }
+}
+
+priv fn calibrate_tsc() -> Option<u64> needs { hw.Hw } {
+    let count = (PIT_HZ * PIT_CALIBRATION_MS / 1000).to_u16()
+    if count == 0 {
+        return .None
+    }
+    {
+        let saved = hw.Hw.inb(PORT_61)
+        hw.Hw.outb(PORT_61, saved & ~PIT_SPEAKER | PIT_GATE)
+        hw.Hw.outb(PIT_COMMAND, PIT_MODE0)
+        hw.Hw.outb(PIT_CHANNEL2, count.to_u8())
+        hw.Hw.outb(PIT_CHANNEL2, (count >> 8).to_u8())
+        let measured = measure_window(count)
+        hw.Hw.outb(PORT_61, saved)
+        measured
+    }
+}
+
+priv fn measure_window(count: u16) -> Option<u64> needs { hw.Hw } {
+    let idle = read_tsc()
+    while hw.Hw.inb(PORT_61) & PIT_OUT != 0 {
+        if read_tsc().wrapping_sub(idle) > CALIBRATION_GUARD_CYCLES / 20 {
+            return .None
+        }
+        hw.Hw.pause()
+    }
+    let start = read_tsc()
+    while hw.Hw.inb(PORT_61) & PIT_OUT == 0 {
+        if read_tsc().wrapping_sub(start) > CALIBRATION_GUARD_CYCLES {
+            return .None
+        }
+        hw.Hw.pause()
+    }
+    let cycles = read_tsc().wrapping_sub(start)
+    let hz = cycles * PIT_HZ / count.to_u64()
+    rs.then_some((hz != 0), hz)
+}
+

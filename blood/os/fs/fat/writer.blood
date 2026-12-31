@@ -1,0 +1,167 @@
+namespace os.fs.fat.writer
+
+priv const STREAM_BATCH_BYTES: u64 = 8u64 << 20
+
+pub struct FatWriter {
+    pub fs: os.fs.fat.FatFs
+    pub located: os.fs.fat.LocatedEntry
+    pub chain: Vec<u32>
+    pub size: u64
+    pub reported: u64
+    pub cluster_bytes: u64
+    pub finished: bool
+}
+
+pub fn FatWriter.create(move fs0: os.fs.fat.FatFs, drive: os.drivers.block.BlockDevice, dir: u32, name: str) -> Result<FatWriter, os.fs.error.FsError> needs { hw.Hw } {
+    let fs = fs0
+    let cluster_bytes = fs.sectors_per_cluster.to_u64() * 512
+    let existing = fs.locate_file(drive, dir, name)?
+    let (located, chain) = match existing {
+        .Some(entry) => {
+            let first = entry.file.first_cluster
+            let limit = rs.div_ceil_u64(entry.file.size.to_u64(), cluster_bytes) + 1
+            let chain: Vec<u32> = if first >= 2 && limit > 1 {
+                fs.cluster_chain(drive, first, limit)?
+            } else {
+                Vec.new()
+            }
+            (entry, chain)
+        }
+        .None => {
+            fs.create_entry(drive, dir, name, os.fs.fat.ATTR_ARCHIVE, 0, 0)?
+            let located: os.fs.fat.LocatedEntry = fs.locate_file(drive, dir, name)?.ok_or(os.fs.error.FsError.NotFound)?
+            (located, Vec.new<u32>())
+        }
+    }
+    .Ok(FatWriter { cluster_bytes, fs, located, chain, size: 0, reported: 0, finished: false })
+}
+
+
+pub fn FatWriter.write(mut this: FatWriter, drive: os.drivers.block.BlockDevice, buf_: [u8]) -> Result<u64, os.fs.error.FsError> needs { hw.Hw } {
+    if this.finished {
+        return .Err(os.fs.error.FsError.WriteError)
+    }
+    if buf_.is_empty() {
+        return .Ok(0)
+    }
+    let end: u64 = (try this.size.checked_add(buf_.len())).ok().ok_or(os.fs.error.FsError.NoSpace)?
+    if end > std.u32.MAX.to_u64() {
+        return .Err(os.fs.error.FsError.NoSpace)
+    }
+    let needed = rs.div_ceil_u64(end, this.cluster_bytes)
+    if needed > os.fs.fat.MAX_CHAIN_CLUSTERS {
+        return .Err(os.fs.error.FsError.NoSpace)
+    }
+    while this.chain.len() < needed {
+        let remaining = needed - this.chain.len()
+        let batch = std.num.min(std.num.max((STREAM_BATCH_BYTES / this.cluster_bytes), 1), remaining)
+        let .Some(more) = this.fs.allocate_chain(drive, batch)? else {
+            return .Err(os.fs.error.FsError.NoSpace)
+        }
+        if rs.last(this.chain) is .Some(last) {
+            this.fs.write_fat_entry(drive, last, more[0])?
+        }
+        rs.extend(mut this.chain, more)
+    }
+    let first: u32 = rs.first(this.chain).ok_or(os.fs.error.FsError.NoSpace)?
+    let done: u64 = 0u64
+    while done < buf_.len() {
+        let index = this.size / this.cluster_bytes
+        let cluster: u32 = rs.at(this.chain, index).ok_or(os.fs.error.FsError.NoSpace)?
+        let in_cluster = this.size % this.cluster_bytes
+        let lba = this.fs.cluster_to_lba(cluster)?
+        let sector = (in_cluster / 512).to_u32()
+        let offset = in_cluster % 512
+        let remaining = buf_.len() - done
+        if in_cluster == 0 && this.cluster_bytes <= remaining {
+            let run: u64 = 1u64
+            while index + run < this.chain.len() && (try cluster.checked_add(run.to_u32())).ok() == .Some(this.chain[index + run]) && (run + 1) * this.cluster_bytes <= remaining {
+                run += 1
+            }
+            let bytes = run * this.cluster_bytes
+            let sectors = (bytes / 512).to_u32()
+            drive.write_sectors(lba, sectors, buf_[done..done + bytes])?
+            done += bytes
+            this.size += bytes
+            continue
+        }
+        let space = std.num.min((this.cluster_bytes - in_cluster), remaining)
+        if offset == 0 && space >= 512 {
+            let sectors = (space / 512).to_u32()
+            let bytes = sectors.to_u64() * 512
+            drive.write_sectors(lba + sector, sectors, buf_[done..done + bytes])?
+            done += bytes
+            this.size += bytes
+        } else {
+            let data: [u8; 512] = [0u8; 512]
+            drive.read_sector(lba + sector, mut data)?
+            let count = std.num.min(space, 512 - offset)
+            rs.copy(mut data[offset..offset + count], buf_[done..done + count])
+            drive.write_sector(lba + sector, data)?
+            done += count
+            this.size += count
+        }
+    }
+    if this.size.saturating_sub(this.reported) >= 8u64 * 1024 * 1024 {
+        this.fs.update_dir_entry(drive, this.located, first, this.size.to_u32())?
+        this.reported = this.size
+    }
+    .Ok(buf_.len())
+}
+
+pub fn FatWriter.reserve(mut this: FatWriter, drive: os.drivers.block.BlockDevice, size: u64) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    if this.finished {
+        return .Err(os.fs.error.FsError.WriteError)
+    }
+    if size > std.u32.MAX.to_u64() {
+        return .Err(os.fs.error.FsError.NoSpace)
+    }
+    let needed = rs.div_ceil_u64(size, this.cluster_bytes)
+    if needed > os.fs.fat.MAX_CHAIN_CLUSTERS {
+        return .Err(os.fs.error.FsError.NoSpace)
+    }
+    while this.chain.len() < needed {
+        let remaining = needed - this.chain.len()
+        let batch = std.num.min(std.num.max((STREAM_BATCH_BYTES / this.cluster_bytes), 1), remaining)
+        let .Some(more) = this.fs.allocate_chain(drive, batch)? else {
+            return .Err(os.fs.error.FsError.NoSpace)
+        }
+        if rs.last(this.chain) is .Some(last) {
+            this.fs.write_fat_entry(drive, last, more[0])?
+        }
+        rs.extend(mut this.chain, more)
+    }
+    let first: u32 = rs.first(this.chain).unwrap_or(0)
+    this.fs.update_dir_entry(drive, this.located, first, 0)?
+    this.reported = 0
+    .Ok(())
+}
+
+pub fn FatWriter.finish(mut this: FatWriter, drive: os.drivers.block.BlockDevice) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    if this.finished {
+        return .Ok(())
+    }
+    this.finished = true
+    let needed = rs.div_ceil_u64(this.size, this.cluster_bytes)
+    if needed == 0 {
+        if rs.first(this.chain) is .Some(first) {
+            this.fs.free_chain(drive, first)?
+        }
+        this.chain.clear()
+        this.fs.update_dir_entry(drive, this.located, 0, 0)?
+        drive.sync()
+        return .Ok(())
+    }
+    if this.chain.len() > needed {
+        let tail = this.chain[needed]
+        this.chain.truncate(needed)
+        let last = this.chain[needed - 1]
+        this.fs.write_fat_entry(drive, last, this.fs.eoc())?
+        this.fs.free_chain(drive, tail)?
+    }
+    let first: u32 = rs.first(this.chain).unwrap_or(0)
+    this.fs.update_dir_entry(drive, this.located, first, this.size.to_u32())?
+    drive.sync()
+    .Ok(())
+}
+

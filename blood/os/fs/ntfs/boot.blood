@@ -1,0 +1,68 @@
+namespace os.fs.ntfs.boot
+
+priv const OEM_OFFSET: u64 = 3
+
+priv const OEM_LEN: u64 = 8
+
+priv const BYTES_PER_SECTOR: u64 = 11
+
+priv const SECTORS_PER_CLUSTER: u64 = 13
+
+priv const MFT_LCN: u64 = 48
+
+priv const MFT_RECORD_SIZE: u64 = 64
+
+priv const INDEX_RECORD_SIZE: u64 = 68
+
+@derive(Copy, Show)
+pub struct Boot {
+    pub bytes_per_sector: u32
+    pub cluster_size: u32
+    pub mft_lcn: u64
+    pub mft_record_size: u32
+    pub index_record_size: u32
+}
+
+pub fn parse(sector: [u8; 512]) -> Result<Boot, os.fs.error.FsError> {
+    if sector[OEM_OFFSET..OEM_OFFSET + OEM_LEN] != b"NTFS    " {
+        return .Err(os.fs.error.FsError.NotFat)
+    }
+    if sector[510] != 0x55 || sector[511] != 0xAA {
+        return .Err(os.fs.error.FsError.BadSignature)
+    }
+    let bytes_per_sector = std.bytes.load_u16_le(sector, BYTES_PER_SECTOR).to_u32()
+    if !rs.is_power_of_two_u32(bytes_per_sector) || !(bytes_per_sector >= 256 && bytes_per_sector <= 4096) {
+        return .Err(os.fs.error.FsError.SectorSize)
+    }
+    let sectors_per_cluster = sector[SECTORS_PER_CLUSTER].to_u32()
+    if sectors_per_cluster == 0 || !rs.is_power_of_two_u32(sectors_per_cluster) {
+        return .Err(os.fs.error.FsError.Corrupt)
+    }
+    let cluster_size: u32 = (try bytes_per_sector.checked_mul(sectors_per_cluster)).ok().ok_or(os.fs.error.FsError.Corrupt)?
+    let mft_lcn = std.bytes.load_u64_le(sector, MFT_LCN)
+    let mft_record_size = record_size(sector[MFT_RECORD_SIZE], cluster_size)?
+    let index_record_size = record_size(sector[INDEX_RECORD_SIZE], cluster_size)?
+    .Ok(Boot { bytes_per_sector, cluster_size, mft_lcn, mft_record_size, index_record_size })
+}
+
+priv fn record_size(raw: u8, cluster_size: u32) -> Result<u32, os.fs.error.FsError> {
+    let value = raw.to_i8()
+    let size: u32 = if value > 0 {
+        (try cluster_size.checked_mul(value.to_u32())).ok().ok_or(os.fs.error.FsError.Corrupt)?
+    } else if value < 0 {
+        {
+            let shift = rs.unsigned_abs_i8(value)
+            if shift > 31 {
+                return .Err(.Corrupt)
+            }
+            1u32 << shift
+        }
+    } else {
+        return .Err(os.fs.error.FsError.Corrupt)
+    }
+    if size < 512 || !rs.is_power_of_two_u32(size) || size > 65536 {
+        return .Err(os.fs.error.FsError.Corrupt)
+    }
+    .Ok(size)
+}
+

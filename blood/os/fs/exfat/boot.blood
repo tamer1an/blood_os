@@ -1,0 +1,97 @@
+namespace os.fs.exfat.boot
+
+priv const OEM_OFFSET: u64 = 3
+
+priv const VOLUME_LENGTH: u64 = 72
+
+priv const FAT_OFFSET: u64 = 80
+
+priv const FAT_LENGTH: u64 = 84
+
+priv const CLUSTER_HEAP_OFFSET: u64 = 88
+
+priv const CLUSTER_COUNT: u64 = 92
+
+priv const ROOT_CLUSTER: u64 = 96
+
+priv const VOLUME_FLAGS: u64 = 106
+
+priv const BYTES_PER_SECTOR_SHIFT: u64 = 108
+
+priv const SECTORS_PER_CLUSTER_SHIFT: u64 = 109
+
+priv const NUMBER_OF_FATS: u64 = 110
+
+@derive(Copy, Show)
+pub struct Boot {
+    pub sectors_per_cluster: u32
+    pub cluster_size: u32
+    pub fat_offset: u32
+    pub fat_length: u32
+    pub cluster_heap_offset: u32
+    pub cluster_count: u32
+    pub root_cluster: u32
+    pub volume_flags: u16
+    pub number_of_fats: u8
+}
+
+pub fn parse(sector: [u8; 512]) -> Result<Boot, os.fs.error.FsError> {
+    if sector[OEM_OFFSET..OEM_OFFSET + 8] != b"EXFAT   " {
+        return .Err(os.fs.error.FsError.NotFat)
+    }
+    if sector[510] != 0x55 || sector[511] != 0xAA {
+        return .Err(os.fs.error.FsError.BadSignature)
+    }
+    let sector_shift = sector[BYTES_PER_SECTOR_SHIFT].to_u32()
+    if !(sector_shift >= 9 && sector_shift <= 12) {
+        return .Err(os.fs.error.FsError.SectorSize)
+    }
+    if sector_shift != 9 {
+        return .Err(os.fs.error.FsError.SectorSize)
+    }
+    let cluster_shift = sector[SECTORS_PER_CLUSTER_SHIFT].to_u32()
+    if sector_shift + cluster_shift > 25 {
+        return .Err(os.fs.error.FsError.Corrupt)
+    }
+    let sectors_per_cluster = 1u32 << cluster_shift
+    let cluster_size = sectors_per_cluster * 512
+    let fat_offset = std.bytes.load_u32_le(sector, FAT_OFFSET)
+    let fat_length = std.bytes.load_u32_le(sector, FAT_LENGTH)
+    let cluster_heap_offset = std.bytes.load_u32_le(sector, CLUSTER_HEAP_OFFSET)
+    let cluster_count = std.bytes.load_u32_le(sector, CLUSTER_COUNT)
+    let root_cluster = std.bytes.load_u32_le(sector, ROOT_CLUSTER)
+    let volume_flags = std.bytes.load_u16_le(sector, VOLUME_FLAGS)
+    let number_of_fats = sector[NUMBER_OF_FATS]
+    let volume_length = std.bytes.load_u64_le(sector, VOLUME_LENGTH)
+    if fat_length == 0 || cluster_count == 0 || !(number_of_fats is 1 | 2) {
+        return .Err(os.fs.error.FsError.Corrupt)
+    }
+    let last_cluster: u32 = (try cluster_count.checked_add(1)).ok().ok_or(os.fs.error.FsError.Corrupt)?
+    if root_cluster < 2 || root_cluster > last_cluster {
+        return .Err(os.fs.error.FsError.Corrupt)
+    }
+    let fat_end = fat_offset.to_u64() + fat_length.to_u64() * number_of_fats.to_u64()
+    if fat_end > cluster_heap_offset.to_u64() {
+        return .Err(os.fs.error.FsError.Corrupt)
+    }
+    let required_fat = rs.div_ceil_u64(((cluster_count.to_u64() + 2) * 4), 512)
+    if fat_length.to_u64() * number_of_fats.to_u64() < required_fat {
+        return .Err(os.fs.error.FsError.Corrupt)
+    }
+    let heap_end = cluster_heap_offset.to_u64() + cluster_count.to_u64() * sectors_per_cluster.to_u64()
+    if heap_end > volume_length {
+        return .Err(os.fs.error.FsError.Corrupt)
+    }
+    .Ok(Boot {
+        sectors_per_cluster,
+        cluster_size,
+        fat_offset,
+        fat_length,
+        cluster_heap_offset,
+        cluster_count,
+        root_cluster,
+        volume_flags,
+        number_of_fats,
+    })
+}
+

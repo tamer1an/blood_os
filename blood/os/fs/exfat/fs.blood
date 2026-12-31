@@ -1,0 +1,73 @@
+namespace os.fs.exfat.fs
+
+priv fn to_entry(set: os.fs.exfat.dir.EntrySet, node: u64) -> os.fs.entry.FsEntry {
+    os.fs.entry.FsEntry.new(os.fs.unicode.utf16_to_string(set.name), rs.empty_str(), set.is_dir(), if set.is_dir() {
+        0
+    } else {
+        set.data_len
+    }, node)
+}
+
+pub fn root(fs: os.fs.exfat.ExFat) -> u64 {
+    os.fs.exfat.ROOT_NODE
+}
+
+pub fn lookup(mut fs: os.fs.exfat.ExFat, drive: os.drivers.block.BlockDevice, dir: u64, name: str) -> Result<os.fs.entry.FsEntry, os.fs.error.FsError> needs { hw.Hw } {
+    let node = fs.node(dir)?
+    if !node.is_dir {
+        return .Err(os.fs.error.FsError.DirNotFound)
+    }
+    let set: os.fs.exfat.dir.EntrySet = os.fs.exfat.dir.find_set(drive, fs.layout, fs.upcase, node.stream, name)?.ok_or(os.fs.error.FsError.NotFound)?
+    let id = fs.add_node(.Some((node.stream, set.pos)), set.stream(), set.is_dir())?
+    .Ok(to_entry(set, id))
+}
+
+pub fn read_dir(mut fs: os.fs.exfat.ExFat, drive: os.drivers.block.BlockDevice, dir: u64) -> Result<Vec<os.fs.entry.FsEntry>, os.fs.error.FsError> needs { hw.Hw } {
+    let node = fs.node(dir)?
+    if !node.is_dir {
+        return .Err(os.fs.error.FsError.DirNotFound)
+    }
+    let entries: Vec<os.fs.entry.FsEntry> = Vec.new()
+    let layout = fs.layout.clone()
+    os.fs.exfat.dir.walk_sets(drive, layout, node.stream, { set =>
+        let id = fs.add_node(.Some((node.stream, set.pos)), set.stream(), set.is_dir())?
+        entries.push(to_entry(set, id))
+        .Ok(true)
+    })?
+    .Ok(entries)
+}
+
+pub fn open(mut fs: os.fs.exfat.ExFat, _drive: os.drivers.block.BlockDevice, entry: os.fs.entry.FsEntry) -> Result<os.fs.volume.FileReader, os.fs.error.FsError> {
+    let node = fs.node(entry.node)?
+    if node.is_dir {
+        return .Err(os.fs.error.FsError.DirNotFound)
+    }
+    .Ok(.ExFat(os.fs.exfat.file.ExFatReader.new(fs.layout, node.stream)))
+}
+
+pub fn write_file(
+    mut fs: os.fs.exfat.ExFat,
+    drive: os.drivers.block.BlockDevice,
+    dir: u64,
+    name: str,
+    data: [u8],
+) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    os.fs.exfat.write.write_file(mut fs, drive, dir, name, data)
+}
+
+pub fn create_writer(mut fs: os.fs.exfat.ExFat, drive: os.drivers.block.BlockDevice, dir: u64, name: str) -> Result<os.fs.volume.FileWriter, os.fs.error.FsError> needs { hw.Hw } {
+    .Ok(.ExFat(os.fs.exfat.writer.ExFatWriter.create(mut fs, drive, dir, name)?))
+}
+
+pub fn create_dir(mut fs: os.fs.exfat.ExFat, drive: os.drivers.block.BlockDevice, dir: u64, name: str) -> Result<u64, os.fs.error.FsError> needs { hw.Hw } {
+    os.fs.exfat.write.create_dir(mut fs, drive, dir, name)
+}
+
+pub fn delete_file(mut fs: os.fs.exfat.ExFat, drive: os.drivers.block.BlockDevice, dir: u64, name: str) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    os.fs.exfat.write.delete_file(mut fs, drive, dir, name)
+}
+
+pub fn delete_dir(mut fs: os.fs.exfat.ExFat, drive: os.drivers.block.BlockDevice, dir: u64, name: str) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    os.fs.exfat.write.delete_dir(mut fs, drive, dir, name)
+}
+

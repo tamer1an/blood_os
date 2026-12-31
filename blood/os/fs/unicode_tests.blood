@@ -1,0 +1,21 @@
+namespace os.fs.unicode
+
+test "round trip ascii" {
+    let units = string_to_utf16("model.gguf")
+    assert utf16_to_string(units) == "model.gguf"
+}
+
+test "decodes cyrillic" {
+    let units = string_to_utf16("модель")
+    let bytes: Vec<u8> = Vec.new()
+    for unit in units {
+        bytes.push_bytes(rs.to_le_bytes_u16(unit))
+    }
+    assert utf16le_bytes_to_string(bytes) == "модель"
+}
+
+test "replaces unpaired surrogate" {
+    let text = utf16_to_string([0xD800u16])
+    assert text == "�"
+}
+

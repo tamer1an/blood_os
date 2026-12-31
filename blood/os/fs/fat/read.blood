@@ -1,0 +1,166 @@
+namespace os.fs.fat.read
+
+pub struct FatReader {
+    pub fs: os.fs.fat.FatFs
+    pub file: os.fs.fat.FatFile
+    pub cur_cluster: u32
+    pub sector_in_cluster: u32
+    pub byte_in_sector: u32
+    pub bytes_left: u64
+    pub offset: u64
+    pub finished: bool
+    pub cache: Vec<u8>
+    pub cache_offset: u64
+    pub fat_cache: Option<(u32, [u8; 512])>
+}
+
+priv const READAHEAD_SECTORS: u32 = 128
+
+pub fn FatReader.new(move fs: os.fs.fat.FatFs, move file: os.fs.fat.FatFile) -> FatReader {
+    let bytes_left = file.size.to_u64()
+    FatReader {
+        fs,
+        file: file.clone(),
+        cur_cluster: file.first_cluster,
+        sector_in_cluster: 0,
+        byte_in_sector: 0,
+        bytes_left,
+        offset: 0,
+        finished: file.size == 0,
+        cache: Vec.new(),
+        cache_offset: 0,
+        fat_cache: .None,
+    }
+}
+
+pub fn FatReader.next_cached(mut this: FatReader, drive: os.drivers.block.BlockDevice, cluster: u32) -> Result<Option<u32>, os.fs.error.FsError> needs { hw.Hw } {
+    let value = this.fs.read_fat_entry_cached(drive, cluster, mut this.fat_cache)?
+    if this.fs.is_eoc(value) || value == 0 {
+        .Ok(.None)
+    } else if this.fs.valid_cluster(value) {
+        .Ok(.Some(value))
+    } else {
+        .Err(os.fs.error.FsError.Corrupt)
+    }
+}
+
+pub fn FatReader.seek_to(mut this: FatReader, drive: os.drivers.block.BlockDevice, offset: u64) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    let cluster_bytes = this.fs.sectors_per_cluster.to_u64() * 512
+    if cluster_bytes == 0 || offset > this.file.size.to_u64() {
+        this.finished = true
+        this.bytes_left = 0
+        this.offset = offset
+        return .Ok(())
+    }
+    this.cur_cluster = this.file.first_cluster
+    this.sector_in_cluster = 0
+    this.byte_in_sector = 0
+    this.cache.clear()
+    this.cache_offset = 0
+    this.fat_cache = .None
+    this.finished = this.file.size == 0
+    this.offset = offset
+    this.bytes_left = this.file.size.to_u64() - offset
+    if offset == 0 {
+        return .Ok(())
+    }
+    if !this.fs.valid_cluster(this.cur_cluster) {
+        return .Err(os.fs.error.FsError.Corrupt)
+    }
+    let clusters = offset / cluster_bytes
+    let power: u64 = 1u64
+    let lam: u64 = 0u64
+    let tortoise = this.cur_cluster
+    while clusters > 0 {
+        let .Some(next) = this.next_cached(drive, this.cur_cluster)? else {
+            this.finished = true
+            this.bytes_left = 0
+            return .Ok(())
+        }
+        this.cur_cluster = next
+        clusters -= 1
+        lam += 1
+        if this.cur_cluster == tortoise {
+            return .Err(os.fs.error.FsError.Corrupt)
+        }
+        if lam == power {
+            tortoise = this.cur_cluster
+            power = power.saturating_mul(2)
+            lam = 0
+        }
+    }
+    let within = offset % cluster_bytes
+    this.sector_in_cluster = (within / 512).to_u32()
+    this.byte_in_sector = (within % 512).to_u32()
+    .Ok(())
+}
+
+pub fn FatReader.fill(mut this: FatReader, drive: os.drivers.block.BlockDevice) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    if this.bytes_left == 0 || this.finished {
+        return .Ok(())
+    }
+    if !this.fs.valid_cluster(this.cur_cluster) {
+        return .Err(os.fs.error.FsError.Corrupt)
+    }
+    let in_cluster = this.fs.sectors_per_cluster.saturating_sub(this.sector_in_cluster)
+    let by_bytes = std.num.min(rs.div_ceil_u64(this.bytes_left, 512), std.u32.MAX.to_u64()).to_u32()
+    let count = std.num.min(std.num.min(in_cluster, by_bytes), READAHEAD_SECTORS)
+    if count == 0 {
+        this.finished = true
+        return .Ok(())
+    }
+    let lba: u32 = (try this.fs.cluster_to_lba(this.cur_cluster)?.checked_add(this.sector_in_cluster)).ok().ok_or(os.fs.error.FsError.Corrupt)?
+    rs.resize(mut this.cache, count.to_u64() * 512, 0)
+    drive.read_sectors(lba, count, mut this.cache)?
+    this.cache_offset = this.byte_in_sector.to_u64()
+    this.byte_in_sector = 0
+    this.sector_in_cluster += count
+    if this.sector_in_cluster >= this.fs.sectors_per_cluster {
+        this.sector_in_cluster = 0
+        match this.next_cached(drive, this.cur_cluster)? {
+            .Some(next) => { this.cur_cluster = next }
+            .None => { this.finished = true }
+        }
+    }
+    .Ok(())
+}
+
+
+pub fn FatReader.size(this: FatReader) -> u64 {
+    this.file.size.to_u64()
+}
+
+pub fn FatReader.read(mut this: FatReader, drive: os.drivers.block.BlockDevice, mut buf_: [u8]) -> Result<u64, os.fs.error.FsError> needs { hw.Hw } {
+    if buf_.is_empty() {
+        return .Ok(0)
+    }
+    if this.cache_offset >= this.cache.len() {
+        this.cache.clear()
+        this.cache_offset = 0
+        if this.bytes_left == 0 || this.finished {
+            return .Ok(0)
+        }
+        this.fill(drive)?
+    }
+    let take = std.num.min(std.num.min(this.bytes_left, buf_.len()), this.cache.len() - this.cache_offset)
+    if take == 0 {
+        this.finished = true
+        return .Ok(0)
+    }
+    rs.copy(mut buf_[..take], this.cache[this.cache_offset..this.cache_offset + take])
+    this.cache_offset += take
+    this.bytes_left -= take
+    this.offset += take
+    if this.bytes_left == 0 {
+        this.finished = true
+    }
+    .Ok(take)
+}
+
+pub fn FatReader.read_at(mut this: FatReader, drive: os.drivers.block.BlockDevice, offset: u64, mut buf_: [u8]) -> Result<u64, os.fs.error.FsError> needs { hw.Hw } {
+    if offset != this.offset {
+        this.seek_to(drive, offset)?
+    }
+    this.read(drive, mut buf_)
+}
+

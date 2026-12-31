@@ -1,0 +1,37 @@
+namespace os.fs.entry
+
+@derive(Show)
+pub struct FsEntry {
+    pub name: str
+    pub short_name: str
+    pub is_dir: bool
+    pub size: u64
+    pub node: u64
+}
+
+pub fn FsEntry.new(move name: str, move short_name: str, is_dir: bool, size: u64, node: u64) -> FsEntry {
+    FsEntry { name, short_name, is_dir, size, node }
+}
+
+
+pub fn dir_node(cluster: u32) -> u64 {
+    cluster.to_u64() << 1 | 1
+}
+
+pub fn file_node(cluster: u32) -> u64 {
+    cluster.to_u64() << 1
+}
+
+pub fn node_cluster(node: u64) -> u32 {
+    (node >> 1).to_u32()
+}
+
+pub fn sort_for_listing(mut entries: [FsEntry]) {
+    entries.sort_by({ a, b =>
+        if a.is_dir != b.is_dir {
+            if a.is_dir { .Less } else { .Greater }
+        } else {
+            rs.then_with(rs.str_cmp(rs.str_to_lowercase(a.name), rs.str_to_lowercase(b.name)), { => rs.str_cmp(a.name, b.name) })
+        }
+    })
+}

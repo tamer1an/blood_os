@@ -1,0 +1,148 @@
+namespace os.fs.exfat.clusters
+
+priv const MAX_DIR_BYTES: u64 = 256u64 * 1024 * 1024
+
+pub const MAX_STREAM_CLUSTERS: u64 = 262_144
+
+pub struct Allocation {
+    pub clusters: Vec<u32>
+    pub excess: Vec<u32>
+}
+
+pub fn cluster_size(layout: os.fs.exfat.layout.Layout) -> u64 {
+    layout.cluster_size.to_u64()
+}
+
+pub fn stream_clusters(fs: os.fs.exfat.ExFat, drive: os.drivers.block.BlockDevice, stream: os.fs.exfat.stream.Stream) -> Result<Vec<u32>, os.fs.error.FsError> needs { hw.Hw } {
+    if stream.first_cluster < 2 || stream.data_len == 0 {
+        return .Ok(Vec.new())
+    }
+    if !fs.layout.valid_cluster(stream.first_cluster) {
+        return .Err(os.fs.error.FsError.Corrupt)
+    }
+    let cluster_size = cluster_size(fs.layout)
+    if cluster_size == 0 {
+        return .Err(os.fs.error.FsError.Corrupt)
+    }
+    let capacity_clusters = fs.layout.cluster_count.to_u64()
+    let count: u64 = if stream.data_len == std.u64.MAX {
+        std.num.min(std.num.min(rs.div_ceil_u64(MAX_DIR_BYTES, cluster_size), capacity_clusters), MAX_STREAM_CLUSTERS)
+    } else {
+        let requested = rs.div_ceil_u64(stream.data_len, cluster_size)
+        if requested > capacity_clusters {
+            return .Err(os.fs.error.FsError.Corrupt)
+        }
+        if requested > MAX_STREAM_CLUSTERS {
+            return .Err(os.fs.error.FsError.UnsupportedFeature)
+        }
+        requested
+    }
+    if count == 0 {
+        return .Ok(Vec.new())
+    }
+    if stream.no_fat_chain {
+        let last: u64 = (try stream.first_cluster.to_u64().checked_add(count - 1)).ok().ok_or(os.fs.error.FsError.Corrupt)?
+        if last > fs.layout.last_cluster().to_u64() {
+            return .Err(os.fs.error.FsError.Corrupt)
+        }
+        let amount: u64 = rs.try_u64_u(count).map_err({ move _ => os.fs.error.FsError.Corrupt })?
+        let clusters: Vec<u32> = Vec.new()
+        rs.try_reserve_exact(mut clusters, amount).map_err({ move _ => os.fs.error.FsError.NoSpace })?
+        for index in 0..count {
+            clusters.push(stream.first_cluster + index.to_u32())
+        }
+        return .Ok(clusters)
+    }
+    let clusters = os.fs.exfat.fat.collect_chain(drive, fs.layout, stream.first_cluster, count)?
+    if stream.data_len != std.u64.MAX && clusters.len() < count {
+        return .Err(os.fs.error.FsError.Corrupt)
+    }
+    clusters.truncate(count)
+    .Ok(clusters)
+}
+
+pub fn allocate(
+    fs: os.fs.exfat.ExFat,
+    drive: os.drivers.block.BlockDevice,
+    old: Option<os.fs.exfat.dir.EntrySet>,
+    needed: u32,
+) -> Result<Allocation, os.fs.error.FsError> needs { hw.Hw } {
+    let old_clusters: Vec<u32> = match old {
+        .Some(set) => stream_clusters(fs, drive, set.stream())?
+        .None => Vec.new()
+    }
+    if old_clusters.len() >= needed.to_u64() {
+        let clusters = old_clusters
+        let excess = rs.split_off(mut clusters, needed.to_u64())
+        return .Ok(Allocation { clusters, excess })
+    }
+    let extra = needed - old_clusters.len().to_u32()
+    let hint: u32 = rs.last(old_clusters).unwrap_or(fs.root.first_cluster)
+    let .Some(more) = fs.bitmap.allocate(drive, fs.layout, extra, hint)? else {
+        return .Err(os.fs.error.FsError.NoSpace)
+    }
+    let clusters = old_clusters
+    rs.extend(mut clusters, more)
+    .Ok(Allocation { clusters, excess: Vec.new() })
+}
+
+pub fn finalize_chain(fs: os.fs.exfat.ExFat, drive: os.drivers.block.BlockDevice, clusters: [u32]) -> Result<bool, os.fs.error.FsError> needs { hw.Hw } {
+    if clusters.is_empty() {
+        return .Ok(false)
+    }
+    let contiguous = rs.all_true([(try ((clusters[i1..i1 + 2]))[0].checked_add(1)).ok() == .Some(((clusters[i1..i1 + 2]))[1]) for i1 in 0..(clusters.len() + 1).saturating_sub(2)])
+    if contiguous {
+        return .Ok(true)
+    }
+    for i2 in 0..(clusters.len() + 1).saturating_sub(2) {
+        let pair = clusters[i2..i2 + 2]
+        os.fs.exfat.fat.write(drive, fs.layout, pair[0], pair[1])?
+    }
+    os.fs.exfat.fat.write(drive, fs.layout, clusters[clusters.len() - 1], os.fs.exfat.fat.FAT_EOC)?
+    .Ok(false)
+}
+
+pub fn free_clusters(fs: os.fs.exfat.ExFat, drive: os.drivers.block.BlockDevice, clusters: [u32]) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    if clusters.is_empty() {
+        return .Ok(())
+    }
+    fs.bitmap.free_many(drive, fs.layout, clusters)
+}
+
+pub fn extend_dir(fs: os.fs.exfat.ExFat, drive: os.drivers.block.BlockDevice, stream: os.fs.exfat.stream.Stream) -> Result<os.fs.exfat.stream.Stream, os.fs.error.FsError> needs { hw.Hw } {
+    let size = cluster_size(fs.layout)
+    if stream.data_len != std.u64.MAX {
+        let data_len: u64 = (try stream.data_len.checked_add(size)).ok().ok_or(os.fs.error.FsError.Corrupt)?
+        if data_len > MAX_DIR_BYTES || data_len > fs.layout.capacity_bytes() {
+            return .Err(os.fs.error.FsError.NoSpace)
+        }
+    }
+    let clusters = stream_clusters(fs, drive, stream)?
+    let last: u32 = rs.last(clusters).ok_or(os.fs.error.FsError.Corrupt)?
+    let .Some(extra) = fs.bitmap.allocate(drive, fs.layout, 1, last.saturating_add(1))? else {
+        return .Err(os.fs.error.FsError.NoSpace)
+    }
+    let cluster = rs.remove(mut extra, 0)
+    let contiguous = stream.no_fat_chain && cluster == (try last.checked_add(1)).ok().ok_or(os.fs.error.FsError.Corrupt)?
+    if !contiguous {
+        for i1 in 0..(clusters.len() + 1).saturating_sub(2) {
+            let pair = clusters[i1..i1 + 2]
+            os.fs.exfat.fat.write(drive, fs.layout, pair[0], pair[1])?
+        }
+        os.fs.exfat.fat.write(drive, fs.layout, last, cluster)?
+    }
+    os.fs.exfat.fat.write(drive, fs.layout, cluster, os.fs.exfat.fat.FAT_EOC)?
+    fs.layout.zero_cluster(drive, cluster)?
+    let data_len: u64 = if stream.data_len == std.u64.MAX {
+        std.u64.MAX
+    } else {
+        (try stream.data_len.checked_add(size)).ok().ok_or(os.fs.error.FsError.Corrupt)?
+    }
+    .Ok(os.fs.exfat.stream.Stream {
+        first_cluster: stream.first_cluster,
+        data_len,
+        valid_len: data_len,
+        no_fat_chain: contiguous,
+    })
+}
+

@@ -1,0 +1,222 @@
+namespace os.fs.exfat.bitmap
+
+priv const SCAN_BYTES: u64 = 1024
+
+priv const SPAN_BYTES: u64 = 4096
+
+@derive(Copy, Show)
+pub struct Bitmap {
+    pub first_cluster: u32
+    pub data_len: u64
+}
+
+pub fn Bitmap.new(first_cluster: u32, data_len: u64) -> Result<Bitmap, os.fs.error.FsError> {
+    if first_cluster < 2 || data_len == 0 {
+        return .Err(os.fs.error.FsError.Corrupt)
+    }
+    .Ok(Bitmap { first_cluster, data_len })
+}
+
+pub fn Bitmap.read(
+    this: Bitmap,
+    drive: os.drivers.block.BlockDevice,
+    layout: os.fs.exfat.layout.Layout,
+    offset: u64,
+    mut buf_: [u8],
+) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    if (try offset.checked_add(buf_.len())).ok().map_or(true, { move end => end > this.data_len }) {
+        return .Err(os.fs.error.FsError.Corrupt)
+    }
+    os.fs.exfat.stream.read_contiguous(drive, layout, this.first_cluster, offset, mut buf_)
+}
+
+pub fn Bitmap.write(
+    this: Bitmap,
+    drive: os.drivers.block.BlockDevice,
+    layout: os.fs.exfat.layout.Layout,
+    offset: u64,
+    buf_: [u8],
+) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    if (try offset.checked_add(buf_.len())).ok().map_or(true, { move end => end > this.data_len }) {
+        return .Err(os.fs.error.FsError.Corrupt)
+    }
+    os.fs.exfat.stream.write_contiguous(drive, layout, this.first_cluster, offset, buf_)
+}
+
+pub fn Bitmap.scan(
+    this: Bitmap,
+    drive: os.drivers.block.BlockDevice,
+    layout: os.fs.exfat.layout.Layout,
+    start: u32,
+    end: u32,
+    visit: (u32, bool) -> (),
+) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    if start >= end {
+        return .Ok(())
+    }
+    let first_byte = (start - 2).to_u64() / 8
+    let last_byte = std.num.min(((end - 2).to_u64() / 8), this.data_len.saturating_sub(1))
+    let buf_: Vec<u8> = Vec.filled(SCAN_BYTES, 0u8)
+    let byte = first_byte
+    while byte <= last_byte {
+        let available = this.data_len - byte
+        let count = std.num.min(std.num.min((last_byte - byte + 1), SCAN_BYTES), available)
+        if count == 0 {
+            break
+        }
+        this.read(drive, layout, byte, mut buf_[..count])?
+        let from_ = std.num.max((start - 2).to_u64(), byte * 8)
+        let to = std.num.min((end - 2).to_u64(), (byte + count) * 8)
+        for bit in from_..to {
+            let value = buf_[bit / 8 - byte] & 1u8 << (bit % 8).to_u8() != 0
+            visit(bit.to_u32() + 2, value)
+        }
+        byte += count
+    }
+    .Ok(())
+}
+
+pub fn Bitmap.update_bits(
+    this: Bitmap,
+    drive: os.drivers.block.BlockDevice,
+    layout: os.fs.exfat.layout.Layout,
+    first: u32,
+    end: u32,
+    allocated: bool,
+) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    if first >= end {
+        return .Ok(())
+    }
+    let first_byte = (first - 2).to_u64() / 8
+    let last_byte = std.num.min(((end - 3).to_u64() / 8), this.data_len.saturating_sub(1))
+    let buf_: Vec<u8> = Vec.filled(last_byte - first_byte + 1, 0u8)
+    this.read(drive, layout, first_byte, mut buf_)?
+    for cluster in first..end {
+        let bit = (cluster - 2).to_u64()
+        let byte = bit / 8 - first_byte
+        let mask = 1u8 << (bit % 8).to_u8()
+        if allocated {
+            buf_[byte] |= mask
+        } else {
+            buf_[byte] &= ~mask
+        }
+    }
+    this.write(drive, layout, first_byte, buf_)
+}
+
+pub fn Bitmap.set_many(
+    this: Bitmap,
+    drive: os.drivers.block.BlockDevice,
+    layout: os.fs.exfat.layout.Layout,
+    clusters: [u32],
+    allocated: bool,
+) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    let sorted = clusters.to_vec()
+    sorted.sort_unstable()
+    sorted.dedup()
+    if (rs.any(sorted, { cluster => !layout.valid_cluster(cluster) })) {
+        return .Err(os.fs.error.FsError.Corrupt)
+    }
+    let index: u64 = 0u64
+    while index < sorted.len() {
+        let first_byte = (sorted[index] - 2).to_u64() / 8
+        let end = index + 1
+        while end < sorted.len() {
+            let byte = (sorted[end] - 2).to_u64() / 8
+            if byte >= first_byte + SPAN_BYTES {
+                break
+            }
+            end += 1
+        }
+        let last_byte = (sorted[end - 1] - 2).to_u64() / 8
+        let size = last_byte - first_byte + 1
+        let buf_: Vec<u8> = Vec.new()
+        rs.try_reserve_exact(mut buf_, size).map_err({ move _ => os.fs.error.FsError.NoSpace })?
+        rs.resize(mut buf_, size, 0)
+        this.read(drive, layout, first_byte, mut buf_)?
+        let v1 = sorted[index..end]
+        for cluster in v1 {
+            let bit = (cluster - 2).to_u64()
+            let byte = bit / 8 - first_byte
+            let mask = 1u8 << (bit % 8).to_u8()
+            if allocated {
+                buf_[byte] |= mask
+            } else {
+                buf_[byte] &= ~mask
+            }
+        }
+        this.write(drive, layout, first_byte, buf_)?
+        index = end
+    }
+    .Ok(())
+}
+
+pub fn Bitmap.allocate(
+    this: Bitmap,
+    drive: os.drivers.block.BlockDevice,
+    layout: os.fs.exfat.layout.Layout,
+    needed: u32,
+    hint: u32,
+) -> Result<Option<Vec<u32>>, os.fs.error.FsError> needs { hw.Hw } {
+    if needed == 0 {
+        return .Ok(.Some(Vec.new()))
+    }
+    if needed > layout.cluster_count {
+        return .Ok(.None)
+    }
+    let start = std.num.min(hint.saturating_sub(2), layout.cluster_count)
+    let singles: Vec<u32> = Vec.new()
+    let run_start: u32 = 0u32
+    let contiguous: Option<u32> = .None
+    let v1: [(u32, u32); 2] = [(start, layout.cluster_count), (0, start)]
+    for (range_start, range_end) in v1 {
+        if range_start >= range_end {
+            continue
+        }
+        let run_len: u32 = 0u32
+        this.scan(drive, layout, range_start + 2, range_end + 2, { cluster, used =>
+            if used || contiguous.is_some() {
+                run_len = 0
+                return
+            }
+            if run_len == 0 {
+                run_start = cluster
+            }
+            run_len += 1
+            if run_len >= needed {
+                contiguous = .Some(run_start)
+                return
+            }
+            if singles.len() < needed.to_u64() {
+                singles.push(cluster)
+            }
+        })?
+        if contiguous.is_some() {
+            break
+        }
+    }
+    if contiguous is .Some(first) {
+        this.update_bits(drive, layout, first, first + needed, true)?
+        let clusters: Vec<u32> = Vec.with_capacity(needed.to_u64())
+        for cluster in first..first + needed {
+            clusters.push(cluster)
+        }
+        return .Ok(.Some(clusters))
+    }
+    if singles.len() == needed.to_u64() {
+        this.set_many(drive, layout, singles, true)?
+        return .Ok(.Some(singles))
+    }
+    .Ok(.None)
+}
+
+pub fn Bitmap.free_many(
+    this: Bitmap,
+    drive: os.drivers.block.BlockDevice,
+    layout: os.fs.exfat.layout.Layout,
+    clusters: [u32],
+) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    this.set_many(drive, layout, clusters, false)
+}
+
+

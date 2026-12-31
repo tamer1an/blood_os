@@ -1,0 +1,144 @@
+namespace os.fs.ntfs.runlist
+
+pub const MAX_RUNS_PER_RECORD: u64 = 2048
+
+@derive(Copy, Show)
+pub struct Run {
+    pub vcn: u64
+    pub clusters: u64
+    pub lcn: Option<u64>
+}
+
+pub fn parse(bytes: [u8], lowest_vcn: u64) -> Result<Vec<Run>, os.fs.error.FsError> {
+    let runs: Vec<Run> = Vec.new()
+    let pos: u64 = 0u64
+    let vcn = lowest_vcn
+    let lcn: i64 = 0i64
+    while pos < bytes.len() {
+        let header = bytes[pos]
+        pos += 1
+        if header == 0 {
+            break
+        }
+        if runs.len() >= MAX_RUNS_PER_RECORD {
+            return .Err(os.fs.error.FsError.BufferTooSmall)
+        }
+        let length_size = (header & 0x0F).to_u64()
+        let offset_size = (header >> 4).to_u64()
+        if length_size == 0 || length_size > 8 || offset_size > 8 {
+            return .Err(os.fs.error.FsError.Corrupt)
+        }
+        if pos + length_size + offset_size > bytes.len() {
+            return .Err(os.fs.error.FsError.Corrupt)
+        }
+        let clusters = read_unsigned(bytes[pos..pos + length_size])
+        pos += length_size
+        if clusters == 0 {
+            return .Err(os.fs.error.FsError.Corrupt)
+        }
+        let run_lcn: Option<u64> = if offset_size == 0 {
+            .None
+        } else {
+            let delta = read_signed(bytes[pos..pos + offset_size])
+            pos += offset_size
+            lcn = (try lcn.checked_add(delta)).ok().ok_or(os.fs.error.FsError.Corrupt)?
+            if lcn < 0 {
+                return .Err(os.fs.error.FsError.Corrupt)
+            }
+            .Some(lcn.to_u64())
+        }
+        if rs.try_reserve(mut runs, 1).is_err() {
+            return .Err(os.fs.error.FsError.BufferTooSmall)
+        }
+        runs.push(Run { vcn, clusters, lcn: run_lcn })
+        vcn = (try vcn.checked_add(clusters)).ok().ok_or(os.fs.error.FsError.Corrupt)?
+    }
+    .Ok(runs)
+}
+
+priv fn read_unsigned(bytes: [u8]) -> u64 {
+    let value: u64 = 0u64
+    for index in 0..bytes.len() {
+        let byte = bytes[index]
+        value |= byte.to_u64() << index * 8
+    }
+    value
+}
+
+priv fn read_signed(bytes: [u8]) -> i64 {
+    let value = read_unsigned(bytes)
+    let bits = bytes.len() * 8
+    if bits < 64 && value & 1u64 << bits - 1 != 0 {
+        value.to_i64() - (1i64 << bits.to_i64())
+    } else {
+        value.to_i64()
+    }
+}
+
+pub fn read_at(
+    drive: os.drivers.block.BlockDevice,
+    part_start: u32,
+    part_total: u32,
+    cluster_size: u32,
+    runs: [Run],
+    offset: u64,
+    limit: u64,
+    mut buf_: [u8],
+) -> Result<u64, os.fs.error.FsError> needs { hw.Hw } {
+    if cluster_size == 0 || part_total == 0 {
+        return .Err(os.fs.error.FsError.Corrupt)
+    }
+    let partition_bytes: u64 = (try part_total.to_u64().checked_mul(512)).ok().ok_or(os.fs.error.FsError.Corrupt)?
+    let partition_end: u64 = (try part_start.to_u64().checked_add(part_total.to_u64())).ok().ok_or(os.fs.error.FsError.Corrupt)?
+    if offset >= limit || buf_.is_empty() {
+        return .Ok(0)
+    }
+    let end = std.num.min(offset.saturating_add(buf_.len()), limit)
+    let cluster_size = cluster_size.to_u64()
+    let pos = offset
+    let done: u64 = 0u64
+    while pos < end {
+        let vcn = pos / cluster_size
+        let within = pos % cluster_size
+        let run: view Run = rs.find(runs, { run => vcn >= run.vcn && vcn - run.vcn < run.clusters }).ok_or(os.fs.error.FsError.Corrupt)?
+        let run_clusters: u64 = (try run.clusters.checked_sub(vcn - run.vcn)).ok().ok_or(os.fs.error.FsError.Corrupt)?
+        if run_clusters == 0 {
+            return .Err(os.fs.error.FsError.Corrupt)
+        }
+        let run_bytes: u64 = (try run_clusters.checked_mul(cluster_size)).ok().and_then({ move bytes => (try bytes.checked_sub(within)).ok() }).ok_or(os.fs.error.FsError.Corrupt)?
+        let take = std.num.min((end - pos), run_bytes)
+        if take == 0 {
+            return .Err(os.fs.error.FsError.Corrupt)
+        }
+        match run.lcn {
+            .Some(lcn) => {
+                let byte_offset: u64 = (try lcn.checked_add(vcn - run.vcn)).ok().and_then({ move lcn => (try lcn.checked_mul(cluster_size)).ok() }).and_then({ move bytes => (try bytes.checked_add(within)).ok() }).ok_or(os.fs.error.FsError.Corrupt)?
+                let relative_end: u64 = (try byte_offset.checked_add(take)).ok().ok_or(os.fs.error.FsError.Corrupt)?
+                if relative_end > partition_bytes {
+                    return .Err(os.fs.error.FsError.Corrupt)
+                }
+                let absolute: u64 = (try part_start.to_u64().checked_mul(512)).ok().and_then({ move bytes => (try bytes.checked_add(byte_offset)).ok() }).ok_or(os.fs.error.FsError.Corrupt)?
+                let sector = absolute / 512
+                let skip = absolute % 512
+                let sectors: u32 = rs.try_u32_u(rs.div_ceil_u64((skip + take), 512)).map_err({ move _ => os.fs.error.FsError.UnsupportedFeature })?
+                let .Some(end_sector) = (try sector.checked_add(sectors.to_u64())).ok() else {
+                    return .Err(os.fs.error.FsError.UnsupportedFeature)
+                }
+                if end_sector > partition_end {
+                    return .Err(os.fs.error.FsError.Corrupt)
+                }
+                if end_sector > std.u32.MAX.to_u64() {
+                    return .Err(os.fs.error.FsError.UnsupportedFeature)
+                }
+                let tmp: Vec<u8> = Vec.filled(sectors.to_u64() * 512, 0u8)
+                drive.read_sectors(sector.to_u32(), sectors, mut tmp)?
+                rs.copy(mut buf_[done..done + take], tmp[skip..skip + take])
+            }
+            .None => rs.fill(mut buf_[done..done + take], 0)
+        }
+        pos = (try pos.checked_add(take)).ok().ok_or(os.fs.error.FsError.Corrupt)?
+        done = (try done.checked_add(take)).ok().ok_or(os.fs.error.FsError.Corrupt)?
+    }
+    .Ok(done)
+}
+

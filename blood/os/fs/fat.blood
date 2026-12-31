@@ -1,0 +1,347 @@
+namespace os.fs.fat
+
+@derive(Show)
+pub struct FatFile {
+    pub name: str
+    pub short_name: str
+    pub is_dir: bool
+    pub size: u32
+    pub first_cluster: u32
+}
+
+pub struct LocatedEntry {
+    pub file: FatFile
+    pub lba: u32
+    pub index: u64
+}
+
+@derive(Copy)
+pub struct DirSlot {
+    pub lba: u32
+    pub index: u64
+}
+
+pub const DIR_READAHEAD: u32 = 8
+
+pub const MAX_CHAIN_CLUSTERS: u64 = 1u64 << 18
+
+priv const MAX_FAT32_CLUSTERS: u32 = 0x0FFF_FFF5
+
+priv const MAX_FAT16_CLUSTERS: u32 = 0xFFF5
+
+priv const MAX_SECTORS_PER_CLUSTER: u32 = 128
+
+priv const MBR_ENTRY_OFFSETS: [u64; 4] = [446u64, 462, 478, 494]
+
+priv const MBR_PARTITION_TYPE_GPT: u8 = 0xEE
+
+pub struct FatFs {
+    pub part_start_lba: u32
+    pub sectors_per_cluster: u32
+    pub root_cluster: u32
+    pub is_fat32: bool
+    pub data_start_lba: u32
+    pub fat_start_lba: u32
+    pub sectors_per_fat: u32
+    pub num_fats: u32
+    pub root_dir_lba: u32
+    pub root_entries: u32
+    pub cluster_count: u32
+    pub alloc_hint: u32
+}
+
+pub const FAT32_EOC: u32 = 0x0FFF_FFFF
+
+pub const FAT16_EOC: u32 = 0xFFFF
+
+pub const FAT32_EOC_MIN: u32 = 0x0FFF_FFF8
+
+pub const FAT16_EOC_MIN: u32 = 0xFFF8
+
+pub const FAT_ENTRY_FREE: u32 = 0
+
+pub const FAT32_VALUE_MASK: u32 = 0x0FFF_FFFF
+
+pub const ATTR_ARCHIVE: u8 = 0x20
+
+pub const ATTR_DIRECTORY: u8 = 0x10
+
+pub const ATTR_LFN: u8 = 0x0F
+
+pub const LFN_SEQ_FIRST: u8 = 0x40
+
+pub const DIR_FREE_MARK: u8 = 0x00
+
+pub const DIR_DELETED_MARK: u8 = 0xE5
+
+priv const DIR_DATE_FALLBACK: u16 = 46u16 << 9 | 1u16 << 5 | 1
+
+pub fn dos_time() -> u16 needs { hw.Hw } {
+    let secs = os.utils.cmos.seconds_of_day()
+    let hours = std.num.min((secs / 3600), 23).to_u16()
+    let minutes = std.num.min((secs / 60 % 60), 59).to_u16()
+    let seconds = std.num.min((secs % 60), 59).to_u16()
+    hours << 11 | minutes << 5 | seconds / 2
+}
+
+pub fn dos_date() -> u16 needs { hw.Hw } {
+    let .Some(now) = os.utils.cmos.now() else {
+        return DIR_DATE_FALLBACK
+    }
+    now.year - 1980 << 9 | now.month.to_u16() << 5 | now.day.to_u16()
+}
+
+pub fn volume_label_at(drive: os.drivers.block.BlockDevice, part_start_lba: u32) -> Option<str> needs { hw.Hw } {
+    let boot: [u8; 512] = [0u8; 512]
+    drive.read_sector(part_start_lba, mut boot).ok()?
+    let raw = std.text.from_utf8_lossy(boot[0x47..0x52])
+    let text = rs.str_trim_matches_by(raw, { ch => ch == ' ' || ch == 0x0 })
+    if text.is_empty() || rs.str_eq_ignore_ascii_case(text, "NO NAME") {
+        .None
+    } else {
+        .Some(text)
+    }
+}
+
+pub fn FatFs.open(drive: os.drivers.block.BlockDevice) -> Result<FatFs, os.fs.error.FsError> needs { hw.Hw } {
+    let boot_sector: [u8; 512] = [0u8; 512]
+    drive.read_sector(0, mut boot_sector)?
+    if boot_sector[510] != 0x55 || boot_sector[511] != 0xAA {
+        return .Err(os.fs.error.FsError.BadSignature)
+    }
+    let candidates: Vec<(u32, u32)> = if boot_sector[0] == 0xEB || boot_sector[0] == 0xE9 {
+        [(0u32, 0u32)]
+    } else {
+        match FatFs.partition_candidates(drive, boot_sector) {
+            .Ok(found) => found
+            .Err(err) => {
+                os.utils.bootlog.log("FAT: no partition candidates found\n")
+                return .Err(err)
+            }
+        }
+    }
+    for (start, total) in candidates {
+        if FatFs.open_partition(drive, start, total) is .Ok(fs) {
+            let t1: u32 = if fs.is_fat32 {
+                32
+            } else {
+                16
+            }
+            os.utils.bootlog.log("FAT: mounted partition at LBA ${fs.part_start_lba}, FAT${t1}\n")
+            return .Ok(fs)
+        }
+    }
+    .Err(os.fs.error.FsError.NotFat)
+}
+
+pub fn FatFs.open_at(drive: os.drivers.block.BlockDevice, part_start_lba: u32, part_total: u32) -> Result<FatFs, os.fs.error.FsError> needs { hw.Hw } {
+    FatFs.open_partition(drive, part_start_lba, part_total)
+}
+
+pub fn FatFs.open_partition(drive: os.drivers.block.BlockDevice, part_start_lba: u32, part_total0: u32) -> Result<FatFs, os.fs.error.FsError> needs { hw.Hw } {
+    let part_total: u32 = part_total0
+    let boot_sector: [u8; 512] = [0u8; 512]
+    drive.read_sector(part_start_lba, mut boot_sector)?
+    if boot_sector[510] != 0x55 || boot_sector[511] != 0xAA {
+        os.utils.bootlog.log("FAT: partition at LBA ${part_start_lba} rejected: bad VBR signature\n")
+        return .Err(os.fs.error.FsError.BadSignature)
+    }
+    let bytes_per_sector = std.bytes.load_u16_le(boot_sector, 11)
+    if bytes_per_sector != 512 {
+        return .Err(os.fs.error.FsError.SectorSize)
+    }
+    let sectors_per_cluster = boot_sector[13].to_u32()
+    if sectors_per_cluster == 0 || !rs.is_power_of_two_u32(sectors_per_cluster) || sectors_per_cluster > MAX_SECTORS_PER_CLUSTER {
+        return .Err(os.fs.error.FsError.NotFat)
+    }
+    let reserved_sectors = std.bytes.load_u16_le(boot_sector, 14).to_u32()
+    let num_fats = boot_sector[16].to_u32()
+    let root_entries = std.bytes.load_u16_le(boot_sector, 17).to_u32()
+    if !(num_fats is 1 | 2) {
+        return .Err(os.fs.error.FsError.NotFat)
+    }
+    let fat16_sectors = std.bytes.load_u16_le(boot_sector, 22).to_u32()
+    let is_fat32 = fat16_sectors == 0
+    let sectors_per_fat: u32 = if is_fat32 {
+        std.bytes.load_u32_le(boot_sector, 36)
+    } else {
+        fat16_sectors
+    }
+    if sectors_per_fat == 0 || reserved_sectors == 0 {
+        return .Err(os.fs.error.FsError.NotFat)
+    }
+    let root_cluster: u32 = if is_fat32 {
+        std.bytes.load_u32_le(boot_sector, 44)
+    } else {
+        0
+    }
+    if part_total == 0 {
+        let total16 = std.bytes.load_u16_le(boot_sector, 19).to_u32()
+        part_total = if total16 != 0 {
+            total16
+        } else {
+            std.bytes.load_u32_le(boot_sector, 32)
+        }
+    }
+    if (part_total == 0 || (try part_start_lba.checked_add(part_total)).ok().map_or(true, { move end => end > drive.sectors() })) {
+        return .Err(os.fs.error.FsError.Corrupt)
+    }
+    let fat_start_lba: u32 = (try part_start_lba.checked_add(reserved_sectors)).ok().ok_or(os.fs.error.FsError.Corrupt)?
+    let fat_sectors: u32 = (try num_fats.checked_mul(sectors_per_fat)).ok().ok_or(os.fs.error.FsError.Corrupt)?
+    let root_dir_lba: u32 = (try fat_start_lba.checked_add(fat_sectors)).ok().ok_or(os.fs.error.FsError.Corrupt)?
+    let root_dir_bytes: u32 = (try root_entries.checked_mul(32)).ok().ok_or(os.fs.error.FsError.Corrupt)?
+    let root_dir_sectors: u32 = (try root_dir_bytes.checked_add(511)).ok().ok_or(os.fs.error.FsError.Corrupt)? / 512
+    let data_start_lba: u32 = (try root_dir_lba.checked_add(root_dir_sectors)).ok().ok_or(os.fs.error.FsError.Corrupt)?
+    let relative_data_start: u32 = (try data_start_lba.checked_sub(part_start_lba)).ok().ok_or(os.fs.error.FsError.Corrupt)?
+    let data_sectors: u32 = (try part_total.checked_sub(relative_data_start)).ok().ok_or(os.fs.error.FsError.Corrupt)?
+    let cluster_count = data_sectors / sectors_per_cluster
+    if cluster_count < 2 {
+        return .Err(os.fs.error.FsError.NotFat)
+    }
+    let max_clusters: u32 = if is_fat32 {
+        MAX_FAT32_CLUSTERS
+    } else {
+        MAX_FAT16_CLUSTERS
+    }
+    if cluster_count > max_clusters {
+        return .Err(os.fs.error.FsError.Corrupt)
+    }
+    let fat_entries = sectors_per_fat.to_u64() * (if is_fat32 {
+        128
+    } else {
+        256
+    })
+    if cluster_count.to_u64() + 2 > fat_entries {
+        return .Err(os.fs.error.FsError.Corrupt)
+    }
+    if is_fat32 && (root_cluster < 2 || root_cluster >= cluster_count + 2) {
+        return .Err(os.fs.error.FsError.Corrupt)
+    }
+    .Ok(FatFs {
+        part_start_lba,
+        sectors_per_cluster,
+        root_cluster,
+        is_fat32,
+        data_start_lba,
+        fat_start_lba,
+        sectors_per_fat,
+        num_fats,
+        root_dir_lba,
+        root_entries,
+        cluster_count,
+        alloc_hint: 2,
+    })
+}
+
+pub fn FatFs.partition_candidates(drive: os.drivers.block.BlockDevice, mbr: [u8; 512]) -> Result<Vec<(u32, u32)>, os.fs.error.FsError> needs { hw.Hw } {
+    let gpt_protective: bool = false
+    let entries: Vec<(u32, u32)> = Vec.new()
+    let kinds: [u8; 4] = [0u8; 4]
+    let starts: [u32; 4] = [0u32; 4]
+    for slot in 0..MBR_ENTRY_OFFSETS.len() {
+        let offset = MBR_ENTRY_OFFSETS[slot]
+        let kind = mbr[offset + 4]
+        let lba = std.bytes.load_u32_le(mbr, offset + 8)
+        let sectors = std.bytes.load_u32_le(mbr, offset + 12)
+        kinds[slot] = kind
+        starts[slot] = lba
+        if kind == MBR_PARTITION_TYPE_GPT {
+            gpt_protective = true
+        } else if kind != 0 && lba != 0 && sectors != 0 && (rs.some_and((try lba.checked_add(sectors)).ok(), { end => end <= drive.sectors() })) {
+            entries.push((lba, sectors))
+        }
+    }
+    os.utils.bootlog.log("FAT: MBR kinds ${rs.hex_upper((kinds[0]).to_u64(), 2)} ${rs.hex_upper((kinds[1]).to_u64(), 2)} ${rs.hex_upper((kinds[2]).to_u64(), 2)} ${rs.hex_upper((kinds[3]).to_u64(), 2)}, starts ${starts[0]} ${starts[1]} ${starts[2]} ${starts[3]}\n")
+    if gpt_protective {
+        FatFs.gpt_candidates(drive)
+    } else if entries.is_empty() {
+        .Err(os.fs.error.FsError.NotFat)
+    } else {
+        .Ok(entries)
+    }
+}
+
+pub fn FatFs.gpt_candidates(drive: os.drivers.block.BlockDevice) -> Result<Vec<(u32, u32)>, os.fs.error.FsError> needs { hw.Hw } {
+    let found = os.fs.partition.gpt_entries(drive)?
+    os.utils.bootlog.log("FAT: GPT: ${found.len()} partition candidate(s), first at LBA ${found[0].start}\n")
+    .Ok([(found[i2].start, found[i2].sectors) for i2 in 0..std.num.min(found.len(), os.fs.partition.GPT_CANDIDATE_LIMIT)])
+}
+
+pub fn FatFs.volume_matches(drive: os.drivers.block.BlockDevice, volume: os.fs.vfs.BootVolume) -> bool needs { hw.Hw } {
+    if volume.start_lba == 0 {
+        if volume.sectors != 0 && drive.sectors() != volume.sectors {
+            return false
+        }
+        return os.fs.partition.superfloppy_fat(drive)
+    }
+    let signature = rs.then_some(rs.any(volume.signature, { byte => byte != 0 }), volume.signature)
+    let signature_matches: bool = match signature {
+        .Some(signature) => {
+            if volume.is_gpt {
+                os.fs.partition.gpt_has_partition(drive, .Some(signature), volume.start_lba)
+            } else {
+                os.fs.partition.mbr_has_partition(drive, .Some(signature), volume.start_lba)
+            }
+        }
+        .None => {
+            os.fs.partition.gpt_has_partition(drive, .None, volume.start_lba) || os.fs.partition.mbr_has_partition(drive, .None, volume.start_lba)
+        }
+    }
+    if !signature_matches {
+        return false
+    }
+    let vbr: [u8; 512] = [0u8; 512]
+    drive.read_sector(volume.start_lba, mut vbr).is_ok() && vbr[510] == 0x55 && vbr[511] == 0xAA && (vbr[0] == 0xEB || vbr[0] == 0xE9)
+}
+
+pub fn FatFs.cluster_limit(this: FatFs) -> u32 {
+    this.cluster_count + 2
+}
+
+pub fn FatFs.valid_cluster(this: FatFs, cluster: u32) -> bool {
+    cluster >= 2 && cluster < this.cluster_limit()
+}
+
+pub fn FatFs.cluster_to_lba(this: FatFs, cluster: u32) -> Result<u32, os.fs.error.FsError> {
+    if !this.valid_cluster(cluster) {
+        return .Err(os.fs.error.FsError.Corrupt)
+    }
+    let offset: u32 = (try cluster.checked_sub(2)).ok().and_then({ move value => (try value.checked_mul(this.sectors_per_cluster)).ok() }).ok_or(os.fs.error.FsError.Corrupt)?
+    (try this.data_start_lba.checked_add(offset)).ok().ok_or(os.fs.error.FsError.Corrupt)
+}
+
+pub fn FatFs.next_cluster(this: FatFs, drive: os.drivers.block.BlockDevice, cluster: u32) -> Result<Option<u32>, os.fs.error.FsError> needs { hw.Hw } {
+    if !this.valid_cluster(cluster) {
+        return .Err(os.fs.error.FsError.Corrupt)
+    }
+    let fat_buf: [u8; 512] = [0u8; 512]
+    if this.is_fat32 {
+        let fat_offset: u32 = (try cluster.checked_mul(4)).ok().ok_or(os.fs.error.FsError.Corrupt)?
+        let fat_sector: u32 = (try this.fat_start_lba.checked_add(fat_offset / 512)).ok().ok_or(os.fs.error.FsError.Corrupt)?
+        let ent_offset = (fat_offset % 512).to_u64()
+        drive.read_sector(fat_sector, mut fat_buf)?
+        let val = std.bytes.load_u32_le(fat_buf, ent_offset) & 0x0FFFFFFF
+        if val >= 0x0FFFFFF8 || val == 0 {
+            .Ok(.None)
+        } else if this.valid_cluster(val) {
+            .Ok(.Some(val))
+        } else {
+            .Err(os.fs.error.FsError.Corrupt)
+        }
+    } else {
+        let fat_offset: u32 = (try cluster.checked_mul(2)).ok().ok_or(os.fs.error.FsError.Corrupt)?
+        let fat_sector: u32 = (try this.fat_start_lba.checked_add(fat_offset / 512)).ok().ok_or(os.fs.error.FsError.Corrupt)?
+        let ent_offset = (fat_offset % 512).to_u64()
+        drive.read_sector(fat_sector, mut fat_buf)?
+        let val = std.bytes.load_u16_le(fat_buf, ent_offset).to_u32()
+        if val >= 0xFFF8 || val == 0 {
+            .Ok(.None)
+        } else if this.valid_cluster(val) {
+            .Ok(.Some(val))
+        } else {
+            .Err(os.fs.error.FsError.Corrupt)
+        }
+    }
+}
+
+

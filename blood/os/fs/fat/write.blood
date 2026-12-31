@@ -1,0 +1,261 @@
+namespace os.fs.fat.write
+
+priv fn assemble_short(base: str, ext: str) -> [u8; 11] {
+    let short: [u8; 11] = [' '; 11]
+    for i in 0..std.num.min(base.len(), 8) {
+        let byte = base.byte(i)
+        short[i] = byte
+    }
+    for i in 0..std.num.min(ext.len(), 3) {
+        let byte = ext.byte(i)
+        short[8 + i] = byte
+    }
+    short
+}
+
+pub fn os.fs.fat.FatFs.write_file(mut this: os.fs.fat.FatFs, drive: os.drivers.block.BlockDevice, cluster: u32, name: str, data: [u8]) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    let name = name.trim()
+    if name.is_empty() {
+        return .Err(os.fs.error.FsError.NotFound)
+    }
+    if data.len() > std.u32.MAX.to_u64() {
+        return .Err(os.fs.error.FsError.NoSpace)
+    }
+    let cluster_bytes = this.sectors_per_cluster.to_u64() * 512
+    if cluster_bytes == 0 {
+        return .Err(os.fs.error.FsError.Corrupt)
+    }
+    let existing = this.locate_file(drive, cluster, name)?
+    let old_first: u32 = rs.map_or(existing, 0u32, { e => e.file.first_cluster })
+    if old_first != 0 && !this.valid_cluster(old_first) {
+        return .Err(os.fs.error.FsError.Corrupt)
+    }
+    let needed = rs.div_ceil_u64(data.len(), cluster_bytes)
+    if needed > os.fs.fat.MAX_CHAIN_CLUSTERS {
+        return .Err(os.fs.error.FsError.NoSpace)
+    }
+    let chain: Vec<u32> = if old_first >= 2 && needed > 0 {
+        this.cluster_chain(drive, old_first, needed.saturating_add(1))?
+    } else {
+        Vec.new()
+    }
+    if chain.len() < needed {
+        let extra = needed - chain.len()
+        let .Some(more) = this.allocate_chain(drive, extra)? else {
+            return .Err(os.fs.error.FsError.NoSpace)
+        }
+        if rs.last(chain) is .Some(last) {
+            this.write_fat_entry(drive, last, more[0])?
+        }
+        rs.extend(mut chain, more)
+    }
+    for index in 0..std.num.min(chain.len(), needed) {
+        let file_cluster = chain[index]
+        let base_lba = this.cluster_to_lba(file_cluster)?
+        let cluster_offset = index * cluster_bytes
+        let sector: u64 = 0u64
+        while sector < this.sectors_per_cluster.to_u64() {
+            let lba: u32 = (try base_lba.checked_add(sector.to_u32())).ok().ok_or(os.fs.error.FsError.Corrupt)?
+            let offset = cluster_offset + sector * 512
+            if offset >= data.len() {
+                drive.write_sector(lba, [0u8; 512])?
+                sector += 1
+                continue
+            }
+            let available = data.len() - offset
+            let run = std.num.min((available / 512), this.sectors_per_cluster.to_u64() - sector)
+            if run > 1 {
+                drive.write_sectors(lba, run.to_u32(), data[offset..offset + run * 512])?
+                sector += run
+            } else {
+                let buf_: [u8; 512] = [0u8; 512]
+                let take = std.num.min(available, 512)
+                rs.copy(mut buf_[..take], data[offset..offset + take])
+                drive.write_sector(lba, buf_)?
+                sector += 1
+            }
+        }
+    }
+    let new_first: u32 = rs.first(chain).unwrap_or(0)
+    match existing {
+        .Some(located) => {
+            this.update_dir_entry(drive, located, new_first, data.len().to_u32())?
+        }
+        .None => this.create_entry(drive, cluster, name, os.fs.fat.ATTR_ARCHIVE, new_first, data.len().to_u32())?
+    }
+    if needed == 0 {
+        if old_first >= 2 {
+            this.free_chain(drive, old_first)?
+        }
+    } else if chain.len() > needed {
+        this.write_fat_entry(drive, chain[needed - 1], this.eoc())?
+        this.free_chain(drive, chain[needed])?
+    }
+    drive.sync()
+    .Ok(())
+}
+
+pub fn os.fs.fat.FatFs.write_dot_entries(this: os.fs.fat.FatFs, drive: os.drivers.block.BlockDevice, cluster: u32, parent: u32) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    let buf_: [u8; 512] = [0u8; 512]
+    this.fill_dir_entry(mut buf_[0..32], b".          ", cluster)
+    this.fill_dir_entry(mut buf_[32..64], b"..         ", parent)
+    drive.write_sector(this.cluster_to_lba(cluster)?, buf_)
+}
+
+pub fn os.fs.fat.FatFs.fill_dir_entry(this: os.fs.fat.FatFs, mut entry: [u8], name: [u8; 11], cluster: u32) needs { hw.Hw } {
+    rs.copy(mut entry[0..11], name)
+    entry[11] = os.fs.fat.ATTR_DIRECTORY
+    let time = os.fs.fat.dos_time()
+    let date = os.fs.fat.dos_date()
+    rs.copy(mut entry[14..16], rs.to_le_bytes_u16(time))
+    rs.copy(mut entry[16..18], rs.to_le_bytes_u16(date))
+    rs.copy(mut entry[18..20], rs.to_le_bytes_u16(date))
+    rs.copy(mut entry[22..24], rs.to_le_bytes_u16(time))
+    rs.copy(mut entry[24..26], rs.to_le_bytes_u16(date))
+    rs.copy(mut entry[20..22], rs.to_le_bytes_u16((cluster >> 16).to_u16()))
+    rs.copy(mut entry[26..28], rs.to_le_bytes_u16((cluster & 0xFFFF).to_u16()))
+}
+
+pub fn os.fs.fat.FatFs.update_dir_entry(
+    this: os.fs.fat.FatFs,
+    drive: os.drivers.block.BlockDevice,
+    located: os.fs.fat.LocatedEntry,
+    first_cluster: u32,
+    size: u32,
+) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    let buf_: [u8; 512] = [0u8; 512]
+    drive.read_sector(located.lba, mut buf_)?
+    let offset = located.index * 32
+    rs.copy(mut buf_[offset + 20..offset + 22], rs.to_le_bytes_u16((first_cluster >> 16).to_u16()))
+    rs.copy(mut buf_[offset + 22..offset + 24], rs.to_le_bytes_u16(os.fs.fat.dos_time()))
+    rs.copy(mut buf_[offset + 24..offset + 26], rs.to_le_bytes_u16(os.fs.fat.dos_date()))
+    rs.copy(mut buf_[offset + 26..offset + 28], rs.to_le_bytes_u16((first_cluster & 0xFFFF).to_u16()))
+    rs.copy(mut buf_[offset + 28..offset + 32], rs.to_le_bytes_u32(size))
+    drive.write_sector(located.lba, buf_)
+}
+
+pub fn os.fs.fat.FatFs.create_entry(
+    mut this: os.fs.fat.FatFs,
+    drive: os.drivers.block.BlockDevice,
+    cluster: u32,
+    name: str,
+    attr: u8,
+    first_cluster: u32,
+    size: u32,
+) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    let short = this.make_short_name(drive, cluster, name)?
+    let entry: [u8; 32] = [0u8; 32]
+    rs.copy(mut entry[0..11], short)
+    entry[11] = attr
+    let time = os.fs.fat.dos_time()
+    let date = os.fs.fat.dos_date()
+    rs.copy(mut entry[14..16], rs.to_le_bytes_u16(time))
+    rs.copy(mut entry[16..18], rs.to_le_bytes_u16(date))
+    rs.copy(mut entry[18..20], rs.to_le_bytes_u16(date))
+    rs.copy(mut entry[22..24], rs.to_le_bytes_u16(time))
+    rs.copy(mut entry[24..26], rs.to_le_bytes_u16(date))
+    rs.copy(mut entry[20..22], rs.to_le_bytes_u16((first_cluster >> 16).to_u16()))
+    rs.copy(mut entry[26..28], rs.to_le_bytes_u16((first_cluster & 0xFFFF).to_u16()))
+    rs.copy(mut entry[28..32], rs.to_le_bytes_u32(size))
+    let checksum = os.fs.fat.dir.short_name_checksum(short)
+    let units: Vec<u16> = rs.str_encode_utf16(name)
+    if units.len() > 255 {
+        return .Err(os.fs.error.FsError.InvalidName)
+    }
+    let lfn_count: u64 = if os.fs.fat.dir.short_display_name(entry) == name {
+        0
+    } else {
+        rs.div_ceil_u64(units.len(), 13)
+    }
+    let .Some(slots) = this.find_free_dir_slots(drive, cluster, lfn_count + 1)? else {
+        return .Err(os.fs.error.FsError.NoSpace)
+    }
+    if lfn_count > 0 {
+        this.write_lfn_entries(drive, units, checksum, slots[..lfn_count])?
+    }
+    this.write_entry_at(drive, slots[lfn_count], entry)
+}
+
+/// The first `limit` characters, upper-cased, with `_` for what a short name cannot hold.
+priv fn sanitize(part: str, limit: u64) -> str {
+    let out = rs.empty_str()
+    for c in rs.str_chars(part)[..std.num.min(rs.char_count(part), limit)] {
+        let ok = rs.char_is_ascii_alphanumeric(c) || "!#$%&'()-@^_`{}~".contains(std.text.from_scalar(c))
+        out.push_scalar(if ok { rs.char_to_ascii_uppercase(c) } else { '_' })
+    }
+    out
+}
+
+priv fn taken(entries: [os.fs.fat.LocatedEntry], candidate: str) -> bool {
+    rs.any(entries, { entry => os.fs.name.eq_ignore_case(entry.file.short_name, candidate) || os.fs.name.eq_ignore_case(entry.file.name, candidate) })
+}
+
+priv fn dotted(base: str, ext: str) -> str {
+    if ext.is_empty() {
+        base.clone()
+    } else {
+        "${base}.${ext}"
+    }
+}
+
+pub fn os.fs.fat.FatFs.make_short_name(this: os.fs.fat.FatFs, drive: os.drivers.block.BlockDevice, cluster: u32, name: str) -> Result<[u8; 11], os.fs.error.FsError> needs { hw.Hw } {
+    let (base_raw, ext_raw) = match (try name.rfind(".")).ok() {
+        .Some(pos) if pos > 0 && pos + 1 < name.len() => (name[..pos].clone(), name[pos + 1..].clone())
+        _ => (name.clone(), "")
+    }
+    let base = sanitize(base_raw, 8)
+    let ext = sanitize(ext_raw, 3)
+    if base.is_empty() {
+        return .Err(os.fs.error.FsError.NotFound)
+    }
+    let entries = this.entries_with_slots(drive, cluster)?
+    if !taken(entries, dotted(base, ext)) {
+        return .Ok(assemble_short(base, ext))
+    }
+    for n in 1..=9u32 {
+        let tail = base[..std.num.min(base.len(), 6)].clone()
+        tail.push_scalar('~')
+        tail.push("${n}")
+        if !taken(entries, dotted(tail, ext)) {
+            return .Ok(assemble_short(tail, ext))
+        }
+    }
+    .Err(os.fs.error.FsError.Exists)
+}
+
+pub fn os.fs.fat.FatFs.write_lfn_entries(
+    this: os.fs.fat.FatFs,
+    drive: os.drivers.block.BlockDevice,
+    units: [u16],
+    checksum: u8,
+    slots: [os.fs.fat.DirSlot],
+) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    let count = slots.len()
+    for i1 in 0..(count + 1).saturating_sub(1) {
+        let seq = (1 + ((count + 1).saturating_sub(1) - 1 - i1))
+        let entry: [u8; 32] = [0u8; 32]
+        entry[0] = if seq == count {
+            os.fs.fat.LFN_SEQ_FIRST | seq.to_u8()
+        } else {
+            seq.to_u8()
+        }
+        entry[11] = os.fs.fat.ATTR_LFN
+        entry[13] = checksum
+        for j in 0..os.fs.fat.dir.LFN_UNIT_OFFSETS.len() {
+            let offset = os.fs.fat.dir.LFN_UNIT_OFFSETS[j]
+            let index = (seq - 1) * 13 + j
+            let unit: u16 = if index < units.len() {
+                units[index]
+            } else if index == units.len() {
+                0x0000
+            } else {
+                0xFFFF
+            }
+            rs.copy(mut entry[offset..offset + 2], rs.to_le_bytes_u16(unit))
+        }
+        this.write_entry_at(drive, slots[count - seq], entry)?
+    }
+    .Ok(())
+}
+
+

@@ -1,0 +1,78 @@
+namespace os.utils.bootlog
+
+priv const RING_CAP: u64 = 512
+
+pub const CAPACITY: u64 = RING_CAP
+
+pub struct BootLog {
+    pub ring: Vec<str>
+}
+
+pub const LOG: hw.Lock<BootLog> = hw.Lock<BootLog> { slot: 1096, key: std.hot.box_key<BootLog>() }
+
+pub const REPORT: hw.Lock<Vec<str>> = hw.Lock<Vec<str>> { slot: 1097, key: std.hot.box_key<Vec<str>>() }
+
+pub const REVISION: hw.AtomicU32 = hw.AtomicU32 { slot: 1098 }
+
+priv fn push_line(mut log: BootLog, line: str) needs { hw.Hw } {
+    if log.ring.len() >= RING_CAP {
+        let _ = rs.remove(mut log.ring, 0)
+    }
+    log.ring.push(line.clone())
+    let _ = REVISION.fetch_add(1)
+}
+
+pub fn revision() -> u32 needs { hw.Hw } {
+    REVISION.load()
+}
+
+/// Adds each non-empty line to the ring and copies the text to the serial port. A line is dropped,
+/// never waited for, when somebody else holds the ring: this is called from fault handlers too.
+pub fn log(text: str) needs { hw.Hw } {
+    for line in text.split("\n") {
+        if !line.is_empty() {
+            let _ = LOG.try_with({ mut log => push_line(mut log, line) })
+        }
+    }
+    os.utils.serial.write_str(text)
+}
+
+pub fn recent(count: u64) -> Vec<str> needs { hw.Hw } {
+    LOG.try_with({ mut log => log.ring[log.ring.len().saturating_sub(count)..].to_vec() }) ?? Vec.new()
+}
+
+pub fn tail(count: u64, emit: (str) -> ()) needs { hw.Hw } {
+    for line in recent(count) {
+        emit(line)
+    }
+}
+
+pub fn all_() -> Vec<str> needs { hw.Hw } {
+    LOG.try_with({ mut log => log.ring.clone() }) ?? Vec.new()
+}
+
+pub fn freeze() -> Vec<str> needs { hw.Hw } {
+    let .Some(lines) = LOG.try_with({ mut log => log.ring.clone() }) else {
+        return report()
+    }
+    if !lines.is_empty() {
+        REPORT.with({ mut kept => kept = lines.clone() })
+    }
+    lines
+}
+
+pub fn report() -> Vec<str> needs { hw.Hw } {
+    match REPORT.try_with({ mut kept => kept.clone() }) {
+        .Some(lines) if !lines.is_empty() => lines
+        _ => all_()
+    }
+}
+
+pub fn snapshot() -> Vec<u8> needs { hw.Hw } {
+    let bytes: Vec<u8> = Vec.new()
+    for line in all_() {
+        bytes.push_bytes(line)
+        bytes.push('\n')
+    }
+    bytes
+}

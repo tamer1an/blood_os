@@ -159,17 +159,25 @@ pub fn or<T>(move a: Option<T>, move b: Option<T>) -> Option<T> {
     }
 }
 
-pub fn some_and<T>(move v: Option<T>, f: |move T| -> bool) -> bool {
-    match move v {
-        .Some(x) => f(move x)
+pub fn some_and<T>(v: Option<T>, f: (T) -> bool) -> bool {
+    match v {
+        .Some(x) => f(x)
         .None => false
     }
 }
 
-pub fn none_or<T>(move v: Option<T>, f: |move T| -> bool) -> bool {
-    match move v {
-        .Some(x) => f(move x)
+pub fn none_or<T>(v: Option<T>, f: (T) -> bool) -> bool {
+    match v {
+        .Some(x) => f(x)
         .None => true
+    }
+}
+
+/// `f` of the value, or `other`; leaves the option in place.
+pub fn map_or<T, U>(v: Option<T>, move other: U, f: (T) -> U) -> U {
+    match v {
+        .Some(x) => f(x)
+        .None => other
     }
 }
 
@@ -371,4 +379,45 @@ pub fn btree_from<K: std.Ord + std.Clone, V: std.Clone>(v: [(K, V)]) -> std.BTre
         m.insert(p.0.clone(), p.1.clone())
     }
     m
+}
+
+/// Removes and returns everything from `at` on.
+pub fn split_off<T>(mut v: Vec<T>, at: u64) -> Vec<T> {
+    let n = v.len()
+    drain(mut v, at, n)
+}
+
+pub fn flatten<T>(move v: Option<Option<T>>) -> Option<T> {
+    match move v {
+        .Some(x) => x
+        .None => .None
+    }
+}
+
+/// The first element with the smallest key.
+pub fn min_by_key<T: std.Clone, K: std.Ord>(v: [T], key: (T) -> K) -> Option<T> {
+    if v.is_empty() {
+        return .None
+    }
+    let best: u64 = 0
+    for i in 1..v.len() {
+        if key(v[i]) < key(v[best]) {
+            best = i
+        }
+    }
+    .Some(v[best].clone())
+}
+
+/// The last element with the largest key.
+pub fn max_by_key<T: std.Clone, K: std.Ord>(v: [T], key: (T) -> K) -> Option<T> {
+    if v.is_empty() {
+        return .None
+    }
+    let best: u64 = 0
+    for i in 1..v.len() {
+        if !(key(v[i]) < key(v[best])) {
+            best = i
+        }
+    }
+    .Some(v[best].clone())
 }

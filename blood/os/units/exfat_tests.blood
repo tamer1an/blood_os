@@ -1,0 +1,750 @@
+namespace os.units.exfat
+
+priv const SECTORS: u32 = 128
+
+priv const CLUSTER_COUNT: u32 = 64
+
+priv const ROOT_CLUSTER: u32 = 2
+
+priv const BITMAP_CLUSTER: u32 = 3
+
+priv const UPCASE_CLUSTER: u32 = 4
+
+priv const HEAP_LBA: u32 = 2
+
+
+
+
+
+
+
+priv fn build_image() -> os.drivers.block.BlockDevice needs { hw.Hw } {
+    build_image_sized(CLUSTER_COUNT, 0, SECTORS)
+}
+
+priv fn build_image_with(clusters: u32) -> os.drivers.block.BlockDevice needs { hw.Hw } {
+    build_image_sized(clusters, 0, SECTORS)
+}
+
+priv fn build_image_sized(clusters: u32, shift: u8, sectors: u32) -> os.drivers.block.BlockDevice needs { hw.Hw } {
+    let per_cluster = 1u32 << shift.to_u32()
+    let disk = os.units.disk.blank(sectors)
+    let boot: [u8; 512] = [0u8; 512]
+    rs.copy(mut boot[3..11], b"EXFAT   ")
+    rs.copy(mut boot[72..80], rs.to_le_bytes_u64((HEAP_LBA.to_u64() + clusters.to_u64() * per_cluster.to_u64())))
+    rs.copy(mut boot[80..84], rs.to_le_bytes_u32(1u32))
+    rs.copy(mut boot[84..88], rs.to_le_bytes_u32(1u32))
+    rs.copy(mut boot[88..92], rs.to_le_bytes_u32(HEAP_LBA))
+    rs.copy(mut boot[92..96], rs.to_le_bytes_u32(clusters))
+    rs.copy(mut boot[96..100], rs.to_le_bytes_u32(ROOT_CLUSTER))
+    rs.copy(mut boot[106..108], rs.to_le_bytes_u16(0u16))
+    boot[108] = 9
+    boot[109] = shift
+    boot[110] = 1
+    boot[510] = 0x55
+    boot[511] = 0xAA
+    rs.unwrap_ok(disk.write_sector(0, boot))
+    let fat: [u8; 512] = [0u8; 512]
+    rs.copy(mut fat[0..4], rs.to_le_bytes_u32(0xFFFF_FFF8u32))
+    rs.copy(mut fat[4..8], rs.to_le_bytes_u32(0xFFFF_FFFFu32))
+    rs.copy(mut fat[8..12], rs.to_le_bytes_u32(0xFFFF_FFFFu32))
+    rs.unwrap_ok(disk.write_sector(1, fat))
+    let root: [u8; 512] = [0u8; 512]
+    root[0] = 0x81
+    rs.copy(mut root[20..24], rs.to_le_bytes_u32(BITMAP_CLUSTER))
+    rs.copy(mut root[24..32], rs.to_le_bytes_u64(((clusters.to_u64() + 7) / 8)))
+    root[32] = 0x82
+    rs.copy(mut root[52..56], rs.to_le_bytes_u32(UPCASE_CLUSTER))
+    rs.copy(mut root[56..64], rs.to_le_bytes_u64(256u64))
+    rs.unwrap_ok(disk.write_sector(HEAP_LBA, root))
+    let bitmap: [u8; 512] = [0u8; 512]
+    bitmap[0] = 0b0000_0111
+    rs.unwrap_ok(disk.write_sector(HEAP_LBA + (BITMAP_CLUSTER - 2) * per_cluster, bitmap))
+    let upcase: [u8; 512] = [0u8; 512]
+    for unit in 0..128u16 {
+        let value: u16 = if (unit >= 97u8.to_u16() && unit <= 122u8.to_u16()) {
+            unit - 32
+        } else {
+            unit
+        }
+        let at = unit.to_u64() * 2
+        rs.copy(mut upcase[at..at + 2], rs.to_le_bytes_u16(value))
+    }
+    rs.unwrap_ok(disk.write_sector(HEAP_LBA + (UPCASE_CLUSTER - 2) * per_cluster, upcase))
+    disk
+}
+
+priv fn mount(disk: os.drivers.block.BlockDevice) -> os.fs.volume.FileSystem needs { hw.Hw } {
+    os.fs.volume.FileSystem.ExFat(rs.unwrap_ok(os.fs.exfat.ExFat.open_at(disk, 0, disk.sectors())))
+}
+
+priv fn read_file(mut fs: os.fs.volume.FileSystem, disk: os.drivers.block.BlockDevice, dir: u64, name: str) -> Vec<u8> needs { hw.Hw } {
+    let entry: os.fs.entry.FsEntry = rs.unwrap_ok(fs.lookup(disk, dir, name))
+    let reader = rs.unwrap_ok(fs.open(disk, entry))
+    let data: Vec<u8> = Vec.filled(entry.size, 0u8)
+    let got: u64 = rs.unwrap_ok(reader.read(disk, mut data))
+    data.truncate(got)
+    data
+}
+
+priv fn set_checksum(sector: [u8], at: u64, count: u64) -> u16 {
+    let sum: u16 = 0u16
+    for index in 0..count {
+        for offset in 0..32 {
+            if index == 0 && (offset == 2 || offset == 3) {
+                continue
+            }
+            sum = sum >> 1 | (sum & 1) << 15
+            sum = sum.wrapping_add(sector[at + index * 32 + offset].to_u16())
+        }
+    }
+    sum
+}
+
+priv fn patch_root_file(disk: os.drivers.block.BlockDevice, at: u64, first_cluster: Option<u32>, data_len: u64, flags: u8) needs { hw.Hw } {
+    let root = disk.sector(HEAP_LBA)
+    let count = 1 + root[at + 1].to_u64()
+    let stream = at + 32
+    root[stream + 1] = flags
+    rs.copy(mut root[stream + 8..stream + 16], rs.to_le_bytes_u64(data_len))
+    if first_cluster is .Some(cluster) {
+        rs.copy(mut root[stream + 20..stream + 24], rs.to_le_bytes_u32(cluster))
+    }
+    rs.copy(mut root[stream + 24..stream + 32], rs.to_le_bytes_u64(data_len))
+    let checksum = set_checksum(root, at, count)
+    rs.copy(mut root[at + 2..at + 4], rs.to_le_bytes_u16(checksum))
+    rs.unwrap_ok(disk.write_sector(HEAP_LBA, root))
+}
+
+priv fn link(fat: [u8], cluster: u64) -> u64 {
+    std.bytes.load_u32_le(fat, cluster * 4).to_u64()
+}
+
+priv fn set_fat_entry(disk: os.drivers.block.BlockDevice, cluster: u32, value: u32) needs { hw.Hw } {
+    let fat = disk.sector(1)
+    let at = cluster.to_u64() * 4
+    rs.copy(mut fat[at..at + 4], rs.to_le_bytes_u32(value))
+    rs.unwrap_ok(disk.write_sector(1, fat))
+}
+
+test "rejects oversized and cyclic exfat metadata" {
+    provide { hw.Hw } {
+        let disk = build_image()
+        let fs = mount(disk)
+        let root = fs.root()
+        rs.unwrap_ok(fs.write_file(disk, root, "bad.bin", b"x"))
+        patch_root_file(disk, 64, .None, 1u64 << 30, 0x01)
+        assert rs.unwrap_err(fs.lookup(disk, root, "bad.bin")) == os.fs.error.FsError.Corrupt
+        assert rs.unwrap_err(fs.delete_file(disk, root, "bad.bin")) == os.fs.error.FsError.Corrupt
+        let disk = build_image()
+        let fs = mount(disk)
+        let root = fs.root()
+        rs.unwrap_ok(fs.write_file(disk, root, "cycle.bin", Vec.filled(1024, 65u8)))
+        set_fat_entry(disk, 5, 5)
+        patch_root_file(disk, 64, .Some(5), 2048, 0x01)
+        let entry: os.fs.entry.FsEntry = rs.unwrap_ok(fs.lookup(disk, root, "cycle.bin"))
+        let reader = rs.unwrap_ok(fs.open(disk, entry))
+        let tmp1 = [0u8; 1]
+        assert rs.unwrap_err(reader.read_at(disk, 1536, mut tmp1)) == os.fs.error.FsError.Corrupt
+        assert rs.unwrap_err(fs.delete_file(disk, root, "cycle.bin")) == os.fs.error.FsError.Corrupt
+        let disk = build_image()
+        let fs = mount(disk)
+        let root = fs.root()
+        rs.unwrap_ok(fs.write_file(disk, root, "span.bin", b"x"))
+        patch_root_file(disk, 64, .Some(65), 32_768, 0x03)
+        assert rs.unwrap_err(fs.delete_file(disk, root, "span.bin")) == os.fs.error.FsError.Corrupt
+        let disk = build_image()
+        let fs = mount(disk)
+        let root = fs.root()
+        rs.unwrap_ok(fs.write_file(disk, root, "dec.bin", Vec.filled(1024, 66u8)))
+        set_fat_entry(disk, 5, 0xFFFF_FFFF)
+        set_fat_entry(disk, 20, 5)
+        patch_root_file(disk, 64, .Some(20), 1024, 0x01)
+        rs.unwrap_ok(fs.delete_file(disk, root, "dec.bin"))
+        let disk = build_image()
+        let fs = mount(disk)
+        let root = fs.root()
+        rs.unwrap_ok(fs.write_file(disk, root, "pair.bin", Vec.filled(1024, 67u8)))
+        set_fat_entry(disk, 5, 6)
+        set_fat_entry(disk, 6, 5)
+        patch_root_file(disk, 64, .Some(5), 4096, 0x01)
+        assert rs.unwrap_err(fs.delete_file(disk, root, "pair.bin")) == os.fs.error.FsError.Corrupt
+    }
+}
+
+test "mounts empty volume" {
+    provide { hw.Hw } {
+        let disk = build_image()
+        let fs = mount(disk)
+        assert fs.kind() == os.fs.detect.FsKind.ExFat
+        assert fs.is_writable()
+        assert rs.unwrap_ok(fs.read_dir(disk, fs.root())).is_empty()
+        assert os.fs.exfat.volume_label_at(disk, 0) == .None
+    }
+}
+
+test "reads volume label" {
+    provide { hw.Hw } {
+        let disk = build_image()
+        let root = disk.sector(HEAP_LBA)
+        root[64] = 0x83
+        root[65] = 4
+        let v2 = [(0u64, 68u16), (1, 65), (2, 84), (3, 65)]
+        for (index, unit) in v2 {
+            let at = 66 + index * 2
+            rs.copy(mut root[at..at + 2], rs.to_le_bytes_u16(unit))
+        }
+        rs.unwrap_ok(disk.write_sector(HEAP_LBA, root))
+        assert os.fs.exfat.volume_label_at(disk, 0) == .Some("DATA")
+    }
+}
+
+test "rejects bad boot sector" {
+    provide { hw.Hw } {
+        let disk = build_image()
+        let boot = disk.sector(0)
+        boot[3] = 'X'
+        rs.unwrap_ok(disk.write_sector(0, boot))
+        assert os.fs.exfat.ExFat.open_at(disk, 0, SECTORS).err() == .Some(os.fs.error.FsError.NotFat)
+        let disk = build_image()
+        let boot = disk.sector(0)
+        boot[510] = 0
+        rs.unwrap_ok(disk.write_sector(0, boot))
+        assert os.fs.exfat.ExFat.open_at(disk, 0, SECTORS).err() == .Some(os.fs.error.FsError.BadSignature)
+    }
+}
+
+test "writes and reads file" {
+    provide { hw.Hw } {
+        let disk = build_image()
+        let fs = mount(disk)
+        let root = fs.root()
+        rs.unwrap_ok(fs.write_file(disk, root, "hello.txt", b"hello exfat"))
+        let entries: Vec<os.fs.entry.FsEntry> = rs.unwrap_ok(fs.read_dir(disk, root))
+        assert entries.len() == 1
+        assert entries[0].name == "hello.txt"
+        assert !entries[0].is_dir
+        assert entries[0].size == 11
+        assert read_file(mut fs, disk, root, "HELLO.TXT") == b"hello exfat"
+        let bitmap = disk.sector(HEAP_LBA + BITMAP_CLUSTER - 2)
+        assert bitmap[0] == 0x0F
+        let data = disk.sector(HEAP_LBA - 2 + 5)
+        assert data[..11] == b"hello exfat"
+        let root_sector = disk.sector(HEAP_LBA)
+        assert root_sector[64] == 0x85
+        assert root_sector[65] == 2
+    }
+}
+
+test "overwrite shrinks allocation" {
+    provide { hw.Hw } {
+        let disk = build_image()
+        let fs = mount(disk)
+        let root = fs.root()
+        rs.unwrap_ok(fs.write_file(disk, root, "big.bin", Vec.filled(2000, 65u8)))
+        let bitmap = disk.sector(HEAP_LBA + BITMAP_CLUSTER - 2)
+        assert bitmap[0] == 0x7F
+        rs.unwrap_ok(fs.write_file(disk, root, "big.bin", b"small"))
+        let bitmap = disk.sector(HEAP_LBA + BITMAP_CLUSTER - 2)
+        assert bitmap[0] == 0x0F
+        let entry: os.fs.entry.FsEntry = rs.unwrap_ok(fs.lookup(disk, root, "big.bin"))
+        assert entry.size == 5
+        assert read_file(mut fs, disk, root, "big.bin") == b"small"
+    }
+}
+
+test "streams file in chunks" {
+    provide { hw.Hw } {
+        let disk = build_image()
+        let fs = mount(disk)
+        let root = fs.root()
+        let payload: Vec<u8> = [((x1) % 251).to_u8() for x1 in 0..3000u32]
+        let writer = rs.unwrap_ok(fs.create_writer(disk, root, "stream.bin"))
+        for i2 in 0..rs.div_ceil_u64(payload.len(), 700) {
+            let chunk = payload[i2 * 700..std.num.min((i2 + 1) * 700, payload.len())]
+            assert rs.unwrap_ok(writer.write(disk, chunk)) == chunk.len()
+        }
+        rs.unwrap_ok(writer.finish(disk))
+        let entry: os.fs.entry.FsEntry = rs.unwrap_ok(fs.lookup(disk, root, "stream.bin"))
+        assert entry.size == payload.len()
+        assert read_file(mut fs, disk, root, "stream.bin") == payload
+        let bitmap = disk.sector(HEAP_LBA + BITMAP_CLUSTER - 2)
+        assert bitmap[0] == 0xFF
+        assert bitmap[1] == 0x01
+        let root_sector = disk.sector(HEAP_LBA)
+        assert root_sector[97] & 0x03 == 0x03
+    }
+}
+
+test "stream overwrite frees tail" {
+    provide { hw.Hw } {
+        let disk = build_image()
+        let fs = mount(disk)
+        let root = fs.root()
+        let writer = rs.unwrap_ok(fs.create_writer(disk, root, "big.bin"))
+        let _ = rs.unwrap_ok(writer.write(disk, Vec.filled(3000, 65u8)))
+        rs.unwrap_ok(writer.finish(disk))
+        assert disk.sector(HEAP_LBA + BITMAP_CLUSTER - 2)[0] == 0xFF
+        let writer = rs.unwrap_ok(fs.create_writer(disk, root, "big.bin"))
+        let _ = rs.unwrap_ok(writer.write(disk, b"small"))
+        rs.unwrap_ok(writer.finish(disk))
+        assert disk.sector(HEAP_LBA + BITMAP_CLUSTER - 2)[0] == 0x0F
+        let entry: os.fs.entry.FsEntry = rs.unwrap_ok(fs.lookup(disk, root, "big.bin"))
+        assert entry.size == 5
+        assert read_file(mut fs, disk, root, "big.bin") == b"small"
+    }
+}
+
+test "stream reserve preallocates" {
+    provide { hw.Hw } {
+        let disk = build_image()
+        let fs = mount(disk)
+        let root = fs.root()
+        let writer = rs.unwrap_ok(fs.create_writer(disk, root, "reserved.bin"))
+        rs.unwrap_ok(writer.reserve(disk, 2048))
+        assert disk.sector(HEAP_LBA + BITMAP_CLUSTER - 2)[0] == 0x7F
+        assert rs.unwrap_ok(fs.lookup(disk, root, "reserved.bin")).size == 0
+        let payload: Vec<u8> = Vec.filled(2048, 0x5Au8)
+        let _ = rs.unwrap_ok(writer.write(disk, payload))
+        rs.unwrap_ok(writer.finish(disk))
+        assert disk.sector(HEAP_LBA + BITMAP_CLUSTER - 2)[0] == 0x7F
+        assert read_file(mut fs, disk, root, "reserved.bin") == payload
+    }
+}
+
+test "stream links fragmented chain" {
+    provide { hw.Hw } {
+        let disk = build_image_with(16)
+        let fs = mount(disk)
+        let root = fs.root()
+        rs.unwrap_ok(fs.write_file(disk, root, "pair.bin", Vec.filled(1024, 0u8)))
+        let names: Vec<str> = Vec.new()
+        for index in 0..20 {
+            let name: str = "f${index}"
+            match fs.write_file(disk, root, name, [0u8; 512]) {
+                .Ok(()) => names.push(move name)
+                .Err(os.fs.error.FsError.NoSpace) => break
+                .Err(other) => rs.panic<()>("unexpected error ${other}")
+            }
+        }
+        assert names.len() >= 4
+        let bitmap = disk.sector(HEAP_LBA + BITMAP_CLUSTER - 2)
+        assert bitmap[0] == 0xFF
+        assert bitmap[1] == 0xFF
+        rs.unwrap_ok(fs.delete_file(disk, root, "pair.bin"))
+        rs.unwrap_ok(fs.delete_file(disk, root, rs.unwrap(rs.last(names))))
+        let payload: Vec<u8> = [((x3) % 251).to_u8() for x3 in 0..1536u32]
+        let writer = rs.unwrap_ok(fs.create_writer(disk, root, "frag.bin"))
+        let _ = rs.unwrap_ok(writer.write(disk, payload))
+        rs.unwrap_ok(writer.finish(disk))
+        assert read_file(mut fs, disk, root, "frag.bin") == payload
+        let bitmap = disk.sector(HEAP_LBA + BITMAP_CLUSTER - 2)
+        assert bitmap[0] == 0xFF
+        assert bitmap[1] == 0xFF
+    }
+}
+
+test "stream backfills fat after fragmentation" {
+    provide { hw.Hw } {
+        let shift: u8 = 8u8
+        let clusters: u32 = 126u32
+        let sectors = HEAP_LBA + clusters * (1u32 << shift.to_u32())
+        let disk = build_image_sized(clusters, shift, sectors)
+        let bitmap_lba = HEAP_LBA + (BITMAP_CLUSTER - 2) * (1u32 << shift.to_u32())
+        let bitmap = disk.sector(bitmap_lba)
+        let bit: i32 = 69i32 - 2
+        bitmap[(bit / 8).to_u64()] |= 1u8 << (bit % 8).to_u8()
+        rs.unwrap_ok(disk.write_sector(bitmap_lba, bitmap))
+        let fs = mount(disk)
+        let root = fs.root()
+        let cluster_bytes = (1u64 << shift.to_u64()) * 512
+        let writer = rs.unwrap_ok(fs.create_writer(disk, root, "big.bin"))
+        rs.unwrap_ok(writer.reserve(disk, 100 * cluster_bytes))
+        let fat = disk.sector(1)
+        for cluster in 5..68 {
+            assert link(fat, cluster) == cluster + 1
+        }
+        assert link(fat, 68) == 70
+        for cluster in 70..105 {
+            assert link(fat, cluster) == cluster + 1
+        }
+        assert link(fat, 105) == 0xFFFF_FFFF
+        let payload: Vec<u8> = Vec.filled(cluster_bytes, 0x5Au8)
+        let _ = rs.unwrap_ok(writer.write(disk, payload))
+        rs.unwrap_ok(writer.finish(disk))
+        let fat = disk.sector(1)
+        assert link(fat, 5) == 0xFFFF_FFFF
+        let bitmap = disk.sector(bitmap_lba)
+        assert bitmap[0] == 0x0F
+        assert bitmap[8] == 0x08
+        assert read_file(mut fs, disk, root, "big.bin") == payload
+        let root_sector = disk.sector(HEAP_LBA)
+        assert root_sector[97] & 0x03 == 0x01
+    }
+}
+
+test "stream overwrite fragmented shorter" {
+    provide { hw.Hw } {
+        let disk = build_image_with(8)
+        let bitmap_lba = HEAP_LBA + BITMAP_CLUSTER - 2
+        let bitmap = disk.sector(bitmap_lba)
+        let v3 = [6u32, 8]
+        for cluster in v3 {
+            let bit = cluster - 2
+            bitmap[(bit / 8).to_u64()] |= 1u8 << (bit % 8).to_u8()
+        }
+        rs.unwrap_ok(disk.write_sector(bitmap_lba, bitmap))
+        let fs = mount(disk)
+        let root = fs.root()
+        let payload: Vec<u8> = [((x4) % 251).to_u8() for x4 in 0..1536u32]
+        let writer = rs.unwrap_ok(fs.create_writer(disk, root, "frag.bin"))
+        let _ = rs.unwrap_ok(writer.write(disk, payload))
+        rs.unwrap_ok(writer.finish(disk))
+        assert read_file(mut fs, disk, root, "frag.bin") == payload
+        assert disk.sector(bitmap_lba)[0] == 0xFF
+        let fat = disk.sector(1)
+        assert link(fat, 5) == 7
+        assert link(fat, 7) == 9
+        assert link(fat, 9) == 0xFFFF_FFFF
+        let small: Vec<u8> = Vec.filled(512, 0x33u8)
+        let writer = rs.unwrap_ok(fs.create_writer(disk, root, "frag.bin"))
+        let _ = rs.unwrap_ok(writer.write(disk, small))
+        rs.unwrap_ok(writer.finish(disk))
+        let fat = disk.sector(1)
+        assert link(fat, 5) == 0xFFFF_FFFF
+        assert disk.sector(bitmap_lba)[0] == 0x5F
+        assert read_file(mut fs, disk, root, "frag.bin") == small
+        let root_sector = disk.sector(HEAP_LBA)
+        assert root_sector[97] & 0x03 == 0x01
+    }
+}
+
+test "creates directory and file inside" {
+    provide { hw.Hw } {
+        let disk = build_image()
+        let fs = mount(disk)
+        let root = fs.root()
+        let sub: u64 = rs.unwrap_ok(fs.create_dir(disk, root, "sub"))
+        rs.unwrap_ok(fs.write_file(disk, sub, "inner.bin", b"inner"))
+        let entries: Vec<os.fs.entry.FsEntry> = rs.unwrap_ok(fs.read_dir(disk, sub))
+        assert entries.len() == 1
+        assert entries[0].name == "inner.bin"
+        assert read_file(mut fs, disk, sub, "inner.bin") == b"inner"
+        let root_entries: Vec<os.fs.entry.FsEntry> = rs.unwrap_ok(fs.read_dir(disk, root))
+        assert root_entries.len() == 1
+        assert root_entries[0].is_dir
+        assert root_entries[0].name == "sub"
+    }
+}
+
+test "deletes empty directory and rejects non empty" {
+    provide { hw.Hw } {
+        let disk = build_image()
+        let fs = mount(disk)
+        let root = fs.root()
+        let _ = rs.unwrap_ok(fs.create_dir(disk, root, "empty"))
+        rs.unwrap_ok(fs.delete_dir(disk, root, "empty"))
+        assert rs.unwrap_err(fs.lookup(disk, root, "empty")) == os.fs.error.FsError.NotFound
+        let sub: u64 = rs.unwrap_ok(fs.create_dir(disk, root, "sub"))
+        rs.unwrap_ok(fs.write_file(disk, sub, "inner.bin", b"inner"))
+        assert rs.unwrap_err(fs.delete_dir(disk, root, "sub")) == os.fs.error.FsError.DirNotEmpty
+        rs.unwrap_ok(fs.write_file(disk, root, "file.bin", b"x"))
+        assert rs.unwrap_err(fs.delete_dir(disk, root, "file.bin")) == os.fs.error.FsError.NotDir
+        assert rs.unwrap_err(fs.delete_dir(disk, root, "missing")) == os.fs.error.FsError.NotFound
+    }
+}
+
+test "extends directory across clusters" {
+    provide { hw.Hw } {
+        let disk = build_image()
+        let fs = mount(disk)
+        let root = fs.root()
+        let sub: u64 = rs.unwrap_ok(fs.create_dir(disk, root, "many"))
+        for index in 0..40 {
+            let name: str = "file_${rs.zero_pad(index, 2)}_longname.txt"
+            let data: str = "payload ${index}"
+            rs.unwrap_ok(fs.write_file(disk, sub, name, data))
+        }
+        let entries: Vec<os.fs.entry.FsEntry> = rs.unwrap_ok(fs.read_dir(disk, sub))
+        assert entries.len() == 40
+        for index in 0..40 {
+            let name: str = "file_${rs.zero_pad(index, 2)}_longname.txt"
+            let expected: [u8] = "payload ${index}"
+            assert read_file(mut fs, disk, sub, name) == expected
+        }
+    }
+}
+
+test "handles maximum name length" {
+    provide { hw.Hw } {
+        let disk = build_image()
+        let fs = mount(disk)
+        let root = fs.root()
+        let name = std.text.repeat("a", 255)
+        rs.unwrap_ok(fs.write_file(disk, root, name, b"long"))
+        assert read_file(mut fs, disk, root, name) == b"long"
+    }
+}
+
+test "rejects invalid and existing names" {
+    provide { hw.Hw } {
+        let disk = build_image()
+        let fs = mount(disk)
+        let root = fs.root()
+        assert rs.unwrap_err(fs.write_file(disk, root, "bad:name", b"x")) == os.fs.error.FsError.InvalidName
+        assert rs.unwrap_err(fs.write_file(disk, root, "trail.", b"x")) == os.fs.error.FsError.InvalidName
+        assert rs.unwrap_err(fs.write_file(disk, root, "   ", b"x")) == os.fs.error.FsError.InvalidName
+        let _ = rs.unwrap_ok(fs.create_dir(disk, root, "folder"))
+        assert rs.unwrap_err(fs.write_file(disk, root, "folder", b"x")) == os.fs.error.FsError.Exists
+        assert rs.unwrap_err(fs.create_dir(disk, root, "folder")) == os.fs.error.FsError.Exists
+    }
+}
+
+test "creates empty file" {
+    provide { hw.Hw } {
+        let disk = build_image()
+        let fs = mount(disk)
+        let root = fs.root()
+        rs.unwrap_ok(fs.write_file(disk, root, "empty.bin", b""))
+        let entry: os.fs.entry.FsEntry = rs.unwrap_ok(fs.lookup(disk, root, "empty.bin"))
+        assert entry.size == 0
+        assert read_file(mut fs, disk, root, "empty.bin").is_empty()
+        let bitmap = disk.sector(HEAP_LBA + BITMAP_CLUSTER - 2)
+        assert bitmap[0] == 0x07
+    }
+}
+
+test "fills volume to last cluster" {
+    provide { hw.Hw } {
+        let disk = build_image()
+        let fs = mount(disk)
+        let root = fs.root()
+        let payload: [u8; 512] = [0x5Au8; 512]
+        let written: u64 = 0u64
+        for index in 0..200 {
+            let name: str = "f${rs.zero_pad(index, 3)}"
+            match fs.write_file(disk, root, name, payload) {
+                .Ok(()) => { written += 1 }
+                .Err(os.fs.error.FsError.NoSpace) => break
+                .Err(other) => rs.panic<()>("unexpected error ${other}")
+            }
+        }
+        assert written >= 40
+        assert rs.unwrap_err(fs.write_file(disk, root, "extra", payload)) == os.fs.error.FsError.NoSpace
+        let sample: str = "f${rs.zero_pad(written / 2, 3)}"
+        assert read_file(mut fs, disk, root, sample) == payload.to_vec()
+        let bitmap = disk.sector(HEAP_LBA + BITMAP_CLUSTER - 2)
+        let v5 = bitmap[..8]
+        let used: u32 = rs.sum_u32([(x6).popcount().to_u32() for x6 in v5])
+        assert used >= 50
+    }
+}
+
+test "parses paths" {
+    let spec = os.fs.path.parse("  C:\\dir/sub\\\\file.txt ")
+    assert spec.drive == .Some(2)
+    assert spec.absolute
+    assert spec.segments == ["dir", "sub", "file.txt"]
+    assert !spec.trailing_sep
+    let spec = os.fs.path.parse("a/./b/../c/")
+    assert spec.drive == .None
+    assert !spec.absolute
+    assert spec.segments == ["a", "b", "..", "c"]
+    assert spec.trailing_sep
+    let spec = os.fs.path.parse("\\")
+    assert spec.absolute
+    assert spec.segments.is_empty()
+    assert spec.trailing_sep
+    let spec = os.fs.path.parse("")
+    assert !spec.absolute
+    assert spec.segments.is_empty()
+    assert !spec.trailing_sep
+}
+
+test "splits parent and name" {
+    let (parent, name) = rs.unwrap(os.fs.path.split_parent(os.fs.path.parse("docs/notes/readme.txt")))
+    assert name == "readme.txt"
+    assert parent.segments == ["docs", "notes"]
+    assert !parent.absolute
+    let (parent, name) = rs.unwrap(os.fs.path.split_parent(os.fs.path.parse("C:\\file.bin")))
+    assert name == "file.bin"
+    assert parent.drive == .Some(2)
+    assert parent.absolute
+    assert parent.segments.is_empty()
+    assert os.fs.path.split_parent(os.fs.path.parse("..")).is_none()
+    assert os.fs.path.split_parent(os.fs.path.parse("")).is_none()
+}
+
+test "resolves and creates nested paths" {
+    provide { hw.Hw } {
+        let disk = build_image()
+        let fs = mount(disk)
+        let root = fs.root()
+        let created = rs.unwrap_ok(os.fs.path.ensure_dir(mut fs, disk, root, [], os.fs.path.parse("docs/notes")))
+        assert os.fs.context.format_path(0, created.stack) == "A:\\docs\\notes\\"
+        assert rs.unwrap_ok(fs.read_dir(disk, created.dir)).is_empty()
+        let again = rs.unwrap_ok(os.fs.path.ensure_dir(mut fs, disk, root, [], os.fs.path.parse("docs/notes")))
+        assert os.fs.context.format_path(0, again.stack) == "A:\\docs\\notes\\"
+        rs.unwrap_ok(fs.write_file(disk, again.dir, "readme.txt", b"nested"))
+        assert os.fs.path.resolve(mut fs, disk, root, [], os.fs.path.parse("docs/notes/readme.txt")).err() == .Some(os.fs.error.FsError.DirNotFound)
+        let parent = rs.unwrap_ok(os.fs.path.resolve(mut fs, disk, root, [], os.fs.path.parse("docs/notes/")))
+        assert os.fs.context.format_path(0, parent.stack) == "A:\\docs\\notes\\"
+        assert read_file(mut fs, disk, parent.dir, "readme.txt") == b"nested"
+        let one_up = rs.unwrap_ok(os.fs.path.resolve(mut fs, disk, parent.dir, parent.stack, os.fs.path.parse("..")))
+        assert os.fs.context.format_path(0, one_up.stack) == "A:\\docs\\"
+        assert one_up.dir == parent.stack[1].1
+        let up = rs.unwrap_ok(os.fs.path.resolve(mut fs, disk, parent.dir, parent.stack, os.fs.path.parse("../..")))
+        assert up.dir == root
+        assert up.stack.is_empty()
+        let deep = rs.unwrap_ok(os.fs.path.resolve(mut fs, disk, root, [], os.fs.path.parse("docs/notes/")))
+        let back = rs.unwrap_ok(os.fs.path.resolve(mut fs, disk, deep.dir, deep.stack, os.fs.path.parse("..")))
+        assert os.fs.context.format_path(0, back.stack) == "A:\\docs\\"
+        let absolute = rs.unwrap_ok(os.fs.path.resolve(mut fs, disk, root, [], os.fs.path.parse("\\docs\\notes\\")))
+        let back_absolute = rs.unwrap_ok(os.fs.path.resolve(mut fs, disk, absolute.dir, absolute.stack, os.fs.path.parse("..")))
+        assert os.fs.context.format_path(0, back_absolute.stack) == "A:\\docs\\"
+        let absolute = rs.unwrap_ok(os.fs.path.resolve(mut fs, disk, parent.dir, parent.stack, os.fs.path.parse("\\docs")))
+        assert os.fs.context.format_path(0, absolute.stack) == "A:\\docs\\"
+        let clamped = rs.unwrap_ok(os.fs.path.resolve(mut fs, disk, parent.dir, parent.stack, os.fs.path.parse("../../../../../..")))
+        assert clamped.dir == root
+        assert clamped.stack.is_empty()
+    }
+}
+
+test "rejects directory creation through file" {
+    provide { hw.Hw } {
+        let disk = build_image()
+        let fs = mount(disk)
+        let root = fs.root()
+        rs.unwrap_ok(fs.write_file(disk, root, "plain.txt", b"x"))
+        assert os.fs.path.ensure_dir(mut fs, disk, root, [], os.fs.path.parse("plain.txt/sub")).err() == .Some(os.fs.error.FsError.Exists)
+    }
+}
+
+test "dumps image for python validator" {
+    provide { hw.Hw, std.sys.Host } {
+        let disk = build_image()
+        let fs = mount(disk)
+        let root = fs.root()
+        rs.unwrap_ok(fs.write_file(disk, root, "hello.txt", b"hello exfat"))
+        let sub: u64 = rs.unwrap_ok(fs.create_dir(disk, root, "sub"))
+        rs.unwrap_ok(fs.write_file(disk, sub, "inner.bin", b"inner"))
+        let payload: Vec<u8> = [((x7) % 251).to_u8() for x7 in 0..1500u32]
+        let writer = rs.unwrap_ok(fs.create_writer(disk, root, "stream.bin"))
+        for i8 in 0..rs.div_ceil_u64(payload.len(), 400) {
+            let chunk = payload[i8 * 400..std.num.min((i8 + 1) * 400, payload.len())]
+            let _ = rs.unwrap_ok(writer.write(disk, chunk))
+        }
+        rs.unwrap_ok(writer.finish(disk))
+        let image: Vec<u8> = Vec.new()
+        for lba in 0..disk.sectors() {
+            image.push_bytes(disk.sector(lba))
+        }
+        let _ = try std.sys.Fs.create_dir("target")
+        rs.unwrap_ok(try std.sys.Fs.write("target/exfat_unit.img", image))
+    }
+}
+
+priv fn roll(mut seed: u64) -> u64 {
+    seed ^= seed << 13u32
+    seed ^= seed >> 7u32
+    seed ^= seed << 17u32
+    seed
+}
+
+/// Overwrites a few bytes, biased to values that sit on a boundary.
+priv fn corrupt(disk: os.drivers.block.BlockDevice, areas: [(u64, u64)], mut seed: u64) needs { hw.Hw } {
+    let edges: [u8; 8] = [0x00, 0x01, 0x7F, 0x80, 0xFE, 0xFF, 0x20, 0x10]
+    for _ in 0..1 + roll(mut seed) % 6 {
+        let (start, len) = areas[roll(mut seed) % areas.len()]
+        let run = 1 + roll(mut seed) % 4
+        let value: u8 = if roll(mut seed) % 2 == 0 { edges[roll(mut seed) % 8] } else { roll(mut seed).to_u8() }
+        for i in 0..run {
+            disk.put(start + (roll(mut seed) % (len - run)) / run * run + i, [value])
+        }
+    }
+}
+
+priv fn explore(mut fs: os.fs.volume.FileSystem, disk: os.drivers.block.BlockDevice, dir: u64, depth: u64) needs { hw.Hw } {
+    let .Ok(entries) = fs.read_dir(disk, dir) else { return }
+    let buffer: [u8; 700] = [0u8; 700]
+    for entry in entries[..std.num.min(entries.len(), 12)] {
+        let _ = fs.lookup(disk, dir, entry.name)
+        if entry.is_dir && depth > 0 {
+            explore(mut fs, disk, entry.node, depth - 1)
+        } else if fs.open(disk, entry) is .Ok(reader) {
+            let _ = reader.read(disk, mut buffer)
+            let _ = reader.read_at(disk, entry.size / 2, mut buffer)
+            let _ = reader.read_at(disk, entry.size.saturating_sub(3), mut buffer)
+            let _ = reader.read_at(disk, std.u64.MAX - 5, mut buffer)
+        }
+    }
+}
+
+/// Makes a damaged entry set's checksum right again, so the damage reaches the code behind it.
+priv fn repair(disk: os.drivers.block.BlockDevice, sector_at: u64, at: u64) needs { hw.Hw } {
+    let sector = disk.sector((sector_at / 512).to_u32())
+    let count = 1 + sector[at + 1].to_u64()
+    if sector[at] == 0x85 && at + count * 32 <= 512 {
+        disk.put(sector_at + at + 2, rs.to_le_bytes_u16(set_checksum(sector, at, count)))
+    }
+}
+
+test "corrupted volumes never trap" {
+    provide { hw.Hw } {
+        let seed: u64 = 0x9E37_79B9_7F4A_7C15
+        let mounted: u64 = 0
+        for _ in 0..300 {
+            let disk = build_image()
+            {
+                let fs = mount(disk)
+                let root = fs.root()
+                rs.unwrap_ok(fs.write_file(disk, root, "one.bin", Vec.filled(1500, 7u8)))
+                let sub: u64 = rs.unwrap_ok(fs.create_dir(disk, root, "sub"))
+                rs.unwrap_ok(fs.write_file(disk, sub, "two.bin", b"two"))
+            }
+            corrupt(disk, [(64, 56), (512, 64), (1024, 512), (1536, 32), (2048, 256), (3584, 128)], mut seed)
+            if roll(mut seed) % 4 != 0 {
+                for at in [(1024u64, 64u64), (1024, 160), (3072, 0)] {
+                    repair(disk, at.0, at.1)
+                }
+            }
+            if os.fs.exfat.ExFat.open_at(disk, 0, SECTORS) is .Ok(volume) {
+                mounted += 1
+                let fs = os.fs.volume.FileSystem.ExFat(volume)
+                let root = fs.root()
+                explore(mut fs, disk, root, 2)
+                let _ = fs.write_file(disk, root, "one.bin", Vec.filled(2600, 1u8))
+                let _ = fs.create_dir(disk, root, "new")
+                let _ = fs.delete_file(disk, root, "one.bin")
+                let _ = fs.delete_dir(disk, root, "sub")
+                if fs.create_writer(disk, root, "w.bin") is .Ok(writer) {
+                    let _ = writer.write(disk, Vec.filled(1300, 2u8))
+                    let _ = writer.finish(disk)
+                }
+            }
+        }
+        assert mounted > 300 / 4
+    }
+}
+
+test "bytes never written read as zeros" {
+    provide { hw.Hw } {
+        let disk = build_image()
+        let fs = mount(disk)
+        let root = fs.root()
+        rs.unwrap_ok(fs.write_file(disk, root, "grown.bin", Vec.filled(1024, 0xAAu8)))
+        let sector = disk.sector(HEAP_LBA)
+        rs.copy(mut sector[104..112], rs.to_le_bytes_u64(600))
+        let sum = set_checksum(sector, 64, 3)
+        rs.copy(mut sector[66..68], rs.to_le_bytes_u16(sum))
+        rs.unwrap_ok(disk.write_sector(HEAP_LBA, sector))
+        let data = read_file(mut fs, disk, root, "grown.bin")
+        assert data.len() == 1024
+        assert rs.all(data[..600], { b => b == 0xAA })
+        assert rs.all(data[600..], { b => b == 0 })
+        let reader = rs.unwrap_ok(fs.open(disk, rs.unwrap_ok(fs.lookup(disk, root, "grown.bin"))))
+        let tail: [u8; 16] = [1u8; 16]
+        assert rs.unwrap_ok(reader.read_at(disk, 900, mut tail)) == 16
+        assert tail == [0u8; 16]
+    }
+}

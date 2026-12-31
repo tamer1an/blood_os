@@ -1,0 +1,249 @@
+namespace os.fs.fat_path
+
+priv const MAX_DIR_SECTORS: u64 = 65_536
+
+priv fn split_path(path: str) -> Option<(str, str)> {
+    let trimmed = rs.str_trim_matches_by(path, { c => c == '\\' || c == '/' })
+    if trimmed.is_empty() {
+        return .None
+    }
+    match (rs.str_rfind_by(trimmed, { c => c == '\\' || c == '/' })) {
+        .Some(position) => .Some(("${trimmed[..position]}", "${trimmed[position + 1..]}"))
+        .None => .Some(("", trimmed.clone()))
+    }
+}
+
+pub fn os.fs.fat.FatFs.read_entry_limited(this: os.fs.fat.FatFs, drive: os.drivers.block.BlockDevice, file: os.fs.fat.FatFile, limit: u64) -> Result<Vec<u8>, os.fs.error.FsError> needs { hw.Hw } {
+    if file.is_dir || file.size == 0 {
+        return .Ok(Vec.new())
+    }
+    if file.size.to_u64() > limit {
+        return .Err(os.fs.error.FsError.BufferTooSmall)
+    }
+    if !this.valid_cluster(file.first_cluster) {
+        return .Err(os.fs.error.FsError.Corrupt)
+    }
+    let cluster_bytes = this.sectors_per_cluster.to_u64() * 512
+    if cluster_bytes == 0 {
+        return .Err(os.fs.error.FsError.Corrupt)
+    }
+    let needed = rs.div_ceil_u64(file.size.to_u64(), cluster_bytes)
+    if needed > os.fs.fat.MAX_CHAIN_CLUSTERS {
+        return .Err(os.fs.error.FsError.BufferTooSmall)
+    }
+    let chain = this.cluster_chain(drive, file.first_cluster, needed)?
+    if chain.len() < needed {
+        return .Err(os.fs.error.FsError.ReadError)
+    }
+    let out: Vec<u8> = Vec.new()
+    rs.try_reserve_exact(mut out, file.size.to_u64()).map_err({ move _ => os.fs.error.FsError.NoSpace })?
+    let remaining = file.size.to_u64()
+    let buf_: Vec<u8> = Vec.filled(cluster_bytes, 0u8)
+    for file_cluster in chain {
+        let lba = this.cluster_to_lba(file_cluster)?
+        drive.read_sectors(lba, this.sectors_per_cluster, mut buf_)?
+        let take = std.num.min(remaining, cluster_bytes)
+        out.push_bytes(buf_[..take])
+        remaining -= take
+        if remaining == 0 {
+            break
+        }
+    }
+    .Ok(out)
+}
+
+pub fn os.fs.fat.FatFs.find_dir(this: os.fs.fat.FatFs, drive: os.drivers.block.BlockDevice, cluster: u32, name: str) -> Result<Option<os.fs.fat.FatFile>, os.fs.error.FsError> needs { hw.Hw } {
+    let v2 = this.entries_with_slots(drive, cluster)?
+    .Ok(rs.find([x2.file.clone() for x2 in v2], { file => file.is_dir && (os.fs.name.name_matches(file.name, name) || os.fs.name.name_matches(file.short_name, name)) }))
+}
+
+pub fn os.fs.fat.FatFs.create_dir(mut this: os.fs.fat.FatFs, drive: os.drivers.block.BlockDevice, cluster: u32, name: str) -> Result<u32, os.fs.error.FsError> needs { hw.Hw } {
+    if this.find_dir(drive, cluster, name)? is .Some(existing) {
+        return .Ok(existing.first_cluster)
+    }
+    let .Some(chain) = this.allocate_chain(drive, 1)? else {
+        return .Err(os.fs.error.FsError.NoSpace)
+    }
+    let new_cluster = chain[0]
+    let zero: [u8; 512] = [0u8; 512]
+    let base = this.cluster_to_lba(new_cluster)?
+    for sector in 0..this.sectors_per_cluster {
+        let lba: u32 = (try base.checked_add(sector)).ok().ok_or(os.fs.error.FsError.Corrupt)?
+        drive.write_sector(lba, zero)?
+    }
+    let parent: u32 = if cluster != 0 {
+        cluster
+    } else if this.is_fat32 {
+        this.root_cluster
+    } else {
+        0
+    }
+    this.write_dot_entries(drive, new_cluster, parent)?
+    if this.create_entry(drive, cluster, name, os.fs.fat.ATTR_DIRECTORY, new_cluster, 0) is .Err(err) {
+        let _ = this.free_chain(drive, new_cluster)
+        return .Err(err)
+    }
+    .Ok(new_cluster)
+}
+
+pub fn os.fs.fat.FatFs.ensure_dir_path(mut this: os.fs.fat.FatFs, drive: os.drivers.block.BlockDevice, path: str) -> Result<u32, os.fs.error.FsError> needs { hw.Hw } {
+    let cluster: u32 = 0
+    let v1 = rs.str_split_by(path, { c => c == '\\' || c == '/' })
+    for segment in v1 {
+        if segment.is_empty() {
+            continue
+        }
+        cluster = this.create_dir(drive, cluster, segment)?
+    }
+    .Ok(cluster)
+}
+
+pub fn os.fs.fat.FatFs.write_file_path(mut this: os.fs.fat.FatFs, drive: os.drivers.block.BlockDevice, path: str, data: [u8]) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    let (dir, name) = split_path(path).ok_or(os.fs.error.FsError.NotFound)?
+    let cluster = this.ensure_dir_path(drive, dir)?
+    this.write_file(drive, cluster, name, data)
+}
+
+pub fn os.fs.fat.FatFs.read_file_path_limited(this: os.fs.fat.FatFs, drive: os.drivers.block.BlockDevice, path: str, limit: u64) -> Result<Vec<u8>, os.fs.error.FsError> needs { hw.Hw } {
+    let (dir, name) = split_path(path).ok_or(os.fs.error.FsError.NotFound)?
+    let cluster = this.resolve_dir_path(drive, dir)?
+    let entry: os.fs.fat.LocatedEntry = this.locate_file(drive, cluster, name)?.ok_or(os.fs.error.FsError.NotFound)?
+    this.read_entry_limited(drive, entry.file, limit)
+}
+
+pub fn os.fs.fat.FatFs.delete_file_path(mut this: os.fs.fat.FatFs, drive: os.drivers.block.BlockDevice, path: str) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    let (dir, name) = split_path(path).ok_or(os.fs.error.FsError.NotFound)?
+    let cluster = this.resolve_dir_path(drive, dir)?
+    this.delete_file(drive, cluster, name)
+}
+
+pub fn os.fs.fat.FatFs.resolve_dir_path(this: os.fs.fat.FatFs, drive: os.drivers.block.BlockDevice, path: str) -> Result<u32, os.fs.error.FsError> needs { hw.Hw } {
+    let cluster: u32 = 0
+    let v1 = rs.str_split_by(path, { c => c == '\\' || c == '/' })
+    for segment in v1 {
+        if segment.is_empty() {
+            continue
+        }
+        let dir: os.fs.fat.FatFile = this.find_dir(drive, cluster, segment)?.ok_or(os.fs.error.FsError.DirNotFound)?
+        cluster = dir.first_cluster
+    }
+    .Ok(cluster)
+}
+
+pub fn os.fs.fat.FatFs.delete_file(mut this: os.fs.fat.FatFs, drive: os.drivers.block.BlockDevice, cluster: u32, name: str) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    this.delete_entry(drive, cluster, name, false)
+}
+
+pub fn os.fs.fat.FatFs.delete_dir(mut this: os.fs.fat.FatFs, drive: os.drivers.block.BlockDevice, cluster: u32, name: str) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    this.delete_entry(drive, cluster, name, true)
+}
+
+pub fn os.fs.fat.FatFs.delete_entry(this: os.fs.fat.FatFs, drive: os.drivers.block.BlockDevice, cluster: u32, name: str, want_dir: bool) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    let v1 = this.entries_with_slots(drive, cluster)?
+    let located: os.fs.fat.LocatedEntry = rs.find(v1, { entry => os.fs.name.name_matches(entry.file.name, name) || os.fs.name.name_matches(entry.file.short_name, name) }).ok_or(os.fs.error.FsError.NotFound)?
+    if located.file.is_dir != want_dir {
+        return .Err(if want_dir {
+            os.fs.error.FsError.NotDir
+        } else {
+            os.fs.error.FsError.IsDir
+        })
+    }
+    if want_dir {
+        if located.file.first_cluster < 2 {
+            return .Err(os.fs.error.FsError.Corrupt)
+        }
+        if !this.entries_with_slots(drive, located.file.first_cluster)?.is_empty() {
+            return .Err(os.fs.error.FsError.DirNotEmpty)
+        }
+    }
+    let sectors = this.directory_sectors(drive, cluster)?
+    let position: u64 = rs.position(sectors, { lba => lba == located.lba }).ok_or(os.fs.error.FsError.ReadError)?
+    let target = position * 16 + located.index
+    let index = target
+    let sector_pos = index / 16
+    let buf_: [u8; 512] = [0u8; 512]
+    drive.read_sector(sectors[sector_pos], mut buf_)?
+    buf_[index % 16 * 32] = os.fs.fat.DIR_DELETED_MARK
+    loop {
+        if index == 0 {
+            drive.write_sector(sectors[sector_pos], buf_)?
+            break
+        }
+        let previous = index - 1
+        let previous_pos = previous / 16
+        if previous_pos != sector_pos {
+            drive.write_sector(sectors[sector_pos], buf_)?
+            sector_pos = previous_pos
+            drive.read_sector(sectors[sector_pos], mut buf_)?
+        }
+        let slot = previous % 16
+        if buf_[slot * 32 + 11] != os.fs.fat.ATTR_LFN {
+            drive.write_sector(sectors[sector_pos], buf_)?
+            break
+        }
+        buf_[slot * 32] = os.fs.fat.DIR_DELETED_MARK
+        index = previous
+    }
+    if located.file.first_cluster >= 2 {
+        this.free_chain(drive, located.file.first_cluster)?
+    }
+    .Ok(())
+}
+
+pub fn os.fs.fat.FatFs.directory_sectors(this: os.fs.fat.FatFs, drive: os.drivers.block.BlockDevice, cluster: u32) -> Result<Vec<u32>, os.fs.error.FsError> needs { hw.Hw } {
+    let sectors: Vec<u32> = Vec.new()
+    if !this.is_fat32 && cluster == 0 {
+        let count = (this.root_entries * 32 + 511) / 512
+        for sector in 0..count {
+            let lba: u32 = (try this.root_dir_lba.checked_add(sector)).ok().ok_or(os.fs.error.FsError.Corrupt)?
+            if sectors.len() >= MAX_DIR_SECTORS {
+                return .Err(os.fs.error.FsError.BufferTooSmall)
+            }
+            sectors.push(lba)
+        }
+        return .Ok(sectors)
+    }
+    let current: u32 = if cluster == 0 {
+        this.root_cluster
+    } else {
+        cluster
+    }
+    if !this.valid_cluster(current) {
+        return .Err(os.fs.error.FsError.Corrupt)
+    }
+    let power: u32 = 1u32
+    let lam: u32 = 0u32
+    let tortoise = current
+    loop {
+        if !this.valid_cluster(current) {
+            return .Err(os.fs.error.FsError.Corrupt)
+        }
+        let base = this.cluster_to_lba(current)?
+        for sector in 0..this.sectors_per_cluster {
+            if sectors.len() >= MAX_DIR_SECTORS {
+                return .Err(os.fs.error.FsError.BufferTooSmall)
+            }
+            let lba: u32 = (try base.checked_add(sector)).ok().ok_or(os.fs.error.FsError.Corrupt)?
+            sectors.push(lba)
+        }
+        let .Some(next) = this.next_cluster(drive, current)? else {
+            break
+        }
+        if !this.valid_cluster(next) {
+            return .Err(os.fs.error.FsError.Corrupt)
+        }
+        current = next
+        lam += 1
+        if current == tortoise {
+            return .Err(os.fs.error.FsError.Corrupt)
+        }
+        if lam == power {
+            tortoise = current
+            power = power.saturating_mul(2)
+            lam = 0
+        }
+    }
+    .Ok(sectors)
+}
+
+

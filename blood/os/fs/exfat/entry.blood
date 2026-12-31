@@ -1,0 +1,80 @@
+namespace os.fs.exfat.entry
+
+pub const ENTRY_END: u8 = 0x00
+
+pub const ENTRY_BITMAP: u8 = 0x81
+
+pub const ENTRY_UPCASE: u8 = 0x82
+
+pub const ENTRY_VOLUME_LABEL: u8 = 0x83
+
+pub const ENTRY_FILE: u8 = 0x85
+
+pub const ENTRY_STREAM: u8 = 0xC0
+
+pub const ENTRY_NAME: u8 = 0xC1
+
+pub const ATTR_DIRECTORY: u16 = 0x10
+
+pub const ATTR_ARCHIVE: u16 = 0x20
+
+pub const FLAG_ALLOCATION: u8 = 0x01
+
+pub const FLAG_NO_FAT_CHAIN: u8 = 0x02
+
+priv const FALLBACK_TIMESTAMP: u32 = 40u32 << 25 | 1u32 << 21 | 1u32 << 16
+
+pub fn is_free(entry: [u8; 32]) -> bool {
+    entry[0] & 0x80 == 0
+}
+
+pub fn checksum(entries: [[u8; 32]]) -> u16 {
+    let sum: u16 = 0u16
+    for index in 0..entries.len() {
+        let entry = entries[index]
+        for offset in 0..entry.len() {
+            let byte = entry[offset]
+            if index == 0 && (offset == 2 || offset == 3) {
+                continue
+            }
+            sum = sum >> 1 | (sum & 1) << 15
+            sum = sum.wrapping_add(byte.to_u16())
+        }
+    }
+    sum
+}
+
+pub fn timestamp() -> u32 needs { hw.Hw } {
+    match os.utils.cmos.now() {
+        .Some(now) => encode(now.year, now.month, now.day, now.hour, now.minute, now.second)
+        .None => FALLBACK_TIMESTAMP
+    }
+}
+
+priv fn encode(year: u16, month: u8, day: u8, hour: u8, minute: u8, second: u8) -> u32 {
+    let year = (std.num.clamp(year, 1980, 2107) - 1980).to_u32()
+    year << 25 | (month.to_u32() & 0x0F) << 21 | (day.to_u32() & 0x1F) << 16 | (hour.to_u32() & 0x1F) << 11 | (minute.to_u32() & 0x3F) << 5 | second.to_u32() / 2 & 0x1F
+}
+
+pub fn encode_name(name: str) -> Result<Vec<u16>, os.fs.error.FsError> needs { hw.Hw } {
+    let trimmed = name.trim()
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return .Err(os.fs.error.FsError.InvalidName)
+    }
+    if trimmed.ends_with(".") || trimmed.ends_with(" ") {
+        return .Err(os.fs.error.FsError.InvalidName)
+    }
+    let units: Vec<u16> = Vec.new()
+    let v1 = rs.str_chars(trimmed)
+    for ch in v1 {
+        if ch < 0x20 || "\"*/:<>?\\|".contains(std.text.from_scalar(ch)) {
+            return .Err(os.fs.error.FsError.InvalidName)
+        }
+    }
+    rs.extend(mut units, rs.str_encode_utf16(trimmed))
+    if units.is_empty() || units.len() > 255 {
+        return .Err(os.fs.error.FsError.InvalidName)
+    }
+    .Ok(units)
+}
+

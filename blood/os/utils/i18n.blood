@@ -1,0 +1,29 @@
+namespace os.utils.i18n
+
+pub const CURRENT_LANG: hw.AtomicU8 = hw.AtomicU8 { slot: 1102 }
+
+pub fn current_lang() -> common.i18n.Lang needs { hw.Hw } {
+    if CURRENT_LANG.load() == common.i18n.Lang.Uk.tag().to_u8() {
+        common.i18n.Lang.Uk
+    } else {
+        common.i18n.Lang.En
+    }
+}
+
+pub fn set_lang(lang: common.i18n.Lang) needs { hw.Hw } {
+    CURRENT_LANG.store(lang.tag().to_u8())
+}
+
+pub fn tr(msg: common.i18n.Msg) -> str needs { hw.Hw } {
+    common.i18n.text(msg, current_lang())
+}
+
+pub fn plural(count: u32, one: common.i18n.Msg, few: common.i18n.Msg, many: common.i18n.Msg) -> str needs { hw.Hw } {
+    let msg: common.i18n.Msg = match common.i18n.plural_form(count, current_lang()) {
+        0 => one
+        1 => few
+        _ => many
+    }
+    tr(msg)
+}
+

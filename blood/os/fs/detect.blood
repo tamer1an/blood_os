@@ -1,0 +1,69 @@
+namespace os.fs.detect
+
+@derive(Copy, Eq, Show)
+pub enum FsKind {
+    Fat
+    Ntfs
+    ExFat
+    BitLocker
+    Unknown
+}
+
+pub fn FsKind.label(this: FsKind) -> str {
+    match this {
+        FsKind.Fat => "FAT"
+        FsKind.Ntfs => "NTFS"
+        FsKind.ExFat => "exFAT"
+        FsKind.BitLocker => "BitLocker"
+        FsKind.Unknown => "unknown"
+    }
+}
+
+pub fn FsKind.is_readable(this: FsKind) -> bool {
+    (this is FsKind.Fat | FsKind.Ntfs | FsKind.ExFat)
+}
+
+
+pub fn probe(drive: os.drivers.block.BlockDevice, start_lba: u32) -> FsKind needs { hw.Hw } {
+    let sector: [u8; 512] = [0u8; 512]
+    if drive.read_sector(start_lba, mut sector).is_err() {
+        return FsKind.Unknown
+    }
+    probe_sector(sector)
+}
+
+pub fn probe_sector(sector: [u8; 512]) -> FsKind {
+    if sector[510] != 0x55 || sector[511] != 0xAA {
+        return FsKind.Unknown
+    }
+    if sector[3..11] == b"-FVE-FS-" {
+        return FsKind.BitLocker
+    }
+    if sector[3..11] == b"NTFS    " {
+        return FsKind.Ntfs
+    }
+    if sector[3..11] == b"EXFAT   " {
+        return FsKind.ExFat
+    }
+    if is_fat_bpb(sector) {
+        return FsKind.Fat
+    }
+    FsKind.Unknown
+}
+
+priv fn is_fat_bpb(sector: [u8; 512]) -> bool {
+    if sector[0] != 0xEB && sector[0] != 0xE9 {
+        return false
+    }
+    let bytes_per_sector = std.bytes.load_u16_le(sector, 11)
+    if !(bytes_per_sector is 512 | 1024 | 2048 | 4096) {
+        return false
+    }
+    let sectors_per_cluster = sector[13]
+    if sectors_per_cluster == 0 || !rs.is_power_of_two_u8(sectors_per_cluster) {
+        return false
+    }
+    let reserved = std.bytes.load_u16_le(sector, 14)
+    reserved != 0 && (sector[16] is 1 | 2)
+}
+

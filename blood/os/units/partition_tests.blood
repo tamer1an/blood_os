@@ -1,0 +1,295 @@
+namespace os.units.partition
+
+priv const SECTOR: u64 = 512
+
+priv const TOTAL: u32 = 4096
+
+priv const ESP_GUID: [u8; 16] = [
+    0x28u8, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11, 0xBA, 0x4B, 0x00,
+    0xA0, 0xC9, 0x3E, 0xC9, 0x3B,
+]
+
+priv const BASIC_GUID: [u8; 16] = [
+    0xA2u8, 0x0A, 0xD0, 0xEB, 0xE5, 0xB9, 0x33, 0x44, 0x87, 0xC0, 0x68,
+    0xB6, 0xB7, 0x26, 0x99, 0xC7,
+]
+
+priv const RECOVERY_GUID: [u8; 16] = [
+    0xA4u8, 0xBB, 0x94, 0xDE, 0xD1, 0x06, 0x40, 0x4D, 0xA1, 0x6A, 0xBF,
+    0xD5, 0x01, 0x79, 0xD6, 0xAC,
+]
+
+priv const MSR_GUID: [u8; 16] = [
+    0x16u8, 0xE3, 0xC9, 0xE3, 0x5C, 0x0B, 0xB8, 0x4D, 0x81, 0x7D, 0xF9,
+    0x2D, 0xF0, 0x02, 0x15, 0xAE,
+]
+
+
+
+
+
+
+
+priv fn put_u32(mut buf_: [u8], offset: u64, value: u32) {
+    rs.copy(mut buf_[offset..offset + 4], rs.to_le_bytes_u32(value))
+}
+
+priv fn put_u64(mut buf_: [u8], offset: u64, value: u64) {
+    rs.copy(mut buf_[offset..offset + 8], rs.to_le_bytes_u64(value))
+}
+
+priv fn boot_sector(kind: os.fs.detect.FsKind) -> [u8; 512] {
+    let sector: [u8; 512] = [0u8; 512]
+    match kind {
+        os.fs.detect.FsKind.Fat => {
+            sector[0] = 0xEB
+            rs.copy(mut sector[11..13], rs.to_le_bytes_u16(512u16))
+            sector[13] = 8
+            rs.copy(mut sector[14..16], rs.to_le_bytes_u16(32u16))
+            sector[16] = 2
+        }
+        os.fs.detect.FsKind.Ntfs => rs.copy(mut sector[3..11], b"NTFS    ")
+        os.fs.detect.FsKind.ExFat => rs.copy(mut sector[3..11], b"EXFAT   ")
+        os.fs.detect.FsKind.BitLocker => rs.copy(mut sector[3..11], b"-FVE-FS-")
+        os.fs.detect.FsKind.Unknown => return sector
+    }
+    sector[510] = 0x55
+    sector[511] = 0xAA
+    sector
+}
+
+priv struct GptSpec {
+    pub start: u32
+    pub sectors: u32
+    pub guid: [u8; 16]
+    pub boot: [u8; 512]
+}
+
+priv fn build_gpt(specs: [GptSpec]) -> os.drivers.block.BlockDevice needs { hw.Hw } {
+    let disk = os.units.disk.blank(TOTAL)
+    let mbr: [u8; 512] = [0u8; 512]
+    mbr[446u64 + 4] = 0xEE
+    put_u32(mut mbr, 446u64 + 8, 1)
+    put_u32(mut mbr, 446u64 + 12, TOTAL - 1)
+    mbr[510] = 0x55
+    mbr[511] = 0xAA
+    disk.put(0, mbr)
+    let header: [u8; 512] = [0u8; 512]
+    rs.copy(mut header[0..8], b"EFI PART")
+    put_u32(mut header, 72, 2)
+    put_u32(mut header, 80, 128)
+    put_u32(mut header, 84, 128)
+    disk.put(512, header)
+    for index in 0..specs.len() {
+        let spec = specs[index]
+        let entry: [u8; 128] = [0u8; 128]
+        rs.copy(mut entry[0..16], spec.guid)
+        rs.copy(mut entry[16..32], spec.guid)
+        put_u64(mut entry, 32, spec.start.to_u64())
+        put_u64(mut entry, 40, (spec.start + spec.sectors - 1).to_u64())
+        disk.put(2 * SECTOR + index * 128, entry)
+        disk.put((spec.start).to_u64() * 512, spec.boot)
+    }
+    disk
+}
+
+priv fn windows_disk(encrypted: bool) -> os.drivers.block.BlockDevice needs { hw.Hw } {
+    let data_fs = if encrypted {
+        os.fs.detect.FsKind.BitLocker
+    } else {
+        os.fs.detect.FsKind.Ntfs
+    }
+    build_gpt([
+        GptSpec {
+        start: 64,
+        sectors: 64,
+        guid: RECOVERY_GUID,
+        boot: boot_sector(os.fs.detect.FsKind.Ntfs),
+    },
+        GptSpec {
+        start: 128,
+        sectors: 64,
+        guid: ESP_GUID,
+        boot: boot_sector(os.fs.detect.FsKind.Fat),
+    },
+        GptSpec {
+        start: 192,
+        sectors: 16,
+        guid: MSR_GUID,
+        boot: boot_sector(os.fs.detect.FsKind.Unknown),
+    },
+        GptSpec {
+        start: 256,
+        sectors: 2048,
+        guid: BASIC_GUID,
+        boot: boot_sector(data_fs),
+    },
+    ])
+}
+
+priv fn build_mbr(entries: [(u8, u32, u32, os.fs.detect.FsKind)]) -> os.drivers.block.BlockDevice needs { hw.Hw } {
+    let disk = os.units.disk.blank(TOTAL)
+    let mbr: [u8; 512] = [0u8; 512]
+    for slot in 0..entries.len() {
+        let (kind, start, sectors, fs) = entries[slot]
+        let offset = 446 + slot * 16
+        mbr[offset + 4] = kind
+        put_u32(mut mbr, offset + 8, start)
+        put_u32(mut mbr, offset + 12, sectors)
+        disk.put((start).to_u64() * 512, boot_sector(fs))
+    }
+    mbr[510] = 0x55
+    mbr[511] = 0xAA
+    disk.put(0, mbr)
+    disk
+}
+
+priv fn find(parts: [os.fs.partition.PartitionInfo], number: u32) -> os.fs.partition.PartitionInfo {
+    rs.unwrap(rs.find(parts, { part => part.number == number }))
+}
+
+test "scans gpt partitions honestly" {
+    provide { hw.Hw } {
+        let disk = windows_disk(true)
+        let parts = os.fs.partition.scan_partitions(disk)
+        assert parts.len() == 4
+        let recovery = find(parts, 1)
+        assert recovery.kind == os.fs.partition.PartitionKind.Recovery
+        assert recovery.fs == os.fs.detect.FsKind.Ntfs
+        let esp = find(parts, 2)
+        assert esp.kind == os.fs.partition.PartitionKind.Esp
+        assert esp.fs == os.fs.detect.FsKind.Fat
+        let msr = find(parts, 3)
+        assert msr.kind == os.fs.partition.PartitionKind.Msr
+        assert msr.fs == os.fs.detect.FsKind.Unknown
+        assert msr.is_system()
+        let data = find(parts, 4)
+        assert data.kind == os.fs.partition.PartitionKind.BasicData
+        assert data.fs == os.fs.detect.FsKind.BitLocker
+        assert !data.is_readable()
+        assert data.size_mb() == 1
+    }
+}
+
+test "default picks readable data only" {
+    provide { hw.Hw } {
+        let parts = os.fs.partition.scan_partitions(windows_disk(false))
+        let chosen = rs.unwrap(os.fs.partition.choose_default(parts))
+        assert chosen.number == 4
+        assert chosen.fs == os.fs.detect.FsKind.Ntfs
+    }
+}
+
+test "default skips encrypted and system partitions" {
+    provide { hw.Hw } {
+        let parts = os.fs.partition.scan_partitions(windows_disk(true))
+        assert os.fs.partition.choose_default(parts).is_none()
+    }
+}
+
+test "default prefers ntfs over fat data" {
+    provide { hw.Hw } {
+        let disk = build_gpt([
+            GptSpec {
+            start: 64,
+            sectors: 64,
+            guid: BASIC_GUID,
+            boot: boot_sector(os.fs.detect.FsKind.Fat),
+        },
+            GptSpec {
+            start: 128,
+            sectors: 64,
+            guid: BASIC_GUID,
+            boot: boot_sector(os.fs.detect.FsKind.Ntfs),
+        },
+        ])
+        let parts = os.fs.partition.scan_partitions(disk)
+        assert os.fs.partition.choose_default(parts).map({ move part => part.number }) == .Some(2)
+    }
+}
+
+test "rejects out of device gpt and mbr entries" {
+    provide { hw.Hw } {
+        let disk = build_gpt([])
+        disk.put(SECTOR + 72, rs.to_le_bytes_u32(0xFFFF_FFF0u32))
+        assert os.fs.partition.gpt_entries(disk).is_err()
+        let disk = build_gpt([
+            GptSpec {
+            start: 4000,
+            sectors: 1000,
+            guid: BASIC_GUID,
+            boot: boot_sector(os.fs.detect.FsKind.Fat),
+        },
+        ])
+        assert os.fs.partition.scan_partitions(disk).is_empty()
+        let disk = os.units.disk.blank(TOTAL)
+        let mbr: [u8; 512] = [0u8; 512]
+        mbr[446u64 + 4] = 0x0C
+        put_u32(mut mbr, 446u64 + 8, 4000)
+        put_u32(mut mbr, 446u64 + 12, 1000)
+        mbr[510] = 0x55
+        mbr[511] = 0xAA
+        disk.put(0, mbr)
+        assert os.fs.partition.scan_partitions(disk).is_empty()
+    }
+}
+
+test "maps mbr types and superfloppy" {
+    provide { hw.Hw } {
+        let disk = build_mbr([
+            (0x27, 64, 64, os.fs.detect.FsKind.Ntfs),
+            (0x0C, 128, 64, os.fs.detect.FsKind.Fat),
+        ])
+        let parts = os.fs.partition.scan_partitions(disk)
+        assert parts.len() == 2
+        assert find(parts, 1).kind == os.fs.partition.PartitionKind.Recovery
+        assert find(parts, 2).kind == os.fs.partition.PartitionKind.Fat
+        assert os.fs.partition.choose_default(parts).map({ move part => part.number }) == .Some(2)
+        let superfloppy = os.units.disk.blank(TOTAL)
+        superfloppy.put(0, boot_sector(os.fs.detect.FsKind.Fat))
+        let parts = os.fs.partition.scan_partitions(superfloppy)
+        assert parts.len() == 1
+        assert parts[0].number == 0
+        assert parts[0].kind == os.fs.partition.PartitionKind.Fat
+        assert os.fs.partition.choose_default(parts).map({ move part => part.number }) == .Some(0)
+    }
+}
+
+
+priv fn roll(mut seed: u64) -> u64 {
+    seed ^= seed << 13u32
+    seed ^= seed >> 7u32
+    seed ^= seed << 17u32
+    seed
+}
+
+/// Overwrites a few bytes, biased to values that sit on a boundary.
+priv fn corrupt(disk: os.drivers.block.BlockDevice, areas: [(u64, u64)], mut seed: u64) needs { hw.Hw } {
+    let edges: [u8; 8] = [0x00, 0x01, 0x7F, 0x80, 0xFE, 0xFF, 0x20, 0x10]
+    for _ in 0..1 + roll(mut seed) % 6 {
+        let (start, len) = areas[roll(mut seed) % areas.len()]
+        let run = 1 + roll(mut seed) % 4
+        let value: u8 = if roll(mut seed) % 2 == 0 { edges[roll(mut seed) % 8] } else { roll(mut seed).to_u8() }
+        for i in 0..run {
+            disk.put(start + (roll(mut seed) % (len - run)) / run * run + i, [value])
+        }
+    }
+}
+
+test "corrupted partition tables never trap" {
+    provide { hw.Hw } {
+        let seed: u64 = 0x94D0_49BB_1331_11EB
+        let mounted: u64 = 0
+        for round in 0..300 {
+            let disk = windows_disk(round % 2 == 0)
+            corrupt(disk, [(440, 72), (512, 96), (1024, 1024), (1024, 256)], mut seed)
+            let parts = os.fs.partition.scan_partitions(disk)
+            if !parts.is_empty() {
+                mounted += 1
+            }
+            let _ = os.fs.partition.choose_default(parts)
+            let _ = os.fs.partition.gpt_entries(disk)
+        }
+        assert mounted > 300 / 4
+    }
+}

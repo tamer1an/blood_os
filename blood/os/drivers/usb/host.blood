@@ -1,0 +1,38 @@
+namespace os.drivers.usb.host
+
+pub const INTERRUPT_DRAIN_LIMIT: u64 = 16
+
+@derive(Copy, Eq)
+pub struct PortLocation {
+    pub root_port: u8
+    pub path: os.drivers.usb.device.RoutePath
+}
+
+pub fn PortLocation.root(root_port: u8) -> PortLocation {
+    PortLocation { root_port, path: os.drivers.usb.device.RoutePath.EMPTY }
+}
+
+pub fn PortLocation.child(this: PortLocation, port: u8) -> PortLocation {
+    PortLocation { root_port: this.root_port, path: this.path.child(port) }
+}
+
+pub fn PortLocation.is_root(this: PortLocation) -> bool {
+    this.path.is_empty()
+}
+
+pub fn PortLocation.label(this: PortLocation) -> str {
+    let text: str = "port ${this.root_port}"
+    let v1 = this.path.segments()
+    for port in v1 {
+        text.push_scalar('.')
+        text.push("${port}")
+    }
+    text
+}
+
+
+pub enum PortEvent {
+    Attached { location: PortLocation }
+    Removed { location: PortLocation }
+}
+

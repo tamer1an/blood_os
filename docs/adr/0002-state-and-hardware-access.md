@@ -15,7 +15,8 @@ cells are private to its standard library, and its trait methods may not perform
 - **State** lives in numbered kernel slots. Atomics are slots. Everything else is `hw.Lock<T>`: the
   slot holds a `std.hot` handle, so each access checks the type and is exclusive. A constant names each lock, and
   `os.statics.init` gives every one its first value.
-- **Interrupts stay off while a lock is held.** A handler that needs a lock its own CPU holds would never return.
+- **Locks leave interrupts alone**, as in the Rust kernel: storage locks are held for whole transfers. State that an
+  interrupt handler also uses is taken inside `hw.quiet`, which switches interrupts off.
 - **Devices, filesystems and USB hosts are enums** with one dispatching function per operation. Closures
   may perform effects, so callbacks stay closures.
 - **Tests** link `blood/hw/host/fake.c`, where slots and memory are real and ports do nothing. Kernel code

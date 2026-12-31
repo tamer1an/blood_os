@@ -1,0 +1,100 @@
+namespace os.utils.serial
+
+priv const COM1: u16 = 0x3F8
+
+priv const IER: u16 = COM1 + 1
+
+priv const FCR: u16 = COM1 + 2
+
+priv const LCR: u16 = COM1 + 3
+
+priv const MCR: u16 = COM1 + 4
+
+priv const LSR: u16 = COM1 + 5
+
+priv const SCR: u16 = COM1 + 7
+
+priv const THR_EMPTY: u8 = 0x20
+
+priv const MAX_SPINS: u32 = 100_000
+
+pub const PRESENT: hw.AtomicBool = hw.AtomicBool { slot: 1107 }
+
+pub const INITIALIZED: hw.AtomicBool = hw.AtomicBool { slot: 1108 }
+
+priv fn scr_echoes(test_: u8) -> bool needs { hw.Hw } {
+    {
+        hw.Hw.outb(SCR, test_)
+        if hw.Hw.inb(SCR) != test_ {
+            return false
+        }
+        hw.Hw.outb(SCR, ~test_)
+        hw.Hw.inb(SCR) == ~test_
+    }
+}
+
+priv fn ier_echoes() -> bool needs { hw.Hw } {
+    {
+        hw.Hw.outb(IER, 0x0F)
+        let ok = hw.Hw.inb(IER) == 0x0F
+        hw.Hw.outb(IER, 0x00)
+        ok
+    }
+}
+
+priv fn probe() -> bool needs { hw.Hw } {
+    {
+        hw.Hw.outb(IER, 0x00)
+        hw.Hw.outb(LCR, 0x80)
+        hw.Hw.outb(COM1, 0x01)
+        hw.Hw.outb(IER, 0x00)
+        hw.Hw.outb(LCR, 0x03)
+    }
+    if !scr_echoes(0x55) || !scr_echoes(0xAA) || !ier_echoes() {
+        os.utils.bootlog.log("SERIAL: no usable COM1, diagnostics go to disk only\n")
+        return false
+    }
+    {
+        hw.Hw.outb(FCR, 0xC7)
+        hw.Hw.outb(MCR, 0x0B)
+    }
+    true
+}
+
+pub fn init() needs { hw.Hw } {
+    if INITIALIZED.swap(true) {
+        return
+    }
+    PRESENT.store(probe())
+}
+
+pub fn is_present() -> bool needs { hw.Hw } {
+    PRESENT.load()
+}
+
+pub fn write_str(text: str) needs { hw.Hw } {
+    if !INITIALIZED.load() {
+        init()
+    }
+    if !is_present() {
+        return
+    }
+    let bytes: [u8] = text
+    for byte in bytes {
+        write_byte(byte)
+        if byte == '\n' {
+            write_byte('\r')
+        }
+    }
+}
+
+priv fn write_byte(byte: u8) needs { hw.Hw } {
+    let spins: u32 = 0u32
+    {
+        while hw.Hw.inb(LSR) & THR_EMPTY == 0 && spins < MAX_SPINS {
+            spins += 1
+        }
+        hw.Hw.outb(COM1, byte)
+    }
+}
+

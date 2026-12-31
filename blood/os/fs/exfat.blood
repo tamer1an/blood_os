@@ -1,0 +1,138 @@
+namespace os.fs.exfat
+
+pub const ROOT_NODE: u64 = 0
+
+priv const MAX_NODES: u64 = 4096
+
+pub struct Node {
+    pub parent: Option<(os.fs.exfat.stream.Stream, os.fs.exfat.dir.EntryPos)>
+    pub stream: os.fs.exfat.stream.Stream
+    pub is_dir: bool
+}
+
+pub struct ExFat {
+    pub layout: os.fs.exfat.layout.Layout
+    pub bitmap: os.fs.exfat.bitmap.Bitmap
+    pub upcase: os.fs.exfat.upcase.UpCase
+    pub root: os.fs.exfat.stream.Stream
+    pub nodes: Vec<Node>
+}
+
+pub fn volume_label_at(drive: os.drivers.block.BlockDevice, part_start: u32) -> Option<str> needs { hw.Hw } {
+    let sector: [u8; 512] = [0u8; 512]
+    drive.read_sector(part_start, mut sector).ok()?
+    let boot: os.fs.exfat.boot.Boot = os.fs.exfat.boot.parse(sector).ok()?
+    let layout: os.fs.exfat.layout.Layout = os.fs.exfat.layout.Layout.new(part_start, boot).ok()?
+    let root = os.fs.exfat.dir.root_stream(boot.root_cluster)
+    rs.flatten(os.fs.exfat.dir.volume_label(drive, layout, root).ok())
+}
+
+pub fn ExFat.open_at(drive: os.drivers.block.BlockDevice, part_start: u32, part_total: u32) -> Result<ExFat, os.fs.error.FsError> needs { hw.Hw } {
+    let sector: [u8; 512] = [0u8; 512]
+    drive.read_sector(part_start, mut sector)?
+    let boot = os.fs.exfat.boot.parse(sector)?
+    let layout = os.fs.exfat.layout.Layout.new(part_start, boot)?
+    let available = drive.sectors().saturating_sub(part_start)
+    let limit: u32 = if part_total == 0 {
+        available
+    } else {
+        std.num.min(part_total, available)
+    }
+    let volume_end: u32 = (try layout.cluster_heap_lba.checked_sub(part_start)).ok().and_then({ move base => (try base.checked_add((try layout.cluster_count.checked_mul(layout.sectors_per_cluster)).ok()?)).ok() }).ok_or(os.fs.error.FsError.Corrupt)?
+    if limit == 0 || volume_end > limit {
+        return .Err(os.fs.error.FsError.Corrupt)
+    }
+    let root = os.fs.exfat.dir.root_stream(boot.root_cluster)
+    let active: u8 = if boot.number_of_fats == 2 {
+        (boot.volume_flags & 1).to_u8()
+    } else {
+        0
+    }
+    let .Some(bitmap_attr) = os.fs.exfat.dir.find_root_attr(drive, layout, root, os.fs.exfat.entry.ENTRY_BITMAP, .Some(active))? else {
+        return .Err(os.fs.error.FsError.Corrupt)
+    }
+    let required = (boot.cluster_count.to_u64() + 7) / 8
+    if bitmap_attr.data_len < required || bitmap_attr.data_len > layout.capacity_bytes() {
+        return .Err(os.fs.error.FsError.Corrupt)
+    }
+    let bitmap = os.fs.exfat.bitmap.Bitmap.new(bitmap_attr.first_cluster, bitmap_attr.data_len)?
+    let upcase: os.fs.exfat.upcase.UpCase = match os.fs.exfat.dir.find_root_attr(drive, layout, root, os.fs.exfat.entry.ENTRY_UPCASE, .None)? {
+        .Some(attr) => os.fs.exfat.upcase.UpCase.load(drive, layout, attr.first_cluster, attr.data_len)?
+        .None => os.fs.exfat.upcase.UpCase.fallback()
+    }
+    let nodes: Vec<Node> = [Node { parent: .None, stream: root, is_dir: true }]
+    os.utils.bootlog.log("exFAT: mounted at LBA ${part_start}, cluster ${boot.cluster_size}, root ${boot.root_cluster}, clusters ${boot.cluster_count}, bitmap ${bitmap_attr.data_len}, upcase ${upcase.len()}\n")
+    .Ok(ExFat { layout: layout.clone(), bitmap, upcase, root, nodes })
+}
+
+pub fn ExFat.node(this: ExFat, node: u64) -> Result<Node, os.fs.error.FsError> {
+    rs.at(this.nodes, node).ok_or(os.fs.error.FsError.NotFound)
+}
+
+/// Node of the entry at `pos`; node 0 is the root and has no entry.
+priv fn node_at(nodes: [Node], pos: os.fs.exfat.dir.EntryPos) -> Option<u64> {
+    for i in 1..nodes.len() {
+        if nodes[i].parent is .Some((_, slot)) && slot.key() == pos.key() {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn ExFat.add_node(
+    mut this: ExFat,
+    parent: Option<(os.fs.exfat.stream.Stream, os.fs.exfat.dir.EntryPos)>,
+    stream: os.fs.exfat.stream.Stream,
+    is_dir: bool,
+) -> Result<u64, os.fs.error.FsError> {
+    if parent is .Some((_, pos)) {
+        if node_at(this.nodes, pos) is .Some(index) {
+            this.nodes[index].stream = stream
+            this.nodes[index].is_dir = is_dir
+            return .Ok(index)
+        }
+    }
+    if this.nodes.len() >= MAX_NODES {
+        return .Err(.NoSpace)
+    }
+    this.nodes.push(Node { parent, stream, is_dir })
+    .Ok(this.nodes.len() - 1)
+}
+
+pub fn ExFat.forget_node(mut this: ExFat, pos: os.fs.exfat.dir.EntryPos) {
+    if node_at(this.nodes, pos) is .Some(index) {
+        this.nodes[index].parent = .None
+    }
+}
+
+pub fn ExFat.set_node_stream(mut this: ExFat, node: u64, stream: os.fs.exfat.stream.Stream) {
+    if node < this.nodes.len() {
+        this.nodes[node].stream = stream
+    }
+}
+
+pub fn ExFat.update_node_at(mut this: ExFat, pos: os.fs.exfat.dir.EntryPos, stream: os.fs.exfat.stream.Stream) {
+    if node_at(this.nodes, pos) is .Some(index) {
+        this.nodes[index].stream = stream
+    }
+}
+
+pub fn ExFat.refresh_dir_entry(
+    this: ExFat,
+    drive: os.drivers.block.BlockDevice,
+    dir_node: u64,
+    stream: os.fs.exfat.stream.Stream,
+) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    let node = this.node(dir_node)?
+    let .Some((parent, pos)) = node.parent else {
+        return .Ok(())
+    }
+    let .Some(set) = os.fs.exfat.dir.read_set_at(drive, this.layout, parent, pos)? else {
+        return .Err(os.fs.error.FsError.Corrupt)
+    }
+    let raw = set.raw
+    os.fs.exfat.dir.refresh_stream(mut raw, stream)
+    os.fs.exfat.dir.write_set(drive, set.slots, raw)
+}
+
+

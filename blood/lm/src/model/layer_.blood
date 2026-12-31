@@ -13,7 +13,7 @@ pub fn Matrix.full(weights: lm.tensor.Weights, name: str, rows: u64, columns: u6
 
 pub fn Matrix.range(weights: lm.tensor.Weights, name: str, start_row: u64, rows: u64, total_rows: u64, columns: u64) -> Result<Matrix, lm.model.error.ModelError> {
     let _ = weight(weights, name, total_rows, columns)?
-    if (rs.none_or((try start_row.checked_add(rows)).ok(), { move end => end > total_rows })) {
+    if (rs.none_or((try start_row.checked_add(rows)).ok(), { end => end > total_rows })) {
         return .Err(lm.model.error.ModelError.Shape(name.clone()))
     }
     .Ok(Matrix { name: name.clone(), start_row, rows })

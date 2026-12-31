@@ -1,0 +1,354 @@
+namespace os.fs.exfat.writer
+
+priv const STREAM_BATCH_BYTES: u64 = 8u64 * 1024 * 1024
+
+priv const PUBLISH_BYTES: u64 = 8u64 * 1024 * 1024
+
+priv const FREE_CHUNK: u32 = 4096
+
+pub enum Tail {
+    Range { first: u32, count: u32 }
+    Clusters(Vec<u32>)
+}
+
+pub enum Chain {
+    Contiguous { first: u32, len: u32 }
+    Fragmented { clusters: Vec<u32> }
+}
+
+pub fn Chain.empty() -> Chain {
+    Chain.Contiguous { first: 0, len: 0 }
+}
+
+pub fn Chain.len(this: Chain) -> u32 {
+    match this {
+        Chain.Contiguous { len, .. } => len
+        Chain.Fragmented { clusters } => clusters.len().to_u32()
+    }
+}
+
+pub fn Chain.first(this: Chain) -> u32 {
+    match this {
+        Chain.Contiguous { first, len } => {
+            if len == 0 {
+                0
+            } else {
+                first
+            }
+        }
+        Chain.Fragmented { clusters } => rs.first(clusters).unwrap_or(0)
+    }
+}
+
+pub fn Chain.get(this: Chain, index: u32) -> Option<u32> {
+    match this {
+        Chain.Contiguous { first, len } => {
+            if index < len {
+                (try first.checked_add(index)).ok()
+            } else {
+                .None
+            }
+        }
+        Chain.Fragmented { clusters } => rs.at(clusters, index.to_u64())
+    }
+}
+
+pub fn Chain.contiguous(this: Chain) -> bool {
+    (this is Chain.Contiguous { .. })
+}
+
+pub fn Chain.push(mut this: Chain, batch: [u32]) -> bool needs { hw.Hw } {
+    if batch.is_empty() {
+        return this.contiguous()
+    }
+    let kept = false
+    this = match move this {
+        .Contiguous { first, len } => {
+            let joins = len == 0 || batch[0] == first.saturating_add(len)
+            let runs = true
+            for i in 1..batch.len() {
+                runs = runs && batch[i - 1] != std.u32.MAX && batch[i - 1] + 1 == batch[i]
+            }
+            let first = if len == 0 { batch[0] } else { first }
+            if joins && runs {
+                kept = true
+                .Contiguous { first, len: len + batch.len().to_u32() }
+            } else {
+                let clusters: Vec<u32> = Vec.with_capacity(len.to_u64() + batch.len())
+                for index in 0..len {
+                    clusters.push(first.saturating_add(index))
+                }
+                rs.extend(mut clusters, batch)
+                .Fragmented { clusters }
+            }
+        }
+        .Fragmented { clusters } => {
+            rs.extend(mut clusters, batch)
+            .Fragmented { clusters }
+        }
+    }
+    kept
+}
+
+pub fn Chain.take_tail(mut this: Chain, needed: u32) -> Option<Tail> {
+    let tail: Option<Tail> = .None
+    this = match move this {
+        .Contiguous { first, len } => {
+            if len > needed {
+                tail = .Some(.Range { first: first.saturating_add(needed), count: len - needed })
+            }
+            .Contiguous { first, len: std.num.min(len, needed) }
+        }
+        .Fragmented { clusters } => {
+            if clusters.len() > needed.to_u64() {
+                tail = .Some(.Clusters(rs.split_off(mut clusters, needed.to_u64())))
+            }
+            .Fragmented { clusters }
+        }
+    }
+    tail
+}
+
+pub struct ExFatWriter {
+    pub layout: os.fs.exfat.layout.Layout
+    pub bitmap: os.fs.exfat.bitmap.Bitmap
+    pub slots: Vec<os.fs.exfat.dir.EntryPos>
+    pub raw: Vec<[u8; 32]>
+    pub chain: Chain
+    pub linked: u32
+    pub size: u64
+    pub reported: u64
+    pub finished: bool
+}
+
+pub fn ExFatWriter.create(mut fs: os.fs.exfat.ExFat, drive: os.drivers.block.BlockDevice, dir_node: u64, name: str) -> Result<ExFatWriter, os.fs.error.FsError> needs { hw.Hw } {
+    let node = fs.node(dir_node)?
+    if !node.is_dir {
+        return .Err(os.fs.error.FsError.DirNotFound)
+    }
+    let name = name.trim()
+    let units = os.fs.exfat.entry.encode_name(name)?
+    let hash = fs.upcase.name_hash(units)
+    let existing = os.fs.exfat.dir.find_set(drive, fs.layout, fs.upcase, node.stream, name)?
+    if (existing is .Some(set) && set.is_dir()) {
+        return .Err(os.fs.error.FsError.Exists)
+    }
+    let (slots, raw, chain, linked) = match existing {
+        .Some(set) => {
+            let (chain, linked) = existing_chain(fs, drive, set)?
+            (set.slots, set.raw, chain, linked)
+        }
+        .None => {
+            let empty = os.fs.exfat.stream.Stream { first_cluster: 0, data_len: 0, valid_len: 0, no_fat_chain: false }
+            let entries = os.fs.exfat.dir.build_set(units, hash, os.fs.exfat.entry.ATTR_ARCHIVE, empty)
+            let (slots, _) = os.fs.exfat.write.insert_set(mut fs, drive, dir_node, node.stream, entries)?
+            (slots, entries, Chain.empty(), 0u32)
+        }
+    }
+    .Ok(ExFatWriter {
+        layout: fs.layout.clone(),
+        bitmap: fs.bitmap,
+        slots,
+        raw,
+        chain,
+        linked,
+        size: 0,
+        reported: 0,
+        finished: false,
+    })
+}
+
+pub fn ExFatWriter.extend(mut this: ExFatWriter, drive: os.drivers.block.BlockDevice, needed: u32) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    let cluster_bytes = os.fs.exfat.clusters.cluster_size(this.layout)
+    while this.chain.len() < needed {
+        let remaining = needed - this.chain.len()
+        let batch = std.num.min(std.num.max((STREAM_BATCH_BYTES / cluster_bytes).to_u32(), 1), remaining)
+        let hint: u32 = match this.chain.get(this.chain.len().wrapping_sub(1)) {
+            .Some(last) => last.saturating_add(1)
+            .None => 2
+        }
+        let .Some(more) = this.bitmap.allocate(drive, this.layout, batch, hint)? else {
+            return .Err(os.fs.error.FsError.NoSpace)
+        }
+        let before = this.chain.len()
+        if this.chain.push(more) {
+            continue
+        }
+        let from_: u32 = if this.linked == 0 {
+            0
+        } else {
+            before.saturating_sub(1)
+        }
+        this.link(drive, from_)?
+        this.linked = this.chain.len()
+    }
+    .Ok(())
+}
+
+pub fn ExFatWriter.link(this: ExFatWriter, drive: os.drivers.block.BlockDevice, from_: u32) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    let len = this.chain.len()
+    if len == 0 {
+        return .Ok(())
+    }
+    for index in std.num.min(from_, len - 1)..len - 1 {
+        let current: u32 = this.chain.get(index).ok_or(os.fs.error.FsError.Corrupt)?
+        let next: u32 = this.chain.get(index + 1).ok_or(os.fs.error.FsError.Corrupt)?
+        os.fs.exfat.fat.write(drive, this.layout, current, next)?
+    }
+    let last: u32 = this.chain.get(len - 1).ok_or(os.fs.error.FsError.Corrupt)?
+    os.fs.exfat.fat.write(drive, this.layout, last, os.fs.exfat.fat.FAT_EOC)
+}
+
+pub fn ExFatWriter.publish(mut this: ExFatWriter, drive: os.drivers.block.BlockDevice) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    let stream = os.fs.exfat.stream.Stream {
+        first_cluster: this.chain.first(),
+        data_len: this.size,
+        valid_len: this.size,
+        no_fat_chain: this.chain.contiguous(),
+    }
+    os.fs.exfat.dir.refresh_stream(mut this.raw, stream)
+    os.fs.exfat.dir.write_set(drive, this.slots, this.raw)
+}
+
+pub fn ExFatWriter.free_range(this: ExFatWriter, drive: os.drivers.block.BlockDevice, first: u32, count: u32) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    let buffer: Vec<u32> = Vec.with_capacity(FREE_CHUNK.to_u64())
+    let start = first
+    let left = count
+    while left > 0 {
+        let take = std.num.min(left, FREE_CHUNK)
+        buffer.clear()
+        for cluster in start..start + take {
+                buffer.push(cluster)
+            }
+        this.bitmap.free_many(drive, this.layout, buffer)?
+        start += take
+        left -= take
+    }
+    .Ok(())
+}
+
+
+pub fn ExFatWriter.write(mut this: ExFatWriter, drive: os.drivers.block.BlockDevice, buf_: [u8]) -> Result<u64, os.fs.error.FsError> needs { hw.Hw } {
+    if this.finished {
+        return .Err(os.fs.error.FsError.WriteError)
+    }
+    if buf_.is_empty() {
+        return .Ok(0)
+    }
+    let cluster_bytes = os.fs.exfat.clusters.cluster_size(this.layout)
+    let end: u64 = (try this.size.checked_add(buf_.len())).ok().ok_or(os.fs.error.FsError.NoSpace)?
+    let needed = rs.div_ceil_u64(end, cluster_bytes)
+    if needed > this.layout.cluster_count.to_u64() || needed > os.fs.exfat.clusters.MAX_STREAM_CLUSTERS {
+        return .Err(os.fs.error.FsError.NoSpace)
+    }
+    this.extend(drive, needed.to_u32())?
+    let done: u64 = 0u64
+    while done < buf_.len() {
+        let index = (this.size / cluster_bytes).to_u32()
+        let cluster: u32 = this.chain.get(index).ok_or(os.fs.error.FsError.NoSpace)?
+        let in_cluster = this.size % cluster_bytes
+        let lba = this.layout.cluster_lba(cluster)
+        let remaining = buf_.len() - done
+        if in_cluster == 0 && remaining >= cluster_bytes {
+            let run: u32 = 1u32
+            while this.chain.get(index + run) is .Some(next) {
+                if next != cluster.saturating_add(run) || (run.to_u64() + 1) * cluster_bytes > remaining {
+                    break
+                }
+                run += 1
+            }
+            let bytes = run.to_u64() * cluster_bytes
+            drive.write_sectors(lba, (bytes / 512).to_u32(), buf_[done..done + bytes])?
+            done += bytes
+            this.size += bytes
+            continue
+        }
+        let sector = (in_cluster / 512).to_u32()
+        let offset = in_cluster % 512
+        let space = std.num.min((cluster_bytes - in_cluster), remaining)
+        if offset == 0 && space >= 512 {
+            let sectors = (space / 512).to_u32()
+            let bytes = sectors.to_u64() * 512
+            drive.write_sectors(lba + sector, sectors, buf_[done..done + bytes])?
+            done += bytes
+            this.size += bytes
+        } else {
+            let data: [u8; 512] = [0u8; 512]
+            drive.read_sector(lba + sector, mut data)?
+            let count = std.num.min(space, 512 - offset)
+            rs.copy(mut data[offset..offset + count], buf_[done..done + count])
+            drive.write_sector(lba + sector, data)?
+            done += count
+            this.size += count
+        }
+    }
+    if this.size.saturating_sub(this.reported) >= PUBLISH_BYTES {
+        this.publish(drive)?
+        this.reported = this.size
+    }
+    .Ok(buf_.len())
+}
+
+pub fn ExFatWriter.reserve(mut this: ExFatWriter, drive: os.drivers.block.BlockDevice, size: u64) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    if this.finished {
+        return .Err(os.fs.error.FsError.WriteError)
+    }
+    let needed = rs.div_ceil_u64(size, os.fs.exfat.clusters.cluster_size(this.layout))
+    if needed > this.layout.cluster_count.to_u64() || needed > os.fs.exfat.clusters.MAX_STREAM_CLUSTERS {
+        return .Err(os.fs.error.FsError.NoSpace)
+    }
+    this.extend(drive, needed.to_u32())?
+    this.publish(drive)?
+    this.reported = this.size
+    .Ok(())
+}
+
+pub fn ExFatWriter.finish(mut this: ExFatWriter, drive: os.drivers.block.BlockDevice) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    if this.finished {
+        return .Ok(())
+    }
+    this.finished = true
+    let needed = rs.div_ceil_u64(this.size, os.fs.exfat.clusters.cluster_size(this.layout)).to_u32()
+    if this.chain.len() > needed {
+        let last = this.chain.get(needed.wrapping_sub(1))
+        let tail = this.chain.take_tail(needed)
+        if !this.chain.contiguous() {
+            if last is .Some(cluster) {
+                os.fs.exfat.fat.write(drive, this.layout, cluster, os.fs.exfat.fat.FAT_EOC)?
+            }
+        }
+        match tail {
+            .Some(Tail.Range { first, count }) => this.free_range(drive, first, count)?
+            .Some(Tail.Clusters(clusters)) => {
+                this.bitmap.free_many(drive, this.layout, clusters)?
+            }
+            .None => {}
+        }
+    }
+    this.publish(drive)?
+    drive.sync()
+    .Ok(())
+}
+
+priv fn existing_chain(fs: os.fs.exfat.ExFat, drive: os.drivers.block.BlockDevice, set: os.fs.exfat.dir.EntrySet) -> Result<(Chain, u32), os.fs.error.FsError> needs { hw.Hw } {
+    if set.data_len == 0 || set.first_cluster < 2 {
+        return .Ok((Chain.empty(), 0))
+    }
+    let count = rs.div_ceil_u64(set.data_len, os.fs.exfat.clusters.cluster_size(fs.layout))
+    if count == 0 || count > fs.layout.cluster_count.to_u64() || count > os.fs.exfat.clusters.MAX_STREAM_CLUSTERS {
+        return .Err(os.fs.error.FsError.Corrupt)
+    }
+    let count = count.to_u32()
+    if set.no_fat_chain {
+        if set.first_cluster.to_u64() + count.to_u64() - 1 > fs.layout.last_cluster().to_u64() {
+            return .Err(os.fs.error.FsError.Corrupt)
+        }
+        return .Ok((Chain.Contiguous { first: set.first_cluster, len: count }, 0))
+    }
+    let clusters = os.fs.exfat.fat.collect_chain(drive, fs.layout, set.first_cluster, count.to_u64())?
+    if clusters.len().to_u32() != count {
+        return .Err(os.fs.error.FsError.Corrupt)
+    }
+    .Ok((Chain.Fragmented { clusters }, count))
+}
+

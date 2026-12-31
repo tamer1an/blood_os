@@ -1,0 +1,67 @@
+namespace os.fs.error
+
+@derive(Copy, Eq, Show)
+pub enum FsError {
+    NoDrive
+    NoMount
+    NoBootVolume
+    DriveNotFound
+    DriveOffline
+    NotFound
+    DirNotFound
+    BadSignature
+    NotFat
+    SectorSize
+    ReadError
+    WriteError
+    ReadOnly
+    ReadOnlyFs
+    UnsupportedFs
+    Encrypted
+    PartitionNotFound
+    UnsupportedFeature
+    Corrupt
+    InvalidName
+    IsDir
+    NotDir
+    DirNotEmpty
+    Busy
+    Timeout
+    BufferTooSmall
+    NoSpace
+    Exists
+}
+
+pub fn err_text(err: FsError) -> str needs { hw.Hw } {
+    match err {
+        FsError.NoDrive => os.utils.i18n.tr(common.i18n.Msg.ErrNoDrive)
+        FsError.NoMount => os.utils.i18n.tr(common.i18n.Msg.ErrNoMount)
+        FsError.NoBootVolume => os.utils.i18n.tr(common.i18n.Msg.ErrNoBootVolume)
+        FsError.DriveNotFound => os.utils.i18n.tr(common.i18n.Msg.ErrDriveNotFound)
+        FsError.DriveOffline => os.utils.i18n.tr(common.i18n.Msg.ErrDriveOffline)
+        FsError.NotFound => os.utils.i18n.tr(common.i18n.Msg.ErrNotFound)
+        FsError.DirNotFound => os.utils.i18n.tr(common.i18n.Msg.ErrDirNotFound)
+        FsError.BadSignature => os.utils.i18n.tr(common.i18n.Msg.ErrBadSignature)
+        FsError.NotFat => os.utils.i18n.tr(common.i18n.Msg.ErrNotFat)
+        FsError.SectorSize => os.utils.i18n.tr(common.i18n.Msg.ErrSectorSize)
+        FsError.ReadError => os.utils.i18n.tr(common.i18n.Msg.ErrRead)
+        FsError.WriteError => os.utils.i18n.tr(common.i18n.Msg.ErrWrite)
+        FsError.ReadOnly => os.utils.i18n.tr(common.i18n.Msg.ErrReadOnly)
+        FsError.ReadOnlyFs => os.utils.i18n.tr(common.i18n.Msg.ErrReadOnlyFs)
+        FsError.UnsupportedFs => os.utils.i18n.tr(common.i18n.Msg.ErrUnsupportedFs)
+        FsError.Encrypted => os.utils.i18n.tr(common.i18n.Msg.ErrEncrypted)
+        FsError.PartitionNotFound => os.utils.i18n.tr(common.i18n.Msg.ErrPartitionNotFound)
+        FsError.UnsupportedFeature => os.utils.i18n.tr(common.i18n.Msg.ErrUnsupportedFeature)
+        FsError.Corrupt => os.utils.i18n.tr(common.i18n.Msg.ErrCorrupt)
+        FsError.InvalidName => os.utils.i18n.tr(common.i18n.Msg.ErrInvalidName)
+        FsError.IsDir => os.utils.i18n.tr(common.i18n.Msg.ErrIsDir)
+        FsError.NotDir => os.utils.i18n.tr(common.i18n.Msg.ErrNotDir)
+        FsError.DirNotEmpty => os.utils.i18n.tr(common.i18n.Msg.ErrDirNotEmpty)
+        FsError.Busy => os.utils.i18n.tr(common.i18n.Msg.ErrBusy)
+        FsError.Timeout => os.utils.i18n.tr(common.i18n.Msg.ErrTimeout)
+        FsError.BufferTooSmall => os.utils.i18n.tr(common.i18n.Msg.ErrBufferTooSmall)
+        FsError.NoSpace => os.utils.i18n.tr(common.i18n.Msg.ErrNoSpace)
+        FsError.Exists => os.utils.i18n.tr(common.i18n.Msg.ErrExists)
+    }
+}
+
