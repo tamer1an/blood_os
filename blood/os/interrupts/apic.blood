@@ -1,0 +1,348 @@
+namespace os.interrupts.apic
+
+pub const TIMER_VECTOR: u64 = 32
+
+pub const RESCHEDULE_VECTOR: u64 = 0xF0
+
+pub const SPURIOUS_VECTOR: u8 = 0xFF
+
+priv const TICK_HZ: u64 = os.utils.timer.TICK_HZ
+
+priv const PIT_HZ: u64 = 1_193_182
+
+priv const CALIBRATE_MS: u64 = 50
+
+priv const REG_TPR: u64 = 0x080u64 / 4
+
+priv const REG_EOI: u64 = 0x0B0u64 / 4
+
+priv const REG_ID: u64 = 0x020u64 / 4
+
+priv const REG_ICR_LOW: u64 = 0x300u64 / 4
+
+priv const REG_ICR_HIGH: u64 = 0x310u64 / 4
+
+priv const ICR_DELIVERY_STATUS: u32 = 1u32 << 12
+
+priv const REG_SPURIOUS: u64 = 0x0F0u64 / 4
+
+/// In-service bits 224..255; the spurious vector is the last of them.
+priv const REG_IN_SERVICE_TOP: u64 = 0x170u64 / 4
+
+priv const REG_LVT_TIMER: u64 = 0x320u64 / 4
+
+priv const REG_LVT_LINT0: u64 = 0x350u64 / 4
+
+priv const REG_LVT_LINT1: u64 = 0x360u64 / 4
+
+priv const REG_LVT_ERROR: u64 = 0x370u64 / 4
+
+priv const REG_TIMER_ICR: u64 = 0x380u64 / 4
+
+priv const REG_TIMER_CCR: u64 = 0x390u64 / 4
+
+priv const REG_TIMER_DCR: u64 = 0x3E0u64 / 4
+
+priv const LVT_MASKED: u32 = 1u32 << 16
+
+priv const LVT_PERIODIC: u32 = 1u32 << 17
+
+priv const DIVIDE_BY_16: u32 = 0x3
+
+pub const BASE: hw.AtomicU64 = hw.AtomicU64 { slot: 53 }
+
+pub const X2APIC: hw.AtomicBool = hw.AtomicBool { slot: 54 }
+
+pub const FREQUENCY: hw.AtomicU64 = hw.AtomicU64 { slot: 55 }
+
+pub const CPU_IDS: hw.AtomicsU32 = hw.AtomicsU32 { slot: 56, len: 32 }
+
+priv const MSR_APIC_BASE: u32 = 0x1B
+
+priv const MSR_X2APIC_BASE: u32 = 0x800
+
+priv const APIC_BASE_ENABLE: u64 = 1u64 << 11
+
+priv const APIC_BASE_X2APIC: u64 = 1u64 << 10
+
+priv fn reg(offset: u64) -> u64 needs { hw.Hw } {
+    let base = BASE.load()
+    base + offset * 4
+}
+
+/// Register number of an xAPIC offset in x2APIC mode.
+priv fn x2_msr(offset: u64) -> u32 {
+    MSR_X2APIC_BASE + (offset * 4 >> 4).to_u32()
+}
+
+priv fn read_reg(offset: u64) -> u32 needs { hw.Hw } {
+    if X2APIC.load() {
+        hw.Hw.rdmsr(x2_msr(offset)).to_u32()
+    } else {
+        hw.Hw.r32(reg(offset))
+    }
+}
+
+priv fn write_reg(offset: u64, value: u32) needs { hw.Hw } {
+    if X2APIC.load() {
+        hw.Hw.wrmsr(x2_msr(offset), value.to_u64())
+    } else {
+        hw.Hw.w32(reg(offset), value)
+    }
+}
+
+pub fn end_of_interrupt() needs { hw.Hw } {
+    write_reg(REG_EOI, 0)
+}
+
+pub fn lapic_id_full() -> u32 needs { hw.Hw } {
+    let raw = read_reg(REG_ID)
+    if X2APIC.load() {
+        raw
+    } else {
+        raw >> 24
+    }
+}
+
+pub fn lapic_id() -> u8 needs { hw.Hw } {
+    (lapic_id_full() & 0xFF).to_u8()
+}
+
+pub fn register_cpu(index: u64) needs { hw.Hw } {
+    if index < CPU_IDS.len {
+        CPU_IDS.at(index).store(lapic_id_full())
+    }
+}
+
+pub fn cpu_id(index: u64) -> Option<u32> needs { hw.Hw } {
+    if index >= CPU_IDS.len {
+        return .None
+    }
+    let id = CPU_IDS.at(index).load()
+    if id == std.u32.MAX {
+        .None
+    } else {
+        .Some(id)
+    }
+}
+
+pub fn send_reschedule(destination: u32) -> bool needs { hw.Hw } {
+    send_ipi(destination, RESCHEDULE_VECTOR.to_u32())
+}
+
+pub fn send_ipi(destination: u32, low: u32) -> bool needs { hw.Hw } {
+    let x2apic = X2APIC.load()
+    if !x2apic && destination > 0xFF {
+        return false
+    }
+    if !wait_delivery() {
+        return false
+    }
+    if x2apic {
+        // One 64-bit register in this mode; there is no separate high half to write.
+        hw.Hw.wrmsr(x2_msr(REG_ICR_LOW), destination.to_u64() << 32 | low.to_u64())
+    } else {
+        write_reg(REG_ICR_HIGH, destination << 24)
+        write_reg(REG_ICR_LOW, low)
+    }
+    true
+}
+
+priv fn wait_delivery() -> bool needs { hw.Hw } {
+    for _ in 0..1_000_000 {
+        if read_reg(REG_ICR_LOW) & ICR_DELIVERY_STATUS == 0 {
+            return true
+        }
+        hw.Hw.pause()
+    }
+    false
+}
+
+pub fn prepare() -> bool needs { hw.Hw } {
+    let raw: u64 = hw.Hw.rdmsr(MSR_APIC_BASE)
+    let base = raw & 0xFFFF_F000
+    if base == 0 {
+        os.utils.bootlog.log("APIC: local APIC not available, timer disabled\n")
+        return false
+    }
+    if !os.memory.paging.ensure_device_range(base, 4096) {
+        os.utils.bootlog.log("APIC: local APIC page cannot be mapped uncached, timer disabled\n")
+        return false
+    }
+    os.utils.bootlog.log("APIC: local APIC page 0x${rs.hex(base, 0)} mapped uncached\n")
+    let updated = raw
+    if raw & APIC_BASE_ENABLE == 0 {
+        updated = raw | APIC_BASE_ENABLE
+        os.utils.bootlog.log("APIC: global APIC enable (MSR 0x1B bit 11) was off, turned on\n")
+    }
+    X2APIC.store(updated & APIC_BASE_X2APIC != 0)
+    if updated != raw {
+        hw.Hw.wrmsr(MSR_APIC_BASE, updated)
+    }
+    BASE.store(base)
+    register_cpu(0)
+    write_reg(REG_TPR, 0)
+    write_reg(REG_LVT_TIMER, LVT_MASKED)
+    write_reg(REG_LVT_LINT0, LVT_MASKED)
+    write_reg(REG_LVT_LINT1, LVT_MASKED)
+    write_reg(REG_LVT_ERROR, LVT_MASKED)
+    write_reg(REG_SPURIOUS, 0x100 | SPURIOUS_VECTOR.to_u32())
+    let t1 = if X2APIC.load() {
+        "x2apic"
+    } else {
+        "xapic"
+    }
+    os.utils.bootlog.log("APIC: base=0x${rs.hex(base, 0)} mode=${t1} svr=0x${rs.hex((read_reg(REG_SPURIOUS)).to_u64(), 0)}\n")
+    let _ = os.interrupts.dispatch.register(SPURIOUS_VECTOR.to_u64(), "apic-spurious", .Spurious)
+    let _ = os.interrupts.dispatch.register(RESCHEDULE_VECTOR, "apic-reschedule", .Reschedule)
+    true
+}
+
+pub fn prepare_ap() -> bool needs { hw.Hw } {
+    let raw: u64 = hw.Hw.rdmsr(MSR_APIC_BASE)
+    let base = raw & 0xFFFF_F000
+    if base == 0 {
+        return false
+    }
+    let updated = raw | APIC_BASE_ENABLE
+    if X2APIC.load() {
+        updated |= APIC_BASE_X2APIC
+    }
+    if updated != raw {
+        hw.Hw.wrmsr(MSR_APIC_BASE, updated)
+    }
+    write_reg(REG_TPR, 0)
+    write_reg(REG_LVT_TIMER, LVT_MASKED)
+    write_reg(REG_LVT_LINT0, LVT_MASKED)
+    write_reg(REG_LVT_LINT1, LVT_MASKED)
+    write_reg(REG_LVT_ERROR, LVT_MASKED)
+    write_reg(REG_SPURIOUS, 0x100 | SPURIOUS_VECTOR.to_u32())
+    true
+}
+
+pub fn start() -> bool needs { hw.Hw } {
+    let frequency: u64 = match calibrate() {
+        .Some(hz) => hz
+        .None => {
+            os.utils.bootlog.log("APIC: timer calibration failed, timer disabled\n")
+            return false
+        }
+    }
+    let initial = std.num.max((frequency / TICK_HZ).to_u32(), 16)
+    write_reg(REG_TIMER_DCR, DIVIDE_BY_16)
+    write_reg(REG_TIMER_ICR, initial)
+    write_reg(REG_LVT_TIMER, TIMER_VECTOR.to_u32() | LVT_PERIODIC)
+    FREQUENCY.store(frequency)
+    os.utils.bootlog.log("APIC: local APIC programmed, timer calibrated at ${frequency / 1000} kHz, tick at 100 Hz\n")
+    true
+}
+
+pub fn start_cpu() -> bool needs { hw.Hw } {
+    let frequency = FREQUENCY.load()
+    if frequency == 0 {
+        return false
+    }
+    let initial = std.num.max((frequency / TICK_HZ).to_u32(), 16)
+    write_reg(REG_TIMER_DCR, DIVIDE_BY_16)
+    write_reg(REG_TIMER_ICR, initial)
+    write_reg(REG_LVT_TIMER, TIMER_VECTOR.to_u32() | LVT_PERIODIC)
+    true
+}
+
+pub fn verify() -> bool needs { hw.Hw } {
+    let start_ticks = os.utils.timer.ticks()
+    let start_tsc = os.utils.timer.read_tsc()
+    let budget: Option<u64> = os.utils.timer.tsc_hz().map({ move hz => hz / 5 })
+    let spins: u64 = 0u64
+    loop {
+        if os.utils.timer.ticks() != start_ticks {
+            return true
+        }
+        match budget {
+            .Some(limit) => {
+                if os.utils.timer.read_tsc().wrapping_sub(start_tsc) > limit {
+                    return false
+                }
+            }
+            .None => {
+                spins = spins.saturating_add(1)
+                if spins >= os.utils.timer.FALLBACK_SPINS {
+                    return false
+                }
+            }
+        }
+        hw.Hw.pause()
+    }
+}
+
+priv fn calibrate() -> Option<u64> needs { hw.Hw } {
+    write_reg(REG_TIMER_DCR, DIVIDE_BY_16)
+    write_reg(REG_LVT_TIMER, TIMER_VECTOR.to_u32())
+    write_reg(REG_TIMER_ICR, std.u32.MAX)
+    os.utils.bootlog.log("APIC: calibrating timer via RTC UIP window\n")
+    if !(os.utils.cmos.wait_uip(false) && os.utils.cmos.wait_uip(true)) {
+        os.utils.bootlog.log("APIC: RTC UIP window unavailable (reg_a=0x${rs.hex((os.utils.cmos.read(0x0A)).to_u64(), 2)}), falling back to PIT\n")
+        return pit_calibrate()
+    }
+    let started = read_reg(REG_TIMER_CCR)
+    if !(os.utils.cmos.wait_uip(false) && os.utils.cmos.wait_uip(true)) {
+        os.utils.bootlog.log("APIC: UIP window lost mid-calibration, falling back to PIT\n")
+        return pit_calibrate()
+    }
+    let finished = read_reg(REG_TIMER_CCR)
+    let hz = started.wrapping_sub(finished).to_u64()
+    if hz == 0 {
+        os.utils.bootlog.log("APIC: calibration window produced no ticks\n")
+        return .None
+    }
+    .Some(hz)
+}
+
+priv fn pit_calibrate() -> Option<u64> needs { hw.Hw } {
+    let pit_ticks = (PIT_HZ * CALIBRATE_MS / 1000).to_u16()
+    {
+        hw.Hw.outb(0x61, hw.Hw.inb(0x61) & 0xFD | 0x01)
+        hw.Hw.outb(0x43, 0xB0)
+        hw.Hw.outb(0x42, pit_ticks.to_u8())
+        hw.Hw.outb(0x42, (pit_ticks >> 8).to_u8())
+        let started = read_reg(REG_TIMER_CCR)
+        pit_window_wait()
+        let finished = read_reg(REG_TIMER_CCR)
+        hw.Hw.outb(0x61, hw.Hw.inb(0x61) & 0xFE)
+        let elapsed = started.wrapping_sub(finished).to_u64()
+        let hz = elapsed * PIT_HZ / pit_ticks.to_u64()
+        if hz == 0 {
+            os.utils.bootlog.log("APIC: calibration window produced no ticks (ccr 0x${rs.hex((started).to_u64(), 0)} -> 0x${rs.hex((finished).to_u64(), 0)})\n")
+            return .None
+        }
+        .Some(hz)
+    }
+}
+
+priv fn pit_window_wait() needs { hw.Hw } {
+    let guard: u32 = 0
+    while pit_count() != 0 {
+        guard += 1
+        if guard > 40_000_000 {
+            break
+        }
+        hw.Hw.pause()
+    }
+}
+
+priv fn pit_count() -> u16 needs { hw.Hw } {
+    {
+        hw.Hw.outb(0x43, 0xD4)
+        let low = hw.Hw.inb(0x42)
+        let high = hw.Hw.inb(0x42)
+        rs.u16_le([low, high])
+    }
+}
+
+/// The controller raises this vector when an interrupt vanished before it was delivered; only a real
+/// one, seen in service, may be acknowledged.
+pub fn on_spurious() needs { hw.Hw } {
+    if read_reg(REG_IN_SERVICE_TOP) & 1u32 << 31 != 0 {
+        end_of_interrupt()
+    }
+}

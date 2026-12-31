@@ -1,0 +1,111 @@
+namespace os.terminal.chip_layout
+
+priv fn chip(
+    label: str,
+    move action: ChipAction,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    text_w: i32,
+) -> Chip {
+    Chip {
+        label: label.clone(),
+        action,
+        text_w,
+        rect: Rect.new(x, y, w, h),
+    }
+}
+
+priv fn layout() -> Layout {
+    Layout {
+        chips: [
+            chip("Files", ChipAction.Command("ls"), 100, 700, 80, 40, 40),
+            chip("Drives", ChipAction.Drives, 190, 700, 90, 40, 50),
+        ],
+        home: Rect.new(560, 20, 160, 36),
+        home_text_w: 128,
+        margin: 3,
+    }
+}
+
+test "contains uses half open bounds" {
+    let rect = Rect.new(10, 20, 30, 40)
+    assert rect.contains(10, 20)
+    assert rect.contains(39, 59)
+    assert !rect.contains(40, 59)
+    assert !rect.contains(39, 60)
+    assert !rect.contains(9, 20)
+    assert !rect.contains(10, 19)
+}
+
+test "chip at maps pointer to chip and action" {
+    let layout = layout()
+    assert layout.chip_at(120, 720) == .Some((0, ChipAction.Command("ls")))
+    assert layout.chip_at(200, 700) == .Some((1, ChipAction.Drives))
+}
+
+test "chip at rejects edges gaps and outside" {
+    let layout = layout()
+    assert layout.chip_at(99, 720) == .None
+    assert layout.chip_at(180, 720) == .None
+    assert layout.chip_at(185, 720) == .None
+    assert layout.chip_at(120, 740) == .None
+    assert layout.chip_at(120, 699) == .None
+}
+
+test "home at matches button rect" {
+    let layout = layout()
+    assert layout.home_at(560, 20)
+    assert layout.home_at(719, 55)
+    assert !layout.home_at(720, 40)
+    assert !layout.home_at(640, 19)
+}
+
+test "hover prefers home and needs dashboard for chips" {
+    let layout = layout()
+    assert layout.hover_at(true, 600, 30) == .Some(Hover.Home)
+    assert layout.hover_at(false, 600, 30) == .Some(Hover.Home)
+    assert layout.hover_at(true, 120, 720) == .Some(Hover.Chip(0))
+    assert layout.hover_at(false, 120, 720) == .None
+    assert layout.hover_at(true, 185, 720) == .None
+}
+
+test "chip region adds margin around chip" {
+    let layout = layout()
+    assert layout.chip_region(0) == .Some(Rect.new(97, 697, 86, 46))
+    assert layout.chip_region(1) == .Some(Rect.new(187, 697, 96, 46))
+    assert layout.chip_region(2) == .None
+}
+
+test "band covers every chip with margin" {
+    let layout = layout()
+    assert layout.band() == .Some(Rect.new(97, 697, 186, 46))
+}
+
+test "union covers both rects" {
+    let a = Rect.new(10, 10, 20, 20)
+    let b = Rect.new(50, 5, 10, 40)
+    assert a.union(b) == Rect.new(10, 5, 50, 40)
+    assert a.union(b) == b.union(a)
+}
+
+test "intersects detects overlap only" {
+    let rect = Rect.new(0, 0, 10, 10)
+    assert rect.intersects(Rect.new(9, 9, 5, 5))
+    assert !rect.intersects(Rect.new(10, 0, 5, 5))
+    assert !rect.intersects(Rect.new(0, 10, 5, 5))
+}
+
+test "empty layout has no band or chip" {
+    let layout = Layout {
+        chips: Vec.new(),
+        home: Rect.new(0, 0, 10, 10),
+        home_text_w: 8,
+        margin: 2,
+    }
+    assert layout.band() == .None
+    assert layout.chip_at(0, 0) == .None
+    assert layout.hover_at(true, 0, 0) == .Some(Hover.Home)
+}
+

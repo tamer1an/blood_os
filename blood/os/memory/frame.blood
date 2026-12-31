@@ -1,0 +1,298 @@
+namespace os.memory.frame
+
+pub const MEM_EVENTS: hw.AtomicU64 = hw.AtomicU64 { slot: 227 }
+
+priv fn note_memory_change() needs { hw.Hw } {
+    let _ = MEM_EVENTS.fetch_add(1)
+}
+
+pub fn memory_events() -> u64 needs { hw.Hw } {
+    MEM_EVENTS.load()
+}
+
+@derive(Copy)
+pub struct PhysicalMemoryRegion {
+    pub start: u64
+    pub pages: u64
+}
+
+@derive(Copy)
+pub struct FrameStats {
+    pub total: u64
+    pub allocated: u64
+    pub free: u64
+}
+
+priv const PAGE_SIZE: u64 = 4096
+
+priv const FREE_NONE: u64 = std.u64.MAX
+
+priv const LEGACY_BYTES: u64 = PAGE_SIZE
+
+pub const LOW_MEMORY_LIMIT: u64 = 0x10_0000
+
+priv const LARGE_BLOCK_PAGES: u64 = 512
+
+priv const LARGE_BLOCK_BYTES: u64 = LARGE_BLOCK_PAGES * PAGE_SIZE
+
+priv const NO_LARGE_REGION: u64 = std.u64.MAX
+
+priv fn align_down(value: u64, align: u64) -> u64 {
+    value & ~(align - 1)
+}
+
+priv fn reserve_legacy_page(mut region_: PhysicalMemoryRegion) {
+    if region_.start < LEGACY_BYTES && region_.pages > 0 {
+        region_.start = LEGACY_BYTES
+        region_.pages -= 1
+    }
+}
+
+pub struct FrameAllocator {
+    pub regions: Vec<PhysicalMemoryRegion>
+    pub region_count: u64
+    pub current_region: u64
+    pub current_page: u64
+    pub allocated_frames: u64
+    pub free_head: u64
+    pub low_page: u64
+    pub large_region: u64
+    pub large_floor: Vec<u64>
+    pub large_free: Vec<u64>
+}
+
+pub fn FrameAllocator.empty() -> FrameAllocator {
+    FrameAllocator {
+        regions: Vec.new(),
+        region_count: 0,
+        current_region: 0,
+        current_page: 0,
+        allocated_frames: 0,
+        free_head: FREE_NONE,
+        low_page: 0,
+        large_region: NO_LARGE_REGION,
+        large_floor: Vec.new(),
+        large_free: Vec.new(),
+    }
+}
+
+pub fn FrameAllocator.init(mut this: FrameAllocator, regions: [PhysicalMemoryRegion], low_page: Option<u64>) needs { hw.Hw } {
+    this.regions.clear()
+    rs.extend(mut this.regions, regions)
+    let count = this.regions.len()
+    for i1 in 0..count {
+        reserve_legacy_page(mut this.regions[i1])
+    }
+    this.low_page = low_page.unwrap_or(0)
+    if low_page is .Some(page) {
+        let index: u64 = 0
+        while index < this.regions.len() {
+            let region_ = this.regions[index]
+            let end = region_.start.saturating_add(region_.pages.saturating_mul(PAGE_SIZE))
+            if page < region_.start || page >= end {
+                index += 1
+                continue
+            }
+            if page == region_.start {
+                this.regions[index].start += PAGE_SIZE
+                this.regions[index].pages = this.regions[index].pages.saturating_sub(1)
+            } else if page + PAGE_SIZE == end {
+                this.regions[index].pages = this.regions[index].pages.saturating_sub(1)
+            } else {
+                let front = (page - region_.start) / PAGE_SIZE
+                let back_start = page + PAGE_SIZE
+                let back = (end - back_start) / PAGE_SIZE
+                this.regions[index].pages = front
+                rs.insert(mut this.regions, index + 1, PhysicalMemoryRegion { start: back_start, pages: back })
+            }
+            break
+        }
+    }
+    this.regions.retain({ region_ => region_.pages > 0 })
+    this.region_count = this.regions.len()
+    this.current_region = 0
+    this.current_page = 0
+    this.allocated_frames = 0
+    this.free_head = FREE_NONE
+    this.large_region = NO_LARGE_REGION
+    this.large_free.clear()
+    this.large_floor.clear()
+    for region_ in this.regions {
+        this.large_floor.push(region_.start.saturating_add(region_.pages.saturating_mul(PAGE_SIZE)))
+    }
+}
+
+pub fn FrameAllocator.allocate_frame(mut this: FrameAllocator) -> Option<u64> needs { hw.Hw } {
+    if this.free_head != FREE_NONE {
+        let addr = this.free_head
+        let next: u64 = hw.Hw.r64(addr)
+        this.free_head = next
+        this.allocated_frames += 1
+        note_memory_change()
+        return .Some(addr)
+    }
+    let frame = this.allocate_bump(1)
+    if frame.is_some() {
+        note_memory_change()
+    }
+    frame
+}
+
+pub fn FrameAllocator.allocate_zeroed_frame(mut this: FrameAllocator) -> Option<u64> needs { hw.Hw } {
+    let frame = this.allocate_frame()?
+    {
+        hw.Hw.mem_fill(frame, 0, PAGE_SIZE)
+    }
+    .Some(frame)
+}
+
+pub fn FrameAllocator.take_low_page(mut this: FrameAllocator) -> Option<u64> needs { hw.Hw } {
+    if this.low_page == 0 {
+        return .None
+    }
+    note_memory_change()
+    .Some(std.mem.take(mut this.low_page))
+}
+
+pub fn FrameAllocator.allocate_contiguous_frames(mut this: FrameAllocator, count: u64) -> Option<u64> needs { hw.Hw } {
+    if count == 0 {
+        return .None
+    }
+    let frames = this.allocate_bump(count)
+    if frames.is_some() {
+        note_memory_change()
+    }
+    frames
+}
+
+pub fn FrameAllocator.allocate_large_page(mut this: FrameAllocator) -> Option<u64> needs { hw.Hw } {
+    if (try this.large_free.pop()).ok() is .Some(block) {
+        this.allocated_frames += LARGE_BLOCK_PAGES
+        note_memory_change()
+        return .Some(block)
+    }
+    let region_: u64 = if this.large_region == NO_LARGE_REGION {
+        (try this.region_count.checked_sub(1)).ok()?
+    } else {
+        this.large_region
+    }
+    loop {
+        let floor = rs.at(this.large_floor, region_)?
+        let base = this.regions[region_].start
+        let start = align_down(floor.saturating_sub(LARGE_BLOCK_BYTES), LARGE_BLOCK_BYTES)
+        let bump = this.bump_address(region_)
+        if floor >= base.saturating_add(LARGE_BLOCK_BYTES) && start >= base && start >= bump {
+            this.large_floor[region_] = start
+            this.large_region = region_
+            this.allocated_frames += LARGE_BLOCK_PAGES
+            note_memory_change()
+            return .Some(start)
+        }
+        if region_ == 0 {
+            return .None
+        }
+        region_ -= 1
+    }
+}
+
+pub fn FrameAllocator.allocate_zeroed_large_page(mut this: FrameAllocator) -> Option<u64> needs { hw.Hw } {
+    let block = this.allocate_large_page()?
+    {
+        hw.Hw.mem_fill(block, 0, LARGE_BLOCK_BYTES)
+    }
+    .Some(block)
+}
+
+pub fn FrameAllocator.deallocate_large_page(mut this: FrameAllocator, block: u64) -> bool needs { hw.Hw } {
+    let addr = block
+    if addr % LARGE_BLOCK_BYTES != 0 || !this.contains(addr) {
+        return false
+    }
+    this.allocated_frames = this.allocated_frames.saturating_sub(LARGE_BLOCK_PAGES)
+    if rs.try_reserve(mut this.large_free, 1).is_ok() {
+        this.large_free.push(addr)
+    } else {
+        for index in 0..LARGE_BLOCK_PAGES {
+            let frame = addr + index * PAGE_SIZE
+            {
+                hw.Hw.w64(frame, this.free_head)
+            }
+            this.free_head = frame
+        }
+    }
+    note_memory_change()
+    true
+}
+
+pub fn FrameAllocator.deallocate_frame(mut this: FrameAllocator, frame: u64) -> bool needs { hw.Hw } {
+    let addr = frame
+    if addr % PAGE_SIZE != 0 || !this.contains(addr) {
+        return false
+    }
+    {
+        hw.Hw.w64(addr, this.free_head)
+    }
+    this.free_head = addr
+    this.allocated_frames = this.allocated_frames.saturating_sub(1)
+    note_memory_change()
+    true
+}
+
+pub fn FrameAllocator.stats(this: FrameAllocator) -> FrameStats {
+    let v1 = this.regions[..this.region_count]
+    let total = rs.sum_u64([(x1).pages for x1 in v1])
+    FrameStats {
+        total,
+        allocated: this.allocated_frames,
+        free: total.saturating_sub(this.allocated_frames),
+    }
+}
+
+pub fn FrameAllocator.allocate_bump(mut this: FrameAllocator, count: u64) -> Option<u64> {
+    while this.current_region < this.region_count {
+        let region_ = this.regions[this.current_region]
+        let limit = this.bump_limit(this.current_region)
+        let used = region_.start + this.current_page * PAGE_SIZE
+        let remaining = limit.saturating_sub(used) / PAGE_SIZE
+        if remaining >= count {
+            let addr = used
+            this.current_page += count
+            this.allocated_frames += count
+            return .Some(addr)
+        }
+        this.current_region += 1
+        this.current_page = 0
+    }
+    .None
+}
+
+pub fn FrameAllocator.region_end(this: FrameAllocator, index: u64) -> u64 {
+    let region_ = this.regions[index]
+    region_.start.saturating_add(region_.pages.saturating_mul(PAGE_SIZE))
+}
+
+pub fn FrameAllocator.bump_address(this: FrameAllocator, index: u64) -> u64 {
+    let region_ = this.regions[index]
+    if index < this.current_region {
+        this.region_end(index)
+    } else if index == this.current_region {
+        region_.start + this.current_page * PAGE_SIZE
+    } else {
+        region_.start
+    }
+}
+
+pub fn FrameAllocator.bump_limit(this: FrameAllocator, index: u64) -> u64 {
+    let end = this.region_end(index)
+    std.num.min(rs.at(this.large_floor, index).unwrap_or(end), end)
+}
+
+pub fn FrameAllocator.contains(this: FrameAllocator, addr: u64) -> bool {
+    let v1 = this.regions[..this.region_count]
+    rs.any(v1, { region_ =>
+        let end = region_.start.saturating_add(region_.pages.saturating_mul(PAGE_SIZE))
+        addr >= region_.start && addr < end
+    })
+}
+
+

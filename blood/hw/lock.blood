@@ -133,3 +133,16 @@ pub fn Locks.fill<T: std.Portable + std.Storable + std.Clone>(l: Locks<T>, v: T)
         l.at(i).set(v.clone())
     }
 }
+
+/// Adds `x` to a list behind a lock. A closure given to `with` could not give `x` away.
+pub fn push<T: std.Portable + std.Storable>(l: Lock<Vec<T>>, move x: T) needs { Hw } {
+    let (lease, v) = l.lock()
+    v.push(x)
+    l.unlock(lease, v)
+}
+
+pub fn append<T: std.Portable + std.Storable>(l: Lock<Vec<T>>, move items: Vec<T>) needs { Hw } {
+    let (lease, v) = l.lock()
+    v.append_move(items)
+    l.unlock(lease, v)
+}

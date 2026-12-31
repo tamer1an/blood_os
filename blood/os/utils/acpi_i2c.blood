@@ -1,0 +1,47 @@
+namespace os.utils.acpi_i2c
+
+pub const SERIAL_BUS_TAG: u8 = 0x8E
+
+pub const SERIAL_BUS_I2C: u8 = 0x01
+
+pub struct SerialBus {
+    pub address: u16
+    pub speed: u32
+    pub source: str
+}
+
+pub fn parse(bytes: [u8], index: u64) -> Option<SerialBus> {
+    if rs.at(bytes, index)? != SERIAL_BUS_TAG {
+        return .None
+    }
+    let length = rs.u16_le([rs.at(bytes, index + 1)?, rs.at(bytes, index + 2)?]).to_u64()
+    let data: [u8] = rs.sub(bytes, index + 3, index + 3 + length)?
+    if data.len() < 15 || data[2] != SERIAL_BUS_I2C {
+        return .None
+    }
+    let type_data_length = std.bytes.load_u16_le(data, 7).to_u64()
+    if type_data_length < 6 {
+        return .None
+    }
+    let source_start = (try 15u64.checked_add(type_data_length - 6)).ok()?
+    if data.len() < source_start {
+        return .None
+    }
+    let speed = std.bytes.load_u32_le(data, 9)
+    let raw_address = std.bytes.load_u16_le(data, 13)
+    let ten_bit = data[4] & 0x01 != 0
+    let address: u16 = if ten_bit {
+        raw_address & 0x03FF
+    } else {
+        raw_address & 0x007F
+    }
+    let source: str = if data[1] == 0 {
+        let tail: [u8] = data[source_start..]
+        let end: u64 = rs.position(tail, { byte => byte == 0 }).unwrap_or(tail.len())
+        rs.from_utf8(tail[..end]).unwrap_or("")
+    } else {
+        ""
+    }
+    .Some(SerialBus { address, speed, source: source.clone() })
+}
+

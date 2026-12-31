@@ -1,0 +1,80 @@
+namespace os.user.image
+
+@derive(Copy)
+pub enum ImageError {
+    Fs(os.fs.error.FsError)
+    Empty
+    TooLarge
+}
+
+pub fn ImageError.as_str(this: ImageError) -> str needs { hw.Hw } {
+    match this {
+        ImageError.Fs(error) => os.fs.error.err_text(error)
+        ImageError.Empty => "program image is empty"
+        ImageError.TooLarge => "program image is too large"
+    }
+}
+
+
+pub fn load(vfs: os.fs.vfs.VfsManager, context: os.fs.context.FsContext, path: str) -> Result<Vec<u8>, ImageError> needs { hw.Hw } {
+    if is_plain_name(path) {
+        if vfs.boot_context() is .Some(boot) {
+            let apps_path: str = "${os.user.config.APPS_DIR}\\${path}"
+            if read_file(vfs, boot, apps_path) is .Ok(bytes) {
+                return .Ok(bytes)
+            }
+        }
+    }
+    let error: ImageError = match read_file(vfs, context, path) {
+        .Ok(bytes) => return .Ok(bytes)
+        .Err(error) => error
+    }
+    if !has_drive(path) {
+        if vfs.boot_context() is .Some(boot) {
+            match read_file(vfs, boot, path) {
+                .Ok(bytes) => return .Ok(bytes)
+                .Err(from_boot) => { error = from_boot }
+            }
+        }
+    }
+    if rs.str_eq_ignore_ascii_case(path, os.user.config.PROGRAM_PATH) {
+        return .Ok(os.user.space.Embedded.Smoke.bytes())
+    }
+    .Err(error)
+}
+
+priv fn is_plain_name(path: str) -> bool {
+    !path.is_empty() && !path.contains(std.text.from_scalar('\\')) && !path.contains(std.text.from_scalar('/')) && !has_drive(path)
+}
+
+priv fn has_drive(path: str) -> bool {
+    path.len() >= 2 && path.byte(1) == ':'
+}
+
+priv fn read_file(vfs: os.fs.vfs.VfsManager, context: os.fs.context.FsContext, path: str) -> Result<Vec<u8>, ImageError> needs { hw.Hw } {
+    let (reader, drive) = vfs.open_with_drive_in(context, path).map_err({ move x => ImageError.Fs(move x) })?
+    let size = reader.size()
+    if size == 0 {
+        return .Err(ImageError.Empty)
+    }
+    if size > os.user.config.PROGRAM_SIZE_LIMIT {
+        return .Err(ImageError.TooLarge)
+    }
+    let bytes: Vec<u8> = Vec.new()
+    rs.try_reserve_exact(mut bytes, size).map_err({ move _ => ImageError.Fs(os.fs.error.FsError.NoSpace) })?
+    rs.resize(mut bytes, size, 0)
+    let filled: u64 = 0u64
+    while filled < bytes.len() {
+        let read: u64 = reader.read(drive, mut bytes[filled..]).map_err({ move x => ImageError.Fs(move x) })?
+        if read == 0 {
+            break
+        }
+        filled += read
+    }
+    bytes.truncate(filled)
+    if bytes.is_empty() {
+        return .Err(ImageError.Empty)
+    }
+    .Ok(bytes)
+}
+

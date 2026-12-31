@@ -1,0 +1,427 @@
+namespace os.drivers.usb.hub
+
+priv const HUB_CLASS: u8 = 0x09
+
+priv const MAX_HUB_DEPTH: u8 = 6
+
+priv const HUB_DESCRIPTOR_REQUEST: u64 = 9
+
+priv const HUB_DESCRIPTOR_MIN: u64 = 7
+
+priv const HUB_DESCRIPTOR_NPORTS: u64 = 2
+
+priv const HUB_DESCRIPTOR_CHARACTERISTICS: u64 = 3
+
+priv const HUB_DESCRIPTOR_POWER_ON_DELAY: u64 = 5
+
+priv const HUB_CHARACTERISTICS_POWER_MASK: u16 = 0x0003
+
+priv const HUB_CHARACTERISTICS_NONE: u16 = 0x0002
+
+priv const HUB_FEATURE_PORT_RESET: u16 = 4
+
+priv const HUB_FEATURE_PORT_POWER: u16 = 8
+
+priv const HUB_FEATURE_CHANGE_BASE: u16 = 16
+
+priv const PORT_STATUS_CONNECTION: u16 = 1u16 << 0
+
+priv const PORT_STATUS_ENABLE: u16 = 1u16 << 1
+
+priv const PORT_STATUS_SUSPEND: u16 = 1u16 << 2
+
+priv const PORT_STATUS_OVER_CURRENT: u16 = 1u16 << 3
+
+priv const PORT_STATUS_RESET: u16 = 1u16 << 4
+
+priv const PORT_STATUS_POWER: u16 = 1u16 << 8
+
+priv const PORT_STATUS_LOW_SPEED: u16 = 1u16 << 9
+
+priv const PORT_STATUS_HIGH_SPEED: u16 = 1u16 << 10
+
+priv const PORT_CHANGE_ALL: u16 = PORT_STATUS_CONNECTION | PORT_STATUS_ENABLE | PORT_STATUS_SUSPEND | PORT_STATUS_OVER_CURRENT | PORT_STATUS_RESET
+
+priv const PORT_STATUS_SIZE: u64 = 4
+
+priv const PORT_RESET_HOLD_MS: u64 = 50
+
+priv const PORT_RESET_POLL_MS: u64 = 10
+
+priv const PORT_RESET_TIMEOUT_MS: u64 = 500
+
+priv const PORT_SETTLE_MS: u64 = 10
+
+pub struct HubInfo {
+    pub ports: u8
+    pub power_on_delay_ms: u64
+    pub power_switching: bool
+}
+
+pub fn HubInfo.parse(data: [u8]) -> Option<HubInfo> {
+    if data.len() < HUB_DESCRIPTOR_MIN || data[0].to_u64() < HUB_DESCRIPTOR_MIN || data[1] != os.drivers.usb.protocol.DESCRIPTOR_HUB {
+        return .None
+    }
+    let ports = data[HUB_DESCRIPTOR_NPORTS]
+    if ports == 0 {
+        return .None
+    }
+    let characteristics = std.bytes.load_u16_le(data, HUB_DESCRIPTOR_CHARACTERISTICS)
+    .Some(HubInfo {
+        ports,
+        power_on_delay_ms: data[HUB_DESCRIPTOR_POWER_ON_DELAY].to_u64() * 2,
+        power_switching: characteristics & HUB_CHARACTERISTICS_POWER_MASK < HUB_CHARACTERISTICS_NONE,
+    })
+}
+
+
+@derive(Copy)
+pub struct PortStatus {
+    pub current: u16
+    pub change: u16
+}
+
+pub fn PortStatus.parse(data: [u8]) -> Option<PortStatus> {
+    if data.len() < PORT_STATUS_SIZE {
+        return .None
+    }
+    .Some(PortStatus { current: std.bytes.load_u16_le(data, 0), change: std.bytes.load_u16_le(data, 2) })
+}
+
+pub fn PortStatus.connected(this: PortStatus) -> bool {
+    this.current & PORT_STATUS_CONNECTION != 0
+}
+
+pub fn PortStatus.enabled(this: PortStatus) -> bool {
+    this.current & PORT_STATUS_ENABLE != 0
+}
+
+pub fn PortStatus.powered(this: PortStatus) -> bool {
+    this.current & PORT_STATUS_POWER != 0
+}
+
+pub fn PortStatus.resetting(this: PortStatus) -> bool {
+    this.current & PORT_STATUS_RESET != 0
+}
+
+pub fn PortStatus.speed(this: PortStatus) -> os.drivers.usb.device.DeviceSpeed {
+    if this.current & PORT_STATUS_HIGH_SPEED != 0 {
+        os.drivers.usb.device.DeviceSpeed.High
+    } else if this.current & PORT_STATUS_LOW_SPEED != 0 {
+        os.drivers.usb.device.DeviceSpeed.Low
+    } else {
+        os.drivers.usb.device.DeviceSpeed.Full
+    }
+}
+
+pub fn PortStatus.describe(this: PortStatus) -> str {
+    let flags: Vec<str> = Vec.new()
+    if this.connected() {
+        flags.push("connected")
+    }
+    if this.enabled() {
+        flags.push("enabled")
+    }
+    if this.powered() {
+        flags.push("powered")
+    }
+    if this.resetting() {
+        flags.push("resetting")
+    }
+    if this.current & PORT_STATUS_SUSPEND != 0 {
+        flags.push("suspended")
+    }
+    if this.current & PORT_STATUS_OVER_CURRENT != 0 {
+        flags.push("over-current")
+    }
+    flags.push(this.speed().name())
+    rs.join(flags, ", ")
+}
+
+
+pub fn scan(mut host: os.drivers.usb.host.UsbHost, budget: os.drivers.usb.Budget, progress: () -> ()) needs { hw.Hw } {
+    run(mut host, budget, progress, true)
+}
+
+pub fn rescan(mut host: os.drivers.usb.host.UsbHost, budget: os.drivers.usb.Budget, progress: () -> ()) needs { hw.Hw } {
+    run(mut host, budget, progress, false)
+}
+
+pub fn poll(mut host: os.drivers.usb.host.UsbHost, visit: (os.drivers.usb.host.PortEvent) -> ()) needs { hw.Hw } {
+    let v1 = host.devices()
+    let hubs: Vec<os.drivers.usb.device.UsbDevice> = [x1 for x1 in v1 if (x1).device_class == HUB_CLASS]
+    for hub in hubs {
+        if !host.root_port_connected(hub.root_port) {
+            continue
+        }
+        let target = os.drivers.usb.device.UsbTarget.of(hub)
+        let info: HubInfo = match read_hub_descriptor(mut host, target) {
+            .Ok(info) => info
+            .Err(_) => continue
+        }
+        let base = os.drivers.usb.host.PortLocation { root_port: hub.root_port, path: hub.path() }
+        for port in 1..=info.ports {
+            let status: PortStatus = match read_port_status(mut host, target, port) {
+                .Ok(status) => status
+                .Err(_) => continue
+            }
+            if status.change & PORT_STATUS_CONNECTION == 0 {
+                continue
+            }
+            let location = base.child(port)
+            let connected = status.connected()
+            if clear_port_changes(mut host, target, port, PORT_STATUS_CONNECTION).is_err() {
+                continue
+            }
+            if connected {
+                let v2 = host.devices()
+                let known = rs.any(v2, { device => device.route.map_or(false, { move route => route.hub_address == hub.address && route.hub_port == port }) })
+                if !known {
+                    visit(os.drivers.usb.host.PortEvent.Attached { location })
+                }
+            } else {
+                visit(os.drivers.usb.host.PortEvent.Removed { location })
+            }
+        }
+    }
+}
+
+priv fn run(
+    mut host: os.drivers.usb.host.UsbHost,
+    budget: os.drivers.usb.Budget,
+    progress: () -> (),
+    verbose: bool,
+) needs { hw.Hw } {
+    let v1 = host.devices()
+    let queue: Vec<(u8, u8)> = [((x1).address, 0) for x1 in v1 if (x1).device_class == HUB_CLASS]
+    let cursor: u64 = 0
+    while cursor < queue.len() {
+        if budget.expired() {
+            os.utils.bootlog.log("USB: hub scan budget exhausted, ${queue.len() - cursor} hub(s) not scanned\n")
+            return
+        }
+        let (address, depth) = queue[cursor]
+        cursor += 1
+        let v2 = host.devices()
+        let .Some(hub) = rs.find(v2, { device => device.address == address }) else {
+            continue
+        }
+        if depth >= MAX_HUB_DEPTH {
+            os.utils.bootlog.log("USB: hub addr ${address}: nesting limit of ${MAX_HUB_DEPTH} hub levels reached, ports not scanned\n")
+            continue
+        }
+        scan_hub(mut host, hub, depth + 1, mut queue, budget, progress, verbose)
+    }
+}
+
+priv fn scan_hub(
+    mut host: os.drivers.usb.host.UsbHost,
+    hub: os.drivers.usb.device.UsbDevice,
+    child_depth: u8,
+    mut queue: Vec<(u8, u8)>,
+    budget: os.drivers.usb.Budget,
+    progress: () -> (),
+    verbose: bool,
+) needs { hw.Hw } {
+    let target = os.drivers.usb.device.UsbTarget.of(hub)
+    let info: HubInfo = match read_hub_descriptor(mut host, target) {
+        .Ok(info) => info
+        .Err(error) => {
+            os.utils.bootlog.log("USB: hub addr ${hub.address}: descriptor read failed: ${error}\n")
+            return
+        }
+    }
+    if verbose {
+        os.utils.bootlog.log("USB: hub addr ${hub.address}: ${info.ports} port(s), ${info.power_on_delay_ms} ms power-on delay\n")
+    }
+    power_ports(mut host, target, hub.address, info)
+    let attached: bool = false
+    let trace: str = rs.empty_str()
+    for port in 1..=info.ports {
+        attached = (scan_port(mut host, target, hub, info, port, child_depth, mut queue, mut trace, budget)) || attached
+        progress()
+    }
+    if !verbose {
+        return
+    }
+    os.utils.bootlog.log("USB: hub addr ${hub.address}: port status${trace}\n")
+    if !attached {
+        os.utils.bootlog.log("USB: hub addr ${hub.address}: no devices on ${info.ports} port(s)\n")
+    }
+}
+
+priv fn power_ports(
+    mut host: os.drivers.usb.host.UsbHost,
+    target: os.drivers.usb.device.UsbTarget,
+    address: u8,
+    info: HubInfo,
+) needs { hw.Hw } {
+    if !info.power_switching {
+        return
+    }
+    for port in 1..=info.ports {
+        let setup = os.drivers.usb.protocol.SetupPacket.class_out_other(os.drivers.usb.protocol.REQUEST_SET_FEATURE, HUB_FEATURE_PORT_POWER, port.to_u16())
+        if host.control_write(target, setup) is .Err(error) {
+            log_port_error(address, port, "power on", error)
+        }
+    }
+    os.drivers.usb.delay_ms(info.power_on_delay_ms)
+}
+
+priv fn scan_port(
+    mut host: os.drivers.usb.host.UsbHost,
+    target: os.drivers.usb.device.UsbTarget,
+    hub: os.drivers.usb.device.UsbDevice,
+    info: HubInfo,
+    port: u8,
+    child_depth: u8,
+    mut queue: Vec<(u8, u8)>,
+    mut trace: str,
+    budget: os.drivers.usb.Budget,
+) -> bool needs { hw.Hw } {
+    if budget.expired() {
+        trace.push(" budget")
+        return false
+    }
+    let v1 = host.devices()
+    let attached = rs.any(v1, { device => device.route.map_or(false, { move route => route.hub_address == hub.address && route.hub_port == port }) })
+    if attached {
+        trace.push(" attached")
+        return true
+    }
+    let .Some(status) = read_status_or_log(mut host, target, hub.address, port) else {
+        trace.push(" err")
+        return false
+    }
+    trace.push(" 0x${rs.hex((status.current).to_u64(), 4)}/0x${rs.hex((status.change).to_u64(), 4)}")
+    if !status.powered() && info.power_switching {
+        if power_port(mut host, target, port) is .Err(error) {
+            log_port_error(hub.address, port, "power on", error)
+            return false
+        }
+        os.drivers.usb.delay_ms(info.power_on_delay_ms)
+        let .Some(updated) = read_status_or_log(mut host, target, hub.address, port) else {
+            return false
+        }
+        status = updated
+    }
+    if !status.connected() {
+        return false
+    }
+    os.utils.bootlog.log("USB: hub addr ${hub.address} port ${port}: ${status.describe()} (status 0x${rs.hex((status.current).to_u64(), 4)})\n")
+    if clear_port_changes(mut host, target, port, PORT_CHANGE_ALL) is .Err(error) {
+        log_port_error(hub.address, port, "change clear", error)
+        return true
+    }
+    let status: PortStatus = match reset_port(mut host, target, port) {
+        .Ok(status) => status
+        .Err(error) => {
+            log_port_error(hub.address, port, "reset", error)
+            return true
+        }
+    }
+    if !status.connected() {
+        os.utils.bootlog.log("USB: hub addr ${hub.address} port ${port}: device left during reset\n")
+        return true
+    }
+    if !status.enabled() {
+        os.utils.bootlog.log("USB: hub addr ${hub.address} port ${port}: port not enabled after reset, status 0x${rs.hex((status.current).to_u64(), 4)}\n")
+        return true
+    }
+    let speed = status.speed()
+    let tt: Option<os.drivers.usb.device.TtRoute> = if speed == os.drivers.usb.device.DeviceSpeed.High {
+        .None
+    } else if hub.speed == os.drivers.usb.device.DeviceSpeed.High {
+        .Some(os.drivers.usb.device.TtRoute { hub_address: hub.address, port })
+    } else {
+        hub.route.and_then({ move route => route.tt })
+    }
+    let path = rs.or_default(hub.route.map({ move route => route.path })).child(port)
+    let route = os.drivers.usb.device.HubRoute { hub_address: hub.address, hub_port: port, tt, path }
+    if route.needs_split(speed) && !host.supports_split() {
+        os.utils.bootlog.log("USB: hub addr ${hub.address} port ${port}: ${speed.name()}-speed device behind high-speed hub needs split transactions, unsupported\n")
+        return true
+    }
+    os.utils.bootlog.log("USB: hub addr ${hub.address} port ${port}: ${speed.name()}-speed device connected\n")
+    match os.drivers.usb.enumerate.enumerate(mut host, speed, .Some(route), hub.root_port) {
+        .Ok(device) => {
+            if device.device_class == HUB_CLASS {
+                queue.push((device.address, child_depth))
+            }
+        }
+        .Err(error) => log_port_error(hub.address, port, "enumeration", error)
+    }
+    true
+}
+
+priv fn log_port_error(address: u8, port: u8, action: str, error: os.drivers.usb.error.UsbError) needs { hw.Hw } {
+    os.utils.bootlog.log("USB: hub addr ${address} port ${port}: ${action} failed: ${error}\n")
+}
+
+priv fn read_status_or_log(
+    mut host: os.drivers.usb.host.UsbHost,
+    target: os.drivers.usb.device.UsbTarget,
+    address: u8,
+    port: u8,
+) -> Option<PortStatus> needs { hw.Hw } {
+    match read_port_status(mut host, target, port) {
+        .Ok(status) => .Some(status)
+        .Err(error) => {
+            log_port_error(address, port, "status read", error)
+            .None
+        }
+    }
+}
+
+priv fn read_hub_descriptor(mut host: os.drivers.usb.host.UsbHost, target: os.drivers.usb.device.UsbTarget) -> Result<HubInfo, os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    let raw: [u8; 9] = [0u8; 9]
+    host.control_read(target, os.drivers.usb.protocol.SetupPacket.class_in_device(os.drivers.usb.protocol.REQUEST_GET_DESCRIPTOR, os.drivers.usb.protocol.DESCRIPTOR_HUB.to_u16() << 8, 0, HUB_DESCRIPTOR_REQUEST.to_u16()), mut raw)?
+    HubInfo.parse(raw).ok_or(os.drivers.usb.error.UsbError.Buffer)
+}
+
+priv fn read_port_status(mut host: os.drivers.usb.host.UsbHost, target: os.drivers.usb.device.UsbTarget, port: u8) -> Result<PortStatus, os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    let raw: [u8; 4] = [0u8; 4]
+    host.control_read(target, os.drivers.usb.protocol.SetupPacket.class_in_other(os.drivers.usb.protocol.REQUEST_GET_STATUS, 0, port.to_u16(), PORT_STATUS_SIZE.to_u16()), mut raw)?
+    PortStatus.parse(raw).ok_or(os.drivers.usb.error.UsbError.Buffer)
+}
+
+priv fn power_port(mut host: os.drivers.usb.host.UsbHost, target: os.drivers.usb.device.UsbTarget, port: u8) -> Result<(), os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    host.control_write(target, os.drivers.usb.protocol.SetupPacket.class_out_other(os.drivers.usb.protocol.REQUEST_SET_FEATURE, HUB_FEATURE_PORT_POWER, port.to_u16()))
+}
+
+priv fn reset_port(mut host: os.drivers.usb.host.UsbHost, target: os.drivers.usb.device.UsbTarget, port: u8) -> Result<PortStatus, os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    host.control_write(target, os.drivers.usb.protocol.SetupPacket.class_out_other(os.drivers.usb.protocol.REQUEST_SET_FEATURE, HUB_FEATURE_PORT_RESET, port.to_u16()))?
+    os.drivers.usb.delay_ms(PORT_RESET_HOLD_MS)
+    let status = wait_port_reset(mut host, target, port)?
+    clear_port_changes(mut host, target, port, status.change)?
+    os.drivers.usb.delay_ms(PORT_SETTLE_MS)
+    read_port_status(mut host, target, port)
+}
+
+priv fn wait_port_reset(mut host: os.drivers.usb.host.UsbHost, target: os.drivers.usb.device.UsbTarget, port: u8) -> Result<PortStatus, os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    let polls = PORT_RESET_TIMEOUT_MS / PORT_RESET_POLL_MS
+    for _ in 0..polls {
+        os.drivers.usb.delay_ms(PORT_RESET_POLL_MS)
+        let status = read_port_status(mut host, target, port)?
+        if !status.resetting() {
+            return .Ok(status)
+        }
+    }
+    .Err(os.drivers.usb.error.UsbError.Timeout)
+}
+
+priv fn clear_port_changes(
+    mut host: os.drivers.usb.host.UsbHost,
+    target: os.drivers.usb.device.UsbTarget,
+    port: u8,
+    changes: u16,
+) -> Result<(), os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    for bit in 0..16u16 {
+        if changes & 1u16 << bit == 0 {
+            continue
+        }
+        host.control_write(target, os.drivers.usb.protocol.SetupPacket.class_out_other(os.drivers.usb.protocol.REQUEST_CLEAR_FEATURE, HUB_FEATURE_CHANGE_BASE + bit, port.to_u16()))?
+    }
+    .Ok(())
+}
+

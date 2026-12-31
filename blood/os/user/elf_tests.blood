@@ -1,0 +1,158 @@
+namespace os.user.elf
+
+priv const EHDR: u64 = EHDR_SIZE
+
+priv const PHDR: u64 = PHDR_SIZE
+
+priv const PF_R: u32 = 4
+
+priv fn put_u16(mut bytes: [u8], offset: u64, value: u16) {
+    rs.copy(mut bytes[offset..offset + 2], rs.to_le_bytes_u16(value))
+}
+
+priv fn put_u32(mut bytes: [u8], offset: u64, value: u32) {
+    rs.copy(mut bytes[offset..offset + 4], rs.to_le_bytes_u32(value))
+}
+
+priv fn put_u64(mut bytes: [u8], offset: u64, value: u64) {
+    rs.copy(mut bytes[offset..offset + 8], rs.to_le_bytes_u64(value))
+}
+
+priv fn put_header(
+    mut bytes: [u8],
+    index: u64,
+    kind: u32,
+    flags: u32,
+    offset: u64,
+    vaddr: u64,
+    filesz: u64,
+    memsz: u64,
+    align: u64,
+) {
+    let base = EHDR + index * PHDR
+    put_u32(mut bytes, base, kind)
+    put_u32(mut bytes, base + 4, flags)
+    put_u64(mut bytes, base + 8, offset)
+    put_u64(mut bytes, base + 16, vaddr)
+    put_u64(mut bytes, base + 24, vaddr)
+    put_u64(mut bytes, base + 32, filesz)
+    put_u64(mut bytes, base + 40, memsz)
+    put_u64(mut bytes, base + 48, align)
+}
+
+priv fn image() -> Vec<u8> {
+    let bytes = Vec.filled(0x400, 0u8)
+    rs.copy(mut bytes[0..4], b"\x7fELF")
+    bytes[4] = 2
+    bytes[5] = 1
+    bytes[6] = 1
+    put_u16(mut bytes, 16, ET_DYN)
+    put_u16(mut bytes, 18, EM_X86_64)
+    put_u32(mut bytes, 20, 1)
+    put_u64(mut bytes, 24, 0x100)
+    put_u64(mut bytes, 32, EHDR)
+    put_u16(mut bytes, 52, EHDR.to_u16())
+    put_u16(mut bytes, 54, PHDR.to_u16())
+    put_u16(mut bytes, 56, 2)
+    put_header(mut bytes, 0, PT_LOAD, PF_R | PF_X, 0, 0, 0x200, 0x200, 0x1000)
+    put_header(mut bytes, 1, PT_LOAD, PF_R | PF_W, 0x200, 0x200, 8, 16, 0x1000)
+    bytes
+}
+
+test "parses a valid pie image" {
+    let bytes = image()
+    let elf = rs.unwrap_ok(ElfImage.parse(bytes))
+    assert elf.is_pie()
+    assert elf.entry() == 0x100
+    assert elf.program_headers().len() == 2
+    assert elf.program_headers()[0].kind == PT_LOAD
+    assert elf.program_headers()[1].memsz == 16
+    assert elf.segment_bytes(elf.program_headers()[1]).len() == 8
+}
+
+test "rejects bad magic" {
+    let bytes = image()
+    bytes[0] = 0
+    assert rs.unwrap_err(ElfImage.parse(bytes)) == ElfError.BadMagic
+}
+
+test "rejects truncated header" {
+    let bytes = Vec.filled(16, 0u8)
+    assert rs.unwrap_err(ElfImage.parse(bytes)) == ElfError.TooSmall
+}
+
+test "rejects unsupported machine" {
+    let bytes = image()
+    put_u16(mut bytes, 18, 3)
+    assert rs.unwrap_err(ElfImage.parse(bytes)) == ElfError.UnsupportedMachine
+}
+
+test "rejects filesz larger than memsz" {
+    let bytes = image()
+    put_header(mut bytes, 1, PT_LOAD, PF_R, 0x200, 0x200, 32, 16, 0x1000)
+    assert rs.unwrap_err(ElfImage.parse(bytes)) == ElfError.SegmentLargerThanFile
+}
+
+test "rejects segment outside file" {
+    let bytes = image()
+    put_header(mut bytes, 1, PT_LOAD, PF_R, 0x300, 0x300, 0x200, 0x200, 0x1000)
+    assert rs.unwrap_err(ElfImage.parse(bytes)) == ElfError.SegmentOutOfRange
+}
+
+test "rejects writable executable segment" {
+    let bytes = image()
+    put_header(mut bytes, 0, PT_LOAD, PF_R | PF_W | PF_X, 0, 0, 0x200, 0x200, 0x1000)
+    assert rs.unwrap_err(ElfImage.parse(bytes)) == ElfError.WritableExecutable
+}
+
+test "rejects incongruent segment" {
+    let bytes = image()
+    put_header(mut bytes, 1, PT_LOAD, PF_R, 0x200, 0x300, 8, 16, 0x1000)
+    assert rs.unwrap_err(ElfImage.parse(bytes)) == ElfError.SegmentMisaligned
+}
+
+test "rejects bad alignment" {
+    let bytes = image()
+    put_header(mut bytes, 1, PT_LOAD, PF_R, 0x200, 0x200, 8, 16, 0x3000)
+    assert rs.unwrap_err(ElfImage.parse(bytes)) == ElfError.BadAlignment
+}
+
+test "rejects header table outside file" {
+    let bytes = image()
+    put_u64(mut bytes, 32, 0x3F0)
+    assert rs.unwrap_err(ElfImage.parse(bytes)) == ElfError.ProgramHeaderOutOfRange
+}
+
+test "rejects zero program headers" {
+    let bytes = image()
+    put_u16(mut bytes, 56, 0)
+    assert rs.unwrap_err(ElfImage.parse(bytes)) == ElfError.NoProgramHeaders
+}
+
+test "rejects several dynamic segments" {
+    let bytes = image()
+    put_u16(mut bytes, 56, 3)
+    put_header(mut bytes, 1, PT_DYNAMIC, PF_R, 0x200, 0x200, 16, 16, 1)
+    put_header(mut bytes, 2, PT_DYNAMIC, PF_R, 0x220, 0x220, 16, 16, 1)
+    assert rs.unwrap_err(ElfImage.parse(bytes)) == ElfError.BadDynamic
+}
+
+test "accepts a zero length load segment" {
+    let bytes = image()
+    put_header(mut bytes, 1, PT_LOAD, PF_R, 0x200, 0x200, 0, 0, 0x1000)
+    let elf = rs.unwrap_ok(ElfImage.parse(bytes))
+    assert elf.program_headers()[1].memsz == 0
+}
+
+test "rejects a segment file range that overflows" {
+    let bytes = image()
+    put_header(mut bytes, 1, PT_LOAD, PF_R, u64.MAX - 4, 0x200, 8, 8, 1)
+    assert rs.unwrap_err(ElfImage.parse(bytes)) == ElfError.SegmentOutOfRange
+}
+
+test "rejects a segment address range that overflows" {
+    let bytes = image()
+    put_header(mut bytes, 1, PT_LOAD, PF_R, 0x200, u64.MAX - 4, 8, 8, 1)
+    assert rs.unwrap_err(ElfImage.parse(bytes)) == ElfError.SegmentOverflow
+}
+

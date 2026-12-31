@@ -1,0 +1,13 @@
+namespace os.user.file_buffer
+
+pub fn read_buffered(data: [u8], mut offset: u64, mut out: [u8], chunk: u64) -> u64 {
+    if out.is_empty() || offset >= data.len() {
+        return 0
+    }
+    let available = data.len() - offset
+    let count = std.num.min(std.num.min(available, out.len()), chunk)
+    rs.copy(mut out[..count], data[offset..offset + count])
+    offset += count
+    count
+}
+

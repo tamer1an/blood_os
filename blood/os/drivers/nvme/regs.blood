@@ -1,0 +1,166 @@
+namespace os.drivers.nvme.regs
+
+pub const CAP: u64 = 0x00
+
+pub const CC: u64 = 0x14
+
+pub const CSTS: u64 = 0x1C
+
+pub const AQA: u64 = 0x24
+
+pub const ASQ: u64 = 0x28
+
+pub const ACQ: u64 = 0x30
+
+pub const CAP_MQES_MASK: u64 = 0xFFFF
+
+pub const CAP_DSTRD_SHIFT: u64 = 32
+
+pub const CAP_DSTRD_MASK: u64 = 0xF
+
+pub const CC_EN: u32 = 1
+
+pub const CC_IOSQES: u32 = 6u32 << 16
+
+pub const CC_IOCQES: u32 = 4u32 << 20
+
+pub const CSTS_RDY: u32 = 1
+
+pub const QUEUE_DBL_REGION: u64 = 0x1000
+
+pub const ADMIN_QUEUE_ENTRIES: u32 = 8
+
+pub const IO_QUEUE_ENTRIES: u32 = 16
+
+pub const QUEUE_ENTRY_SQ_BYTES: u64 = 64
+
+pub const QUEUE_ENTRY_CQ_BYTES: u64 = 16
+
+pub const IDENTIFY_DATA_BYTES: u64 = 4096
+
+pub const OP_CREATE_IO_SQ: u8 = 0x01
+
+pub const OP_CREATE_IO_CQ: u8 = 0x05
+
+pub const OP_IDENTIFY: u8 = 0x06
+
+pub const OP_FLUSH: u8 = 0x00
+
+pub const OP_IO_READ: u8 = 0x02
+
+pub const OP_IO_WRITE: u8 = 0x01
+
+pub const CNS_CONTROLLER: u32 = 1
+
+pub const CNS_NAMESPACE: u32 = 0
+
+pub const NSID_FIRST: u32 = 1
+
+pub const STATUS_SUCCESS: u32 = 0
+
+pub struct NvmeRegs {
+    pub base: u64
+}
+
+pub fn NvmeRegs.new(base: u64) -> NvmeRegs {
+    NvmeRegs { base }
+}
+
+pub fn NvmeRegs.read(this: NvmeRegs, offset: u64) -> u32 needs { hw.Hw } {
+    hw.Hw.r32(this.base + offset)
+}
+
+pub fn NvmeRegs.write(this: NvmeRegs, offset: u64, value: u32) needs { hw.Hw } {
+    hw.Hw.w32(this.base + offset, value)
+}
+
+pub fn NvmeRegs.read64(this: NvmeRegs, offset: u64) -> u64 needs { hw.Hw } {
+    let low = this.read(offset).to_u64()
+    let high = this.read(offset + 4).to_u64()
+    low | high << 32
+}
+
+pub fn NvmeRegs.write64(this: NvmeRegs, offset: u64, value: u64) needs { hw.Hw } {
+    this.write(offset, value.to_u32())
+    this.write(offset + 4, (value >> 32).to_u32())
+}
+
+pub fn NvmeRegs.doorbell_offset(this: NvmeRegs, queue_id: u32, completion: bool, stride: u64) -> u64 {
+    let slot = 2 * queue_id.to_u64() + rs.bool_u64(completion)
+    QUEUE_DBL_REGION + slot * stride
+}
+
+
+@repr(C)
+@derive(Copy)
+pub struct SubmissionEntry {
+    pub f0: [u32; 16]
+}
+
+pub fn SubmissionEntry.zeroed() -> SubmissionEntry {
+    SubmissionEntry { f0: [0u32; 16] }
+}
+
+pub fn SubmissionEntry.base(mut this: SubmissionEntry, opc: u8, cid: u16, nsid: u32, prp1: u64) {
+    this.f0[0] = cid.to_u32() << 16 | opc.to_u32()
+    this.f0[1] = nsid
+    this.f0[6] = prp1.to_u32()
+    this.f0[7] = (prp1 >> 32).to_u32()
+}
+
+pub fn SubmissionEntry.identify(mut this: SubmissionEntry, cid: u16, nsid: u32, cns: u32, prp1: u64) {
+    this.base(OP_IDENTIFY, cid, nsid, prp1)
+    this.f0[10] = cns
+}
+
+pub fn SubmissionEntry.create_io_cq(mut this: SubmissionEntry, cid: u16, cqid: u32, qsize: u32, prp1: u64) {
+    this.base(OP_CREATE_IO_CQ, cid, 0, prp1)
+    this.f0[10] = cqid | qsize - 1 << 16
+    this.f0[11] = 1
+}
+
+pub fn SubmissionEntry.create_io_sq(mut this: SubmissionEntry, cid: u16, sqid: u32, qsize: u32, cqid: u32, prp1: u64) {
+    this.base(OP_CREATE_IO_SQ, cid, 0, prp1)
+    this.f0[10] = sqid | qsize - 1 << 16
+    this.f0[11] = 1 | cqid << 16
+}
+
+pub fn SubmissionEntry.io(mut this: SubmissionEntry, opc: u8, cid: u16, nsid: u32, lba: u64, blocks: u16, prp1: u64, prp2: u64) {
+    this.base(opc, cid, nsid, prp1)
+    this.f0[8] = prp2.to_u32()
+    this.f0[9] = (prp2 >> 32).to_u32()
+    this.f0[10] = lba.to_u32()
+    this.f0[11] = (lba >> 32).to_u32()
+    this.f0[12] = (blocks - 1).to_u32()
+}
+
+pub fn SubmissionEntry.flush(mut this: SubmissionEntry, cid: u16, nsid: u32) {
+    this.base(OP_FLUSH, cid, nsid, 0)
+}
+
+
+@repr(C)
+@derive(Copy)
+pub struct CompletionEntry {
+    pub f0: [u32; 4]
+}
+
+pub fn CompletionEntry.phase(this: CompletionEntry) -> u8 {
+    (this.f0[3] >> 16 & 1).to_u8()
+}
+
+pub fn CompletionEntry.status(this: CompletionEntry) -> u32 {
+    this.f0[3] >> 17 & 0x7FFF
+}
+
+pub fn CompletionEntry.cid(this: CompletionEntry) -> u16 {
+    this.f0[3].to_u16()
+}
+
+
+pub fn parse_ascii_field(data: [u8], offset: u64, len: u64) -> str {
+    let end = std.num.min((offset + len), data.len())
+    let raw: str = rs.from_utf8(data[offset..end]).unwrap_or("")
+    raw.trim().clone()
+}
+

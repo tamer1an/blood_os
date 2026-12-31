@@ -1,0 +1,131 @@
+namespace os.drivers.usb.ohci_desc
+
+pub const ED_FUNCTION_MASK: u32 = 0x0000_007f
+
+pub const ED_ENDPOINT_SHIFT: u32 = 7
+
+pub const ED_DIRECTION_SHIFT: u32 = 11
+
+pub const ED_LOW_SPEED: u32 = 1u32 << 13
+
+pub const ED_MAX_PACKET_SHIFT: u32 = 16
+
+pub const ED_HALTED: u32 = 1u32 << 0
+
+pub const ED_TOGGLE: u32 = 1u32 << 1
+
+pub const TD_CC_MASK: u32 = 0xf000_0000
+
+pub const TD_CC_NOT_ACCESSED: u32 = 0xf000_0000
+
+pub const TD_ROUND: u32 = 1u32 << 18
+
+pub const TD_DP_SETUP: u32 = 0x0000_0000
+
+pub const TD_DP_OUT: u32 = 0x0008_0000
+
+pub const TD_DP_IN: u32 = 0x0010_0000
+
+pub const TD_TOGGLE_DATA0: u32 = 0x0200_0000
+
+pub const TD_TOGGLE_DATA1: u32 = 0x0300_0000
+
+pub const TD_TOGGLE_ENDPOINT: u32 = 0x0000_0000
+
+pub const CC_NO_ERROR: u8 = 0x00
+
+pub const CC_STALL: u8 = 0x04
+
+pub const CC_DEVICE_NOT_RESPONDING: u8 = 0x05
+
+pub const CC_DATA_OVERRUN: u8 = 0x08
+
+pub const CC_DATA_UNDERRUN: u8 = 0x09
+
+pub const CC_BUFFER_OVERRUN: u8 = 0x0c
+
+pub const CC_BUFFER_UNDERRUN: u8 = 0x0d
+
+pub const CC_NOT_ACCESSED: u8 = 0x0f
+
+pub const PERIODIC_SLOTS: u64 = 32
+
+@derive(Copy, Eq, Show)
+pub enum Direction {
+    Out
+    In
+}
+
+pub fn Direction.flip(this: Direction) -> Direction {
+    match this {
+        Direction.Out => Direction.In
+        Direction.In => Direction.Out
+    }
+}
+
+pub fn Direction.info_bit(this: Direction) -> u32 {
+    match this {
+        Direction.Out => 1u32 << ED_DIRECTION_SHIFT
+        Direction.In => 2u32 << ED_DIRECTION_SHIFT
+    }
+}
+
+pub fn Direction.pid(this: Direction) -> u32 {
+    match this {
+        Direction.Out => TD_DP_OUT
+        Direction.In => TD_DP_IN
+    }
+}
+
+
+pub fn endpoint_info(address: u8, endpoint: u8, direction: Option<Direction>, low_speed: bool, max_packet: u16) -> u32 {
+    let info = address.to_u32() & ED_FUNCTION_MASK | (endpoint.to_u32() & 0x0f) << ED_ENDPOINT_SHIFT | (max_packet.to_u32() & 0x07ff) << ED_MAX_PACKET_SHIFT
+    if direction is .Some(direction) {
+        info |= direction.info_bit()
+    }
+    if low_speed {
+        info |= ED_LOW_SPEED
+    }
+    info
+}
+
+pub fn setup_info() -> u32 {
+    TD_CC_NOT_ACCESSED | TD_DP_SETUP | TD_TOGGLE_DATA0
+}
+
+pub fn data_info(direction: Direction) -> u32 {
+    TD_CC_NOT_ACCESSED | TD_ROUND | direction.pid() | TD_TOGGLE_DATA1
+}
+
+pub fn status_info(direction: Direction) -> u32 {
+    TD_CC_NOT_ACCESSED | direction.pid() | TD_TOGGLE_DATA1
+}
+
+pub fn transfer_info(direction: Direction) -> u32 {
+    TD_CC_NOT_ACCESSED | TD_ROUND | direction.pid() | TD_TOGGLE_ENDPOINT
+}
+
+pub fn condition_code(info: u32) -> u8 {
+    ((info & TD_CC_MASK) >> 28).to_u8()
+}
+
+pub fn is_success(code: u8) -> bool {
+    (code is CC_NO_ERROR | CC_DATA_UNDERRUN)
+}
+
+pub fn transferred(length: u64, current_buffer: u32, buffer: u64) -> u64 {
+    if current_buffer == 0 {
+        return length
+    }
+    std.num.min(current_buffer.to_u64().saturating_sub(buffer), length)
+}
+
+pub fn periodic_interval(raw: u8) -> u64 {
+    let raw = std.num.clamp(raw.to_u64(), 1, PERIODIC_SLOTS)
+    let interval: u64 = 1
+    while interval * 2 <= raw {
+        interval *= 2
+    }
+    interval
+}
+

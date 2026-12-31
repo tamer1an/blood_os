@@ -1,0 +1,19 @@
+/// Hands the CPU to a user program.
+namespace os.user.entry
+
+/// Where each CPU keeps the registers `hw_user_resume` loads.
+pub const CONTEXTS: hw.AtomicsU64 = hw.AtomicsU64 { slot: 283, len: 32 }
+
+pub fn init_cpu(index: u64) -> bool needs { hw.Hw } {
+    let addr = hw.Hw.dma_alloc(os.user.context.CONTEXT_BYTES, 16)
+    CONTEXTS.at(index).store(addr)
+    addr != 0
+}
+
+/// Runs the program until it gives up the CPU; what it wanted is in `os.user.syscall.take_event`.
+pub fn resume(context: os.user.context.UserContext, state: os.fpu.FpuState) needs { hw.Hw } {
+    let addr = CONTEXTS.at(os.cpu_.current()).load()
+    context.store(addr)
+    os.fpu.bind_current(state)
+    hw.Hw.user_resume(addr)
+}

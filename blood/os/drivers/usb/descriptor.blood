@@ -1,0 +1,120 @@
+namespace os.drivers.usb.descriptor
+
+pub struct DeviceDescriptor {
+    pub device_class: u8
+    pub vendor_id: u16
+    pub product_id: u16
+}
+
+pub fn DeviceDescriptor.parse(data: [u8]) -> Option<DeviceDescriptor> {
+    if data.len() < os.drivers.usb.protocol.DEVICE_DESCRIPTOR_SIZE || data[0].to_u64() != os.drivers.usb.protocol.DEVICE_DESCRIPTOR_SIZE {
+        return .None
+    }
+    .Some(DeviceDescriptor {
+        device_class: data[4],
+        vendor_id: std.bytes.load_u16_le(data, 8),
+        product_id: std.bytes.load_u16_le(data, 10),
+    })
+}
+
+
+pub struct ConfigDescriptor {
+    pub num_interfaces: u8
+    pub config_value: u8
+    pub total_length: u16
+}
+
+pub fn ConfigDescriptor.parse(data: [u8]) -> Option<ConfigDescriptor> {
+    if data.len() < os.drivers.usb.protocol.CONFIG_DESCRIPTOR_HEADER_SIZE || data[0].to_u64() != os.drivers.usb.protocol.CONFIG_DESCRIPTOR_HEADER_SIZE {
+        return .None
+    }
+    .Some(ConfigDescriptor {
+        num_interfaces: data[4],
+        config_value: data[5],
+        total_length: std.bytes.load_u16_le(data, 2),
+    })
+}
+
+
+@derive(Copy)
+pub struct EndpointDescriptor {
+    pub address: u8
+    pub transfer_type: u8
+    pub max_packet: u16
+    pub interval: u8
+}
+
+pub struct InterfaceDescriptor {
+    pub number: u8
+    pub class: u8
+    pub subclass: u8
+    pub protocol: u8
+    pub report_descriptor_len: u16
+    pub endpoints: Vec<EndpointDescriptor>
+}
+
+pub fn read_config(mut host: os.drivers.usb.host.UsbHost, target: os.drivers.usb.device.UsbTarget) -> Result<Vec<u8>, os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    let header: [u8; 9] = [0u8; 9]
+    host.control_read(target, os.drivers.usb.protocol.SetupPacket.get_descriptor(os.drivers.usb.protocol.DESCRIPTOR_CONFIGURATION, 0, os.drivers.usb.protocol.CONFIG_DESCRIPTOR_HEADER_SIZE.to_u16()), mut header)?
+    let config: ConfigDescriptor = ConfigDescriptor.parse(header).ok_or(os.drivers.usb.error.UsbError.Buffer)?
+    let length = std.num.min(config.total_length.to_u64(), host.max_transfer())
+    if length < os.drivers.usb.protocol.CONFIG_DESCRIPTOR_HEADER_SIZE {
+        return .Err(os.drivers.usb.error.UsbError.Buffer)
+    }
+    let raw: Vec<u8> = Vec.filled(length, 0u8)
+    host.control_read(target, os.drivers.usb.protocol.SetupPacket.get_descriptor(os.drivers.usb.protocol.DESCRIPTOR_CONFIGURATION, 0, length.to_u16()), mut raw)?
+    .Ok(raw)
+}
+
+pub fn parse_interfaces(data: [u8]) -> Vec<InterfaceDescriptor> {
+    let interfaces: Vec<InterfaceDescriptor> = Vec.new()
+    let offset: u64 = 0
+    while offset + 2 <= data.len() {
+        let length = data[offset].to_u64()
+        if length < 2 || offset + length > data.len() {
+            break
+        }
+        let body: [u8] = data[offset..offset + length]
+        match body[1] {
+            os.drivers.usb.protocol.DESCRIPTOR_INTERFACE if length >= os.drivers.usb.protocol.INTERFACE_DESCRIPTOR_SIZE => {
+                interfaces.push(InterfaceDescriptor {
+                    number: body[2],
+                    class: body[5],
+                    subclass: body[6],
+                    protocol: body[7],
+                    report_descriptor_len: 0,
+                    endpoints: Vec.new(),
+                })
+            }
+            os.drivers.usb.protocol.DESCRIPTOR_HID if length >= 9 => {
+                if !interfaces.is_empty() {
+                    let count = body[5].to_u64()
+                    for index in 0..count {
+                        let at = 6 + index * 3
+                        if at + 3 > length {
+                            break
+                        }
+                        if body[at] == os.drivers.usb.protocol.DESCRIPTOR_HID_REPORT {
+                            interfaces[interfaces.len() - 1].report_descriptor_len = std.bytes.load_u16_le(body, at + 1)
+                            break
+                        }
+                    }
+                }
+            }
+            os.drivers.usb.protocol.DESCRIPTOR_ENDPOINT if length >= os.drivers.usb.protocol.ENDPOINT_DESCRIPTOR_SIZE => {
+                if !interfaces.is_empty() {
+                    interfaces[interfaces.len() - 1].endpoints.push(EndpointDescriptor {
+                        address: body[2],
+                        transfer_type: body[3] & os.drivers.usb.protocol.ENDPOINT_TRANSFER_MASK,
+                        max_packet: std.bytes.load_u16_le(body, 4) & 0x07ff,
+                        interval: body[6],
+                    })
+                }
+            }
+            _ => {}
+        }
+        offset += length
+    }
+    interfaces
+}
+

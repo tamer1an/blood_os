@@ -1,0 +1,42 @@
+namespace os.drivers.usb.dma
+
+pub const DMA_PAGE_BYTES: u64 = 4096
+
+pub struct DmaMemory {
+    pub phys_base: u64
+}
+
+pub fn DmaMemory.new(pages: u64) -> Option<DmaMemory> needs { hw.Hw } {
+    let base = hw.Hw.dma_alloc(pages * DMA_PAGE_BYTES, DMA_PAGE_BYTES)
+    if base == 0 {
+        return .None
+    }
+    .Some(DmaMemory { phys_base: base })
+}
+
+pub fn DmaMemory.page(this: DmaMemory, index: u64) -> u64 {
+    this.phys_base + index * DMA_PAGE_BYTES
+}
+
+pub fn DmaMemory.read_dword(this: DmaMemory, page: u64, offset: u64) -> u32 needs { hw.Hw } {
+    hw.Hw.r32(this.page(page) + offset)
+}
+
+pub fn DmaMemory.write_dword(this: DmaMemory, page: u64, offset: u64, value: u32) needs { hw.Hw } {
+    hw.Hw.w32(this.page(page) + offset, value)
+}
+
+/// Only once the controller can no longer reach the memory.
+pub fn DmaMemory.release(this: DmaMemory) needs { hw.Hw } {
+    hw.Hw.dma_free(this.phys_base)
+}
+
+
+pub fn read_dword_at(address: u64) -> u32 needs { hw.Hw } {
+    hw.Hw.r32(address)
+}
+
+pub fn write_dword_at(address: u64, value: u32) needs { hw.Hw } {
+    hw.Hw.w32(address, value)
+}
+

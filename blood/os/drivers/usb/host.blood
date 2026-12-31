@@ -36,3 +36,556 @@ pub enum PortEvent {
     Removed { location: PortLocation }
 }
 
+/// One USB controller of any kind. A call that changes it takes the controller out and puts it back.
+pub enum UsbHost {
+    Uhci(os.drivers.usb.hcd_uhci.UhciHost)
+    Ohci(os.drivers.usb.hcd_ohci.OhciHost)
+    Ehci(os.drivers.usb.hcd_ehci.EhciHost)
+    Xhci(os.drivers.usb.hcd_xhci.XhciHost)
+}
+
+pub fn UsbHost.name(this: UsbHost) -> str needs { hw.Hw } {
+    match this {
+        .Uhci(x) => x.name()
+        .Ohci(x) => x.name()
+        .Ehci(x) => x.name()
+        .Xhci(x) => x.name()
+    }
+}
+
+pub fn UsbHost.location(this: UsbHost) -> (u8, u8, u8) needs { hw.Hw } {
+    match this {
+        .Uhci(x) => x.location()
+        .Ohci(x) => x.location()
+        .Ehci(x) => x.location()
+        .Xhci(x) => x.location()
+    }
+}
+
+pub fn UsbHost.summary(this: UsbHost) -> str needs { hw.Hw } {
+    match this {
+        .Xhci(x) => x.summary()
+        .Uhci(_) | .Ohci(_) | .Ehci(_) => ""
+    }
+}
+
+pub fn UsbHost.diagnostics(this: UsbHost, emit: (str) -> ()) needs { hw.Hw } {
+    match this {
+        .Xhci(x) => x.diagnostics(emit)
+        .Uhci(_) | .Ohci(_) | .Ehci(_) => {}
+    }
+}
+
+pub fn UsbHost.log_interrupt_state(this: UsbHost) needs { hw.Hw } {
+    match this {
+        .Ehci(x) => x.log_interrupt_state()
+        .Uhci(_) | .Ohci(_) | .Xhci(_) => {}
+    }
+}
+
+pub fn UsbHost.devices(this: UsbHost) -> Vec<os.drivers.usb.device.UsbDevice> needs { hw.Hw } {
+    match this {
+        .Uhci(x) => x.devices().to_vec()
+        .Ohci(x) => x.devices().to_vec()
+        .Ehci(x) => x.devices().to_vec()
+        .Xhci(x) => x.devices().to_vec()
+    }
+}
+
+pub fn UsbHost.control_read(mut this: UsbHost, target: os.drivers.usb.device.UsbTarget, setup: os.drivers.usb.protocol.SetupPacket, mut out: [u8]) -> Result<(), os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    let out_: Option<Result<(), os.drivers.usb.error.UsbError>> = .None
+    this = match move this {
+        .Uhci(x) => {
+            out_ = .Some(x.control_read(target, setup, mut out))
+            .Uhci(x)
+        }
+        .Ohci(x) => {
+            out_ = .Some(x.control_read(target, setup, mut out))
+            .Ohci(x)
+        }
+        .Ehci(x) => {
+            out_ = .Some(x.control_read(target, setup, mut out))
+            .Ehci(x)
+        }
+        .Xhci(x) => {
+            out_ = .Some(x.control_read(target, setup, mut out))
+            .Xhci(x)
+        }
+    }
+    rs.unwrap(out_)
+}
+
+pub fn UsbHost.control_write(mut this: UsbHost, target: os.drivers.usb.device.UsbTarget, setup: os.drivers.usb.protocol.SetupPacket) -> Result<(), os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    let out_: Option<Result<(), os.drivers.usb.error.UsbError>> = .None
+    this = match move this {
+        .Uhci(x) => {
+            out_ = .Some(x.control_write(target, setup))
+            .Uhci(x)
+        }
+        .Ohci(x) => {
+            out_ = .Some(x.control_write(target, setup))
+            .Ohci(x)
+        }
+        .Ehci(x) => {
+            out_ = .Some(x.control_write(target, setup))
+            .Ehci(x)
+        }
+        .Xhci(x) => {
+            out_ = .Some(x.control_write(target, setup))
+            .Xhci(x)
+        }
+    }
+    rs.unwrap(out_)
+}
+
+pub fn UsbHost.control_write_data(mut this: UsbHost, target: os.drivers.usb.device.UsbTarget, setup: os.drivers.usb.protocol.SetupPacket, data: [u8]) -> Result<(), os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    let out_: Option<Result<(), os.drivers.usb.error.UsbError>> = .None
+    this = match move this {
+        .Uhci(x) => {
+            out_ = .Some(x.control_write_data(target, setup, data))
+            .Uhci(x)
+        }
+        .Ohci(x) => {
+            out_ = .Some(x.control_write_data(target, setup, data))
+            .Ohci(x)
+        }
+        .Ehci(x) => {
+            out_ = .Some(x.control_write_data(target, setup, data))
+            .Ehci(x)
+        }
+        .Xhci(x) => {
+            out_ = .Some(x.control_write_data(target, setup, data))
+            .Xhci(x)
+        }
+    }
+    rs.unwrap(out_)
+}
+
+pub fn UsbHost.open_interrupt(mut this: UsbHost, target: os.drivers.usb.device.UsbTarget, endpoint: u8, max_packet: u16, interval: u8) -> Option<u8> needs { hw.Hw } {
+    let out_: Option<Option<u8>> = .None
+    this = match move this {
+        .Uhci(x) => {
+            out_ = .Some(x.open_interrupt(target, endpoint, max_packet, interval))
+            .Uhci(x)
+        }
+        .Ohci(x) => {
+            out_ = .Some(x.open_interrupt(target, endpoint, max_packet, interval))
+            .Ohci(x)
+        }
+        .Ehci(x) => {
+            out_ = .Some(x.open_interrupt(target, endpoint, max_packet, interval))
+            .Ehci(x)
+        }
+        .Xhci(x) => {
+            out_ = .Some(x.open_interrupt(target, endpoint, max_packet, interval))
+            .Xhci(x)
+        }
+    }
+    rs.unwrap(out_)
+}
+
+pub fn UsbHost.interrupt_in(mut this: UsbHost, pipe: u8, toggle: bool, mut out: [u8]) -> Result<Option<u64>, os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    if (this is .Xhci(_)) {
+        return .Err(.Unsupported)
+    }
+    let out_: Option<Result<Option<u64>, os.drivers.usb.error.UsbError>> = .None
+    this = match move this {
+        .Uhci(x) => {
+            out_ = .Some(x.interrupt_in(pipe, toggle, mut out))
+            .Uhci(x)
+        }
+        .Ohci(x) => {
+            out_ = .Some(x.interrupt_in(pipe, toggle, mut out))
+            .Ohci(x)
+        }
+        .Ehci(x) => {
+            out_ = .Some(x.interrupt_in(pipe, toggle, mut out))
+            .Ehci(x)
+        }
+        other => other
+    }
+    rs.unwrap(out_)
+}
+
+pub fn UsbHost.open_bulk(mut this: UsbHost, target: os.drivers.usb.device.UsbTarget, endpoint: u8, max_packet: u16) -> Option<u8> needs { hw.Hw } {
+    let out_: Option<Option<u8>> = .None
+    this = match move this {
+        .Uhci(x) => {
+            out_ = .Some(x.open_bulk(target, endpoint, max_packet))
+            .Uhci(x)
+        }
+        .Ohci(x) => {
+            out_ = .Some(x.open_bulk(target, endpoint, max_packet))
+            .Ohci(x)
+        }
+        .Ehci(x) => {
+            out_ = .Some(x.open_bulk(target, endpoint, max_packet))
+            .Ehci(x)
+        }
+        .Xhci(x) => {
+            out_ = .Some(x.open_bulk(target, endpoint, max_packet))
+            .Xhci(x)
+        }
+    }
+    rs.unwrap(out_)
+}
+
+pub fn UsbHost.bulk_out(mut this: UsbHost, pipe: u8, data: [u8]) -> Result<u64, os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    let out_: Option<Result<u64, os.drivers.usb.error.UsbError>> = .None
+    this = match move this {
+        .Uhci(x) => {
+            out_ = .Some(x.bulk_out(pipe, data))
+            .Uhci(x)
+        }
+        .Ohci(x) => {
+            out_ = .Some(x.bulk_out(pipe, data))
+            .Ohci(x)
+        }
+        .Ehci(x) => {
+            out_ = .Some(x.bulk_out(pipe, data))
+            .Ehci(x)
+        }
+        .Xhci(x) => {
+            out_ = .Some(x.bulk_out(pipe, data))
+            .Xhci(x)
+        }
+    }
+    rs.unwrap(out_)
+}
+
+pub fn UsbHost.bulk_in(mut this: UsbHost, pipe: u8, mut out: [u8]) -> Result<u64, os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    let out_: Option<Result<u64, os.drivers.usb.error.UsbError>> = .None
+    this = match move this {
+        .Uhci(x) => {
+            out_ = .Some(x.bulk_in(pipe, mut out))
+            .Uhci(x)
+        }
+        .Ohci(x) => {
+            out_ = .Some(x.bulk_in(pipe, mut out))
+            .Ohci(x)
+        }
+        .Ehci(x) => {
+            out_ = .Some(x.bulk_in(pipe, mut out))
+            .Ehci(x)
+        }
+        .Xhci(x) => {
+            out_ = .Some(x.bulk_in(pipe, mut out))
+            .Xhci(x)
+        }
+    }
+    rs.unwrap(out_)
+}
+
+pub fn UsbHost.abort_pipe(mut this: UsbHost, pipe: u8) -> Result<(), os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    if (this is .Uhci(_) | .Ohci(_) | .Ehci(_)) {
+        return .Ok(())
+    }
+    let out_: Option<Result<(), os.drivers.usb.error.UsbError>> = .None
+    this = match move this {
+        .Xhci(x) => {
+            out_ = .Some(x.abort_pipe(pipe))
+            .Xhci(x)
+        }
+        other => other
+    }
+    rs.unwrap(out_)
+}
+
+pub fn UsbHost.close_pipe(mut this: UsbHost, pipe: u8) needs { hw.Hw } {
+    this = match move this {
+        .Uhci(x) => {
+            x.close_pipe(pipe)
+            .Uhci(x)
+        }
+        .Ohci(x) => {
+            x.close_pipe(pipe)
+            .Ohci(x)
+        }
+        .Ehci(x) => {
+            x.close_pipe(pipe)
+            .Ehci(x)
+        }
+        .Xhci(x) => {
+            x.close_pipe(pipe)
+            .Xhci(x)
+        }
+    }
+}
+
+pub fn UsbHost.reset_toggle(mut this: UsbHost, pipe: u8) needs { hw.Hw } {
+    this = match move this {
+        .Uhci(x) => {
+            x.reset_toggle(pipe)
+            .Uhci(x)
+        }
+        .Ohci(x) => {
+            x.reset_toggle(pipe)
+            .Ohci(x)
+        }
+        .Ehci(x) => {
+            x.reset_toggle(pipe)
+            .Ehci(x)
+        }
+        .Xhci(x) => {
+            x.reset_toggle(pipe)
+            .Xhci(x)
+        }
+    }
+}
+
+pub fn UsbHost.set_budget(mut this: UsbHost, budget: os.drivers.usb.Budget) needs { hw.Hw } {
+    this = match move this {
+        .Uhci(x) => {
+            x.set_budget(budget)
+            .Uhci(x)
+        }
+        .Ohci(x) => {
+            x.set_budget(budget)
+            .Ohci(x)
+        }
+        .Ehci(x) => {
+            x.set_budget(budget)
+            .Ehci(x)
+        }
+        .Xhci(x) => {
+            x.set_budget(budget)
+            .Xhci(x)
+        }
+    }
+}
+
+pub fn UsbHost.max_transfer(this: UsbHost) -> u64 needs { hw.Hw } {
+    match this {
+        .Uhci(x) => x.max_transfer()
+        .Ohci(x) => x.max_transfer()
+        .Ehci(x) => x.max_transfer()
+        .Xhci(x) => x.max_transfer()
+    }
+}
+
+pub fn UsbHost.bulk_limit(this: UsbHost) -> u64 needs { hw.Hw } {
+    match this {
+        .Uhci(x) => x.bulk_limit()
+        .Ohci(x) => x.bulk_limit()
+        .Ehci(x) => x.bulk_limit()
+        .Xhci(x) => x.bulk_limit()
+    }
+}
+
+pub fn UsbHost.supports_split(this: UsbHost) -> bool needs { hw.Hw } {
+    match this {
+        .Ehci(x) => x.supports_split()
+        .Xhci(x) => x.supports_split()
+        .Uhci(_) | .Ohci(_) => false
+    }
+}
+
+pub fn UsbHost.sends_set_address(this: UsbHost) -> bool needs { hw.Hw } {
+    match this {
+        .Xhci(x) => x.sends_set_address()
+        .Uhci(_) | .Ohci(_) | .Ehci(_) => true
+    }
+}
+
+pub fn UsbHost.set_endpoint_zero_mps(mut this: UsbHost, target: os.drivers.usb.device.UsbTarget) -> Result<(), os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    if (this is .Uhci(_) | .Ohci(_) | .Ehci(_)) {
+        return .Ok(())
+    }
+    let out_: Option<Result<(), os.drivers.usb.error.UsbError>> = .None
+    this = match move this {
+        .Xhci(x) => {
+            out_ = .Some(x.set_endpoint_zero_mps(target))
+            .Xhci(x)
+        }
+        other => other
+    }
+    rs.unwrap(out_)
+}
+
+pub fn UsbHost.allocate_address(mut this: UsbHost, placement: os.drivers.usb.device.DevicePlacement) -> Result<u8, os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    let out_: Option<Result<u8, os.drivers.usb.error.UsbError>> = .None
+    this = match move this {
+        .Uhci(x) => {
+            out_ = .Some(x.allocate_address(placement))
+            .Uhci(x)
+        }
+        .Ohci(x) => {
+            out_ = .Some(x.allocate_address(placement))
+            .Ohci(x)
+        }
+        .Ehci(x) => {
+            out_ = .Some(x.allocate_address(placement))
+            .Ehci(x)
+        }
+        .Xhci(x) => {
+            out_ = .Some(x.allocate_address(placement))
+            .Xhci(x)
+        }
+    }
+    rs.unwrap(out_)
+}
+
+pub fn UsbHost.drop_address(mut this: UsbHost, address: u8) needs { hw.Hw } {
+    this = match move this {
+        .Uhci(x) => {
+            x.drop_address(address)
+            .Uhci(x)
+        }
+        .Ohci(x) => {
+            x.drop_address(address)
+            .Ohci(x)
+        }
+        .Ehci(x) => {
+            x.drop_address(address)
+            .Ehci(x)
+        }
+        .Xhci(x) => {
+            x.drop_address(address)
+            .Xhci(x)
+        }
+    }
+}
+
+pub fn UsbHost.register(mut this: UsbHost, move device: os.drivers.usb.device.UsbDevice) needs { hw.Hw } {
+    this = match move this {
+        .Uhci(x) => {
+            x.register(device)
+            .Uhci(x)
+        }
+        .Ohci(x) => {
+            x.register(device)
+            .Ohci(x)
+        }
+        .Ehci(x) => {
+            x.register(device)
+            .Ehci(x)
+        }
+        .Xhci(x) => {
+            x.register(device)
+            .Xhci(x)
+        }
+    }
+}
+
+pub fn UsbHost.rescan_ports(mut this: UsbHost, progress: () -> ()) needs { hw.Hw } {
+    this = match move this {
+        .Uhci(x) => {
+            x.rescan_ports(progress)
+            .Uhci(x)
+        }
+        .Ohci(x) => {
+            x.rescan_ports(progress)
+            .Ohci(x)
+        }
+        .Ehci(x) => {
+            x.rescan_ports(progress)
+            .Ehci(x)
+        }
+        .Xhci(x) => {
+            x.rescan_ports(progress)
+            .Xhci(x)
+        }
+    }
+}
+
+pub fn UsbHost.poll_ports(mut this: UsbHost, visit: (PortEvent) -> ()) needs { hw.Hw } {
+    this = match move this {
+        .Uhci(x) => {
+            x.poll_ports(visit)
+            .Uhci(x)
+        }
+        .Ohci(x) => {
+            x.poll_ports(visit)
+            .Ohci(x)
+        }
+        .Ehci(x) => {
+            x.poll_ports(visit)
+            .Ehci(x)
+        }
+        .Xhci(x) => {
+            x.poll_ports(visit)
+            .Xhci(x)
+        }
+    }
+}
+
+pub fn UsbHost.root_port_connected(this: UsbHost, root_port: u8) -> bool needs { hw.Hw } {
+    match this {
+        .Uhci(x) => x.root_port_connected(root_port)
+        .Ohci(x) => x.root_port_connected(root_port)
+        .Ehci(x) => x.root_port_connected(root_port)
+        .Xhci(x) => x.root_port_connected(root_port)
+    }
+}
+
+pub fn UsbHost.release_port(mut this: UsbHost, location: PortLocation) -> Vec<os.drivers.usb.device.DeviceKey> needs { hw.Hw } {
+    let out_: Option<Vec<os.drivers.usb.device.DeviceKey>> = .None
+    this = match move this {
+        .Uhci(x) => {
+            out_ = .Some(x.release_port(location))
+            .Uhci(x)
+        }
+        .Ohci(x) => {
+            out_ = .Some(x.release_port(location))
+            .Ohci(x)
+        }
+        .Ehci(x) => {
+            out_ = .Some(x.release_port(location))
+            .Ehci(x)
+        }
+        .Xhci(x) => {
+            out_ = .Some(x.release_port(location))
+            .Xhci(x)
+        }
+    }
+    rs.unwrap(out_)
+}
+
+pub fn UsbHost.is_companion(this: UsbHost) -> bool needs { hw.Hw } {
+    match this {
+        .Uhci(x) => x.is_companion()
+        .Ohci(x) => x.is_companion()
+        .Ehci(_) | .Xhci(_) => false
+    }
+}
+
+pub fn UsbHost.companion_handovers(this: UsbHost) -> u64 needs { hw.Hw } {
+    match this {
+        .Ehci(x) => x.companion_handovers()
+        .Uhci(_) | .Ohci(_) | .Xhci(_) => 0
+    }
+}
+
+/// Reads reports until the pipe is empty; `visit` gets each one. An error after the first report
+/// is left for the next call to meet.
+pub fn UsbHost.interrupt_drain(mut this: UsbHost, pipe: u8, mut toggle: bool, mut out: [u8], visit: ([u8]) -> ()) -> Result<u64, os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    if (this is .Xhci(_)) {
+        let r: Result<u64, os.drivers.usb.error.UsbError> = .Ok(0)
+        this = match move this {
+            .Xhci(x) => {
+                r = x.interrupt_drain(pipe, mut toggle, mut out, visit)
+                .Xhci(x)
+            }
+            other => other
+        }
+        return r
+    }
+    let count: u64 = 0
+    while count < INTERRUPT_DRAIN_LIMIT {
+        match this.interrupt_in(pipe, toggle, mut out) {
+            .Ok(.Some(length)) => {
+                toggle = !toggle
+                visit(out[..length])
+                count += 1
+            }
+            .Ok(.None) => break
+            .Err(error) => {
+                if count == 0 {
+                    return .Err(error)
+                }
+                break
+            }
+        }
+    }
+    .Ok(count)
+}

@@ -51,16 +51,16 @@ pub fn summarize<S: lm.source.TensorSource>(move source: S) -> Result<Summary, l
     })
 }
 
-pub fn scan_source<S: lm.source.TensorSource>(source: S, clock: () -> u64, progress: (u64, u64) -> ()) -> Result<Scan, lm.source.SourceError> {
+/// Reads all of a file through `read` and takes its checksum.
+pub fn scan_source(total: u64, read: (u64, mut [u8]) -> Result<(), lm.source.SourceError>, clock: () -> u64, progress: (u64, u64) -> ()) -> Result<Scan, lm.source.SourceError> {
     let buffer: Vec<u8> = Vec.filled(SCAN_CHUNK, 0u8)
     let crc = lm.crc32.Crc32.new()
-    let total = source.len()
     let started = clock()
     let offset: u64 = 0u64
     progress(offset, total)
     while offset < total {
         let take = std.num.min((total - offset), SCAN_CHUNK)
-        source.read_at(offset, mut buffer[..take])?
+        read(offset, mut buffer[..take])?
         crc.update(buffer[..take])
         offset += take
         progress(offset, total)

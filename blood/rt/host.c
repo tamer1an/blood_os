@@ -82,9 +82,9 @@ void rt_heap_init(uint64_t base, uint64_t bytes) {
     pages_base = (uint8_t *)start;
     pages_count = count > MAX_GRANULES ? MAX_GRANULES : (uint32_t)count;
 }
-uint64_t rt_heap_used(void) { return pages_used * GRANULE; }
-uint64_t rt_heap_peak(void) { return pages_peak * GRANULE; }
-uint64_t rt_heap_size(void) { return pages_count * GRANULE; }
+uint64_t hw_heap_used(void) { return pages_used * GRANULE; }
+uint64_t hw_heap_peak(void) { return pages_peak * GRANULE; }
+uint64_t hw_heap_size(void) { return pages_count * GRANULE; }
 
 static void *pages_alloc(uint64_t bytes) {
     if (!bytes || bytes > pages_count * GRANULE) return 0;
@@ -206,10 +206,19 @@ struct emutls { size_t size, align; uint64_t index; const void *init; };
 static void *tls_table[MAX_CONTEXTS][MAX_TLS_VARS];
 static uint64_t tls_vars;
 static lock_t tls_lock;
-/* Replaced once the kernel runs more than one context. */
-static uint32_t boot_context(void) { return 0; }
-static uint32_t (*current_context)(void) = boot_context;
-void rt_set_context_fn(uint32_t (*fn)(void)) { current_context = fn; }
+/* One context per CPU for ordinary kernel code and one for handlers that interrupted kernel code,
+ * so a handler never sees half-updated runtime state. Before the per-CPU pages exist: context 0. */
+static int percpu_ready;
+uint64_t hw_percpu_get(uint64_t offset);
+void hw_percpu_start(void) { percpu_ready = 1; }
+uint64_t hw_cpu(void) {
+    uint64_t cpu = percpu_ready ? hw_percpu_get(64) : 0;
+    return cpu < MAX_CONTEXTS / 2 ? cpu : 0;
+}
+static uint32_t current_context(void) {
+    if (!percpu_ready) return 0;
+    return (uint32_t)hw_cpu() + (hw_percpu_get(96) ? MAX_CONTEXTS / 2 : 0);
+}
 
 void *__emutls_get_address(struct emutls *v) {
     uint32_t c = current_context();
@@ -383,11 +392,57 @@ void hw_mem_put(uint64_t to, const uint8_t *from, size_t n) { memcpy((void *)to,
 void hw_mem_copy(uint64_t to, uint64_t from, uint64_t n) { memmove((void *)to, (const void *)from, n); }
 void hw_mem_fill(uint64_t to, uint8_t v, uint64_t n) { memset((void *)to, v, n); }
 
+uint64_t hw_dma_alloc(uint64_t n, uint64_t align) {
+    void *p = _aligned_malloc(n, align);
+    if (p) memset(p, 0, n);
+    return (uint64_t)p;
+}
+void hw_dma_free(uint64_t a) { _aligned_free((void *)a); }
+
+/* ---- entry code addresses and the calls from it into Blood ---------------------------------------- */
+
+extern uint8_t entry_start[], entry_end[], vector_stubs[], syscall_entry[], ap_enter[];
+extern uint8_t ap_real_start[], ap_real_end[], ap_protected_start[], ap_protected_end[], ap_long_start[], ap_long_end[];
+/* Start and end of every file `assets.S` carries, from number 16 on. */
+#define ASSETS_FROM 16
+extern const uint64_t asset_table[], assets_len;
+uint64_t hw_symbol(uint64_t which) {
+    uint8_t *at[] = {entry_start, entry_end, vector_stubs, syscall_entry, ap_enter, ap_real_start, ap_real_end,
+                     ap_protected_start, ap_protected_end, ap_long_start, ap_long_end};
+    if (which >= ASSETS_FROM && which - ASSETS_FROM < assets_len) return asset_table[which - ASSETS_FROM];
+    if (which >= sizeof at / sizeof *at) rt_halt("unknown entry symbol");
+    return (uint64_t)at[which];
+}
+
+uint32_t blood_last_trap_code(void);
+uint64_t interrupt_main(uint64_t frame, uint64_t fpu);
+void ap_main(uint64_t cpu);
+uint64_t rt_interrupt(uint64_t frame, uint64_t fpu) {
+    uint64_t r = interrupt_main(frame, fpu);
+    if (blood_last_trap_code()) rt_halt("an interrupt handler trapped");
+    return r;
+}
+_Noreturn void rt_ap_main(uint64_t cpu) {
+    ap_main(cpu);
+    rt_halt("an application processor stopped");
+}
+
+void hw_fill32(uint64_t to, uint32_t v, uint64_t n) {
+    __asm__ volatile("rep stosl" : "+D"(to), "+c"(n) : "a"(v) : "memory");
+}
+void hw_trap(void) { __asm__ volatile("int3"); }
+typedef uint64_t (*efi_fn)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+uint64_t hw_efi_call(uint64_t function, const uint64_t *a, uint64_t n) {
+    uint64_t v[10] = {0};
+    if (n > 10) rt_halt("too many firmware call arguments");
+    for (uint64_t i = 0; i < n; i++) v[i] = a[i];
+    return ((efi_fn)function)(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9]);
+}
+
 /* ---- UEFI entry --------------------------------------------------------------------------------- */
 
 typedef uint64_t (*alloc_pages_fn)(uint32_t type, uint32_t kind, uint64_t pages, uint64_t *addr);
 uint64_t kernel_main(uint64_t image, uint64_t systab);
-uint32_t blood_last_trap_code(void);
 
 #define KERNEL_HEAP_BYTES (32ull << 20)
 uint64_t efi_main(uint64_t image, uint64_t systab) {

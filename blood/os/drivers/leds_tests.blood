@@ -1,0 +1,51 @@
+namespace os.drivers.leds
+
+test "default state has no leds" {
+    let leds = Leds.new()
+    assert !leds.caps()
+    assert leds.ps2_byte() == 0
+    assert leds.usb_byte() == 0
+}
+
+test "ps2 byte orders scroll num caps" {
+    let leds = Leds.new()
+    leds.toggle_scroll()
+    assert leds.ps2_byte() == 0x01
+    leds.toggle_num()
+    assert leds.ps2_byte() == 0x03
+    leds.toggle_caps()
+    assert leds.ps2_byte() == 0x07
+}
+
+test "usb byte orders num caps scroll" {
+    let leds = Leds.new()
+    leds.toggle_num()
+    assert leds.usb_byte() == 0x01
+    leds.toggle_caps()
+    assert leds.usb_byte() == 0x03
+    leds.toggle_scroll()
+    assert leds.usb_byte() == 0x07
+    assert leds.ps2_byte() == 0x07
+}
+
+test "encodings differ for single lock" {
+    let leds = Leds.new()
+    leds.toggle_num()
+    assert leds.ps2_byte() == 0x02
+    assert leds.usb_byte() == 0x01
+    leds.toggle_num()
+    leds.toggle_caps()
+    assert leds.ps2_byte() == 0x04
+    assert leds.usb_byte() == 0x02
+}
+
+test "toggles return the new state" {
+    let leds = Leds.new()
+    assert leds.toggle_caps()
+    assert !leds.toggle_caps()
+    assert !leds.caps()
+    assert leds.toggle_num()
+    assert leds.toggle_scroll()
+    assert leds.ps2_byte() == 0x03
+}
+

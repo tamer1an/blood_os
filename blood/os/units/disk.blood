@@ -21,6 +21,7 @@ pub fn os.drivers.block.BlockDevice.put(this: os.drivers.block.BlockDevice, offs
                 rs.copy(mut d.data[offset..offset + bytes.len()], bytes)
                 .Memory(d)
             }
+            _ => rs.panic("not an image in RAM")
         }
     })
 }
@@ -32,6 +33,7 @@ pub fn os.drivers.block.BlockDevice.set_read_only(this: os.drivers.block.BlockDe
                 d.read_only = true
                 .Memory(d)
             }
+            _ => rs.panic("not an image in RAM")
         }
     })
 }

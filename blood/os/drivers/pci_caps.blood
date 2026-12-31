@@ -1,0 +1,19 @@
+namespace os.drivers.pci_caps
+
+pub const MIN_OFFSET: u8 = 0x40
+
+pub const MAX_OFFSET: u8 = 0xFC
+
+pub fn next_offset(raw: u8, mut visited: u64) -> Option<u8> {
+    let offset = raw & 0xFC
+    if !(offset >= MIN_OFFSET && offset <= MAX_OFFSET) {
+        return .None
+    }
+    let bit = 1u64 << (offset - MIN_OFFSET >> 2).to_u64()
+    if visited & bit != 0 {
+        return .None
+    }
+    visited |= bit
+    .Some(offset)
+}
+

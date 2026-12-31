@@ -1,0 +1,591 @@
+namespace os.drivers.hid_core
+
+pub const MAX_REPORTS: u64 = 8
+
+pub const MAX_BUTTONS: u64 = 8
+
+pub const MAX_USAGES: u64 = 16
+
+pub const GLOBAL_DEPTH: u64 = 4
+
+pub const MAX_FIELD_BITS: u64 = 4096
+
+pub const MAX_REPORT_DESCRIPTOR: u64 = 8192
+
+@derive(Copy)
+pub struct Hidi2cDescriptor {
+    pub version: u16
+    pub report_length: u16
+    pub report_register: u16
+    pub input_register: u16
+    pub max_input: u16
+    pub output_register: u16
+    pub max_output: u16
+    pub command_register: u16
+    pub data_register: u16
+    pub vendor_id: u16
+    pub product_id: u16
+    pub version_id: u16
+}
+
+pub fn Hidi2cDescriptor.parse(bytes: [u8]) -> Option<Hidi2cDescriptor> {
+    if bytes.len() < 30 {
+        return .None
+    }
+    if std.bytes.load_u16_le(bytes, 0) != 30 {
+        return .None
+    }
+    let descriptor = Hidi2cDescriptor {
+        version: std.bytes.load_u16_le(bytes, 2),
+        report_length: std.bytes.load_u16_le(bytes, 4),
+        report_register: std.bytes.load_u16_le(bytes, 6),
+        input_register: std.bytes.load_u16_le(bytes, 8),
+        max_input: std.bytes.load_u16_le(bytes, 10),
+        output_register: std.bytes.load_u16_le(bytes, 12),
+        max_output: std.bytes.load_u16_le(bytes, 14),
+        command_register: std.bytes.load_u16_le(bytes, 16),
+        data_register: std.bytes.load_u16_le(bytes, 18),
+        vendor_id: std.bytes.load_u16_le(bytes, 20),
+        product_id: std.bytes.load_u16_le(bytes, 22),
+        version_id: std.bytes.load_u16_le(bytes, 24),
+    }
+    if !(descriptor.version >= 0x0100 && descriptor.version < 0x0200) {
+        return .None
+    }
+    if descriptor.report_length == 0 || descriptor.report_length.to_u64() > MAX_REPORT_DESCRIPTOR {
+        return .None
+    }
+    if descriptor.max_input < 3 {
+        return .None
+    }
+    let v1 = [
+        descriptor.report_register, descriptor.input_register, descriptor.command_register,
+        descriptor.data_register,
+    ]
+    for register in v1 {
+        if register == 0 || register == 0xFFFF {
+            return .None
+        }
+    }
+    .Some(descriptor)
+}
+
+
+@derive(Copy, Default)
+pub struct Field {
+    pub offset: u16
+    pub size: u8
+    pub signed: bool
+    pub logical_min: i32
+    pub logical_max: i32
+    pub relative: bool
+}
+
+@derive(Copy, Default)
+pub struct ButtonField {
+    pub offset: u16
+    pub usage: u8
+}
+
+@derive(Copy)
+pub struct ReportLayout {
+    pub id: u8
+    pub bits: u16
+    pub x: Option<Field>
+    pub y: Option<Field>
+    pub wheel: Option<Field>
+    pub tip: Option<Field>
+    pub contact_count: Option<Field>
+    pub buttons: [ButtonField; 8]
+    pub button_count: u8
+}
+
+pub fn ReportLayout.new(id: u8) -> ReportLayout {
+    ReportLayout {
+        id,
+        bits: 0,
+        x: .None,
+        y: .None,
+        wheel: .None,
+        tip: .None,
+        contact_count: .None,
+        buttons: [ButtonField { offset: 0, usage: 0 }; 8],
+        button_count: 0,
+    }
+}
+
+pub fn ReportLayout.input_bytes(this: ReportLayout) -> u64 {
+    let header: u64 = if this.id != 0 {
+        1
+    } else {
+        0
+    }
+    header + (this.bits.to_u64() + 7) / 8
+}
+
+pub fn ReportLayout.has_motion(this: ReportLayout) -> bool {
+    this.x.is_some() && this.y.is_some()
+}
+
+pub fn ReportLayout.advance(mut this: ReportLayout, bits: u32) {
+    let total = this.bits.to_u32() + bits
+    this.bits = std.num.min(total, MAX_FIELD_BITS.to_u32()).to_u16()
+}
+
+pub fn ReportLayout.add_button(mut this: ReportLayout, usage: u8, offset: u16) {
+    if this.button_count.to_u64() >= MAX_BUTTONS {
+        return
+    }
+    let v1 = this.buttons[..this.button_count.to_u64()]
+    if (rs.any(v1, { button => button.usage == usage })) {
+        return
+    }
+    this.buttons[this.button_count.to_u64()] = ButtonField { offset, usage }
+    this.button_count += 1
+}
+
+
+@derive(Copy)
+pub struct ReportSet {
+    pub layouts: [ReportLayout; 8]
+    pub count: u64
+    pub max_input_bytes: u64
+    pub has_buttons: bool
+}
+
+impl std.Default for ReportSet {
+    fn default() -> ReportSet {
+        ReportSet.new()
+    }
+}
+
+pub fn ReportSet.new() -> ReportSet {
+    ReportSet {
+        layouts: [ReportLayout.new(0); 8],
+        count: 0,
+        max_input_bytes: 0,
+        has_buttons: false,
+    }
+}
+
+pub fn ReportSet.layouts(this: ReportSet) -> [ReportLayout] {
+    this.layouts[..this.count]
+}
+
+pub fn ReportSet.max_input_bytes(this: ReportSet) -> u64 {
+    this.max_input_bytes
+}
+
+pub fn ReportSet.has_pointer(this: ReportSet) -> bool {
+    let v1 = this.layouts()
+    rs.any(v1, ReportLayout.has_motion)
+}
+
+pub fn ReportSet.find(this: ReportSet, id: u8) -> Option<ReportLayout> {
+    rs.find(this.layouts[..this.count], { layout => layout.id == id })
+}
+
+/// Index of the layout for report `id`, added if there is room.
+pub fn ReportSet.ensure(mut this: ReportSet, id: u8) -> Option<u64> {
+    let known = rs.position(this.layouts[..this.count], { layout => layout.id == id })
+    if known.is_some() {
+        return known
+    }
+    if this.count == MAX_REPORTS {
+        return .None
+    }
+    this.layouts[this.count] = ReportLayout.new(id)
+    this.count += 1
+    .Some(this.count - 1)
+}
+
+pub fn ReportSet.add_input(mut this: ReportSet, globals: Globals, locals: Locals, flags: u32) {
+    let count = std.num.min(globals.report_count.to_u64(), MAX_FIELD_BITS)
+    let size = globals.report_size.to_u64()
+    let .Some(at) = this.ensure(globals.report_id) else {
+        return
+    }
+    let constant = flags & 0x01 != 0
+    let variable = flags & 0x02 != 0
+    let relative = flags & 0x04 != 0
+    let accepted = count > 0 && size > 0 && size <= 32
+    if accepted && !constant && variable {
+        let base = this.layouts[at].bits.to_u32()
+        for index in 0..count {
+            let offset = base.saturating_add(index.to_u32().saturating_mul(size.to_u32()))
+            if offset.to_u64() >= MAX_FIELD_BITS {
+                break
+            }
+            let .Some(usage) = locals.usage_at(index) else {
+                continue
+            }
+            let field = Field {
+                offset: offset.to_u16(),
+                size: size.to_u8(),
+                signed: globals.logical_min < 0,
+                logical_min: globals.logical_min,
+                logical_max: globals.logical_max,
+                relative,
+            }
+            assign_field(mut this.layouts[at], usage, field)
+        }
+    }
+    if accepted {
+        this.layouts[at].advance(count.to_u32().saturating_mul(size.to_u32()))
+    }
+}
+
+pub fn ReportSet.finish(this0: ReportSet) -> ReportSet {
+    let this: ReportSet = this0
+    let max: u64 = 0
+    let buttons: bool = false
+    let v1 = this.layouts()
+    for layout in v1 {
+        if layout.has_motion() || layout.button_count > 0 {
+            max = std.num.max(max, layout.input_bytes())
+        }
+        buttons = (layout.button_count > 0) || buttons
+    }
+    this.max_input_bytes = max
+    this.has_buttons = buttons
+    this
+}
+
+pub fn ReportSet.decode(this: ReportSet, report: [u8], screen_w: i32, screen_h: i32, mut state: PointerState) -> PointerDelta {
+    let delta = PointerDelta { buttons: state.buttons(), ..PointerDelta.default() }
+    if report.is_empty() || this.count == 0 {
+        return delta
+    }
+    let v1 = this.layouts()
+    let uses_ids = rs.any(v1, { layout => layout.id != 0 })
+    let (id, payload): (u8, [u8]) = if uses_ids {
+        (report[0], report[1..])
+    } else {
+        (0, report)
+    }
+    let .Some(layout) = this.find(id) else {
+        return delta
+    }
+    if payload.is_empty() {
+        return delta
+    }
+    let x: Option<i32> = layout.x.and_then({ move field => field_value(payload, field) })
+    let y: Option<i32> = layout.y.and_then({ move field => field_value(payload, field) })
+    let before_buttons = state.buttons()
+    let wheel: i32 = layout.wheel.and_then({ move field => field_value(payload, field) }).unwrap_or(0)
+    let tip: Option<i32> = layout.tip.and_then({ move field => field_value(payload, field) })
+    let contact_count: Option<i32> = layout.contact_count.and_then({ move field => field_value(payload, field) })
+    let mask: u8 = 0u8
+    let v2 = layout.buttons[..layout.button_count.to_u64()]
+    for button in v2 {
+        let pressed: bool = raw_bits(payload, button.offset.to_u32(), 1).unwrap_or(0) != 0
+        if pressed && (button.usage >= 1 && button.usage <= 3) {
+            mask |= 1u8 << button.usage - 1
+        }
+    }
+    let contact: bool = match tip {
+        .Some(value) => value != 0
+        .None => match contact_count {
+            .Some(count) => count > 0
+            .None => layout.x.is_some()
+        }
+    }
+    if x is .Some(x) && y is .Some(y) && layout.x is .Some(x_field) {
+        if x_field.relative {
+            delta.dx = x
+            delta.dy = y
+            delta.moved = true
+        } else if contact {
+            let target_x = scale_axis(x, x_field, screen_w)
+            let target_y = scale_axis(y, layout.y.unwrap_or(x_field), screen_h)
+            if state.have_last {
+                delta.dx = target_x - state.last_x
+                delta.dy = target_y - state.last_y
+            }
+            state.last_x = target_x
+            state.last_y = target_y
+            state.have_last = true
+        } else {
+            state.have_last = false
+        }
+    }
+    if layout.button_count > 0 {
+        state.buttons = mask
+    } else if !this.has_buttons {
+        if tip is .Some(tip) {
+            state.buttons = if tip != 0 {
+                1
+            } else {
+                0
+            }
+        }
+    }
+    delta.wheel = wheel
+    delta.buttons = state.buttons()
+    delta.moved = delta.dx != 0 || delta.dy != 0 || wheel != 0 || state.buttons() != before_buttons
+    delta
+}
+
+
+pub fn parse(descriptor: [u8]) -> ReportSet {
+    let set = ReportSet.new()
+    let globals = Globals.default()
+    let stack: [Globals; 4] = [Globals.default(); 4]
+    let depth: u64 = 0u64
+    let locals = Locals.default()
+    let index: u64 = 0u64
+    while index < descriptor.len() {
+        let prefix = descriptor[index]
+        index += 1
+        if prefix == 0xFE {
+            if index + 2 > descriptor.len() {
+                break
+            }
+            let size = descriptor[index].to_u64()
+            index += 2
+            index = index.saturating_add(size)
+            continue
+        }
+        let size: u64 = match prefix & 0x03 {
+            0 => 0
+            1 => 1
+            2 => 2
+            _ => 4
+        }
+        if index + size > descriptor.len() {
+            break
+        }
+        let data: [u8] = descriptor[index..index + size]
+        index += size
+        let kind = prefix >> 2 & 0x03
+        let tag = prefix >> 4
+        match kind {
+            0 => match tag {
+                0x8 => {
+                    let flags = read_unsigned(data)
+                    set.add_input(globals, locals, flags)
+                    locals = Locals.default()
+                }
+                _ => { locals = Locals.default() }
+            }
+            1 => match tag {
+                0x0 => { globals.usage_page = read_unsigned(data) & 0xFFFF }
+                0x1 => { globals.logical_min = read_signed(data) }
+                0x2 => {
+                    globals.logical_max = if globals.logical_min < 0 {
+                        read_signed(data)
+                    } else {
+                        read_unsigned(data).to_i32()
+                    }
+                }
+                0x7 => { globals.report_size = read_unsigned(data) }
+                0x8 => { globals.report_id = read_unsigned(data).to_u8() }
+                0x9 => { globals.report_count = read_unsigned(data) }
+                0xA => {
+                    if depth < GLOBAL_DEPTH {
+                        stack[depth] = globals
+                        depth += 1
+                    }
+                }
+                0xB => {
+                    if depth > 0 {
+                        depth -= 1
+                        globals = stack[depth]
+                    }
+                }
+                _ => {}
+            }
+            2 => match tag {
+                0x0 => {
+                    if locals.count < MAX_USAGES {
+                        let usage = full_usage(globals.usage_page, read_unsigned(data), size)
+                        locals.usages[locals.count] = usage
+                        locals.count += 1
+                    }
+                }
+                0x1 => {
+                    locals.usage_min = full_usage(globals.usage_page, read_unsigned(data), size)
+                    locals.has_range = true
+                }
+                0x2 => {
+                    locals.usage_max = full_usage(globals.usage_page, read_unsigned(data), size)
+                    locals.has_range = true
+                }
+                _ => {}
+            }
+            _ => {}
+        }
+    }
+    set.finish()
+}
+
+@derive(Copy, Default)
+pub struct Globals {
+    pub usage_page: u32
+    pub logical_min: i32
+    pub logical_max: i32
+    pub report_size: u32
+    pub report_count: u32
+    pub report_id: u8
+}
+
+@derive(Copy, Default)
+pub struct Locals {
+    pub usages: [u32; 16]
+    pub count: u64
+    pub usage_min: u32
+    pub usage_max: u32
+    pub has_range: bool
+}
+
+pub fn Locals.usage_at(this: Locals, index: u64) -> Option<u32> {
+    if index < this.count {
+        return .Some(this.usages[index])
+    }
+    if this.has_range {
+        let usage = this.usage_min.wrapping_add(index.to_u32())
+        if usage <= this.usage_max {
+            return .Some(usage)
+        }
+        return .None
+    }
+    if this.count > 0 {
+        return .Some(this.usages[this.count - 1])
+    }
+    .None
+}
+
+
+@derive(Copy, Default)
+pub struct PointerState {
+    pub last_x: i32
+    pub last_y: i32
+    pub have_last: bool
+    pub buttons: u8
+}
+
+pub fn PointerState.new() -> PointerState {
+    PointerState { last_x: 0, last_y: 0, have_last: false, buttons: 0 }
+}
+
+pub fn PointerState.reset(mut this: PointerState) {
+    this = PointerState.new()
+}
+
+pub fn PointerState.buttons(this: PointerState) -> u8 {
+    this.buttons
+}
+
+
+@derive(Copy, Default)
+pub struct PointerDelta {
+    pub dx: i32
+    pub dy: i32
+    pub wheel: i32
+    pub buttons: u8
+    pub moved: bool
+}
+
+priv fn assign_field(mut layout: ReportLayout, usage: u32, field: Field) {
+    let page = usage >> 16
+    let id = (usage & 0xFFFF).to_u16()
+    match (page, id) {
+        (0x01, 0x30) | (0x0D, 0x30) => {
+            if layout.x.is_none() {
+                layout.x = .Some(field)
+            }
+        }
+        (0x01, 0x31) | (0x0D, 0x31) => {
+            if layout.y.is_none() {
+                layout.y = .Some(field)
+            }
+        }
+        (0x01, 0x38) => {
+            if layout.wheel.is_none() {
+                layout.wheel = .Some(field)
+            }
+        }
+        (0x09, button) if (button >= 1 && button <= 16) => {
+            layout.add_button(button.to_u8(), field.offset)
+        }
+        (0x0D, 0x42) => {
+            if layout.tip.is_none() {
+                layout.tip = .Some(field)
+            }
+        }
+        (0x0D, 0x54) => {
+            if layout.contact_count.is_none() {
+                layout.contact_count = .Some(field)
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn full_usage(page: u32, value: u32, size: u64) -> u32 {
+    if size == 4 {
+        value
+    } else {
+        page << 16 | value & 0xFFFF
+    }
+}
+
+priv fn read_unsigned(data: [u8]) -> u32 {
+    match data.len() {
+        0 => 0
+        1 => data[0].to_u32()
+        2 => std.bytes.load_u16_le(data, 0).to_u32()
+        _ => std.bytes.load_u32_le(data, 0)
+    }
+}
+
+priv fn read_signed(data: [u8]) -> i32 {
+    match data.len() {
+        0 => 0
+        1 => data[0].to_i8().to_i32()
+        2 => std.bytes.load_i16_le(data, 0).to_i32()
+        _ => std.bytes.load_i32_le(data, 0)
+    }
+}
+
+priv fn raw_bits(payload: [u8], offset: u32, size: u8) -> Option<u32> {
+    let size = size.to_u32()
+    if size == 0 || size > 32 {
+        return .None
+    }
+    let end = (try offset.checked_add(size)).ok()?
+    if end.to_u64() > payload.len() * 8 {
+        return .None
+    }
+    let value: u32 = 0u32
+    for bit in 0..size {
+        let position = offset + bit
+        let byte = payload[(position / 8).to_u64()]
+        if byte & 1u8 << (position % 8).to_u8() != 0 {
+            value |= 1u32 << bit
+        }
+    }
+    .Some(value)
+}
+
+priv fn field_value(payload: [u8], field: Field) -> Option<i32> {
+    let raw = raw_bits(payload, field.offset.to_u32(), field.size)?
+    if field.signed {
+        let shift = 32 - field.size.to_u32()
+        .Some((raw << shift).to_i32() >> shift.to_i32())
+    } else {
+        .Some(raw.to_i32())
+    }
+}
+
+priv fn scale_axis(value: i32, field: Field, extent: i32) -> i32 {
+    let min = field.logical_min.to_i64()
+    let max = field.logical_max.to_i64()
+    if max <= min || extent <= 1 {
+        return 0
+    }
+    let span = max - min
+    let clamped = std.num.clamp(value.to_i64(), min, max)
+    (((clamped - min) * (extent.to_i64() - 1) + span / 2) / span).to_i32()
+}
+

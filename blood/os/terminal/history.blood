@@ -1,0 +1,17 @@
+namespace os.terminal.history
+
+pub const HISTORY_LIMIT: u64 = 32
+
+pub fn remember(mut entries: Vec<str>, text: str) {
+    if text.trim().is_empty() {
+        return
+    }
+    if rs.position(entries, { entry => entry == text }) is .Some(index) {
+        let _ = rs.remove(mut entries, index)
+    }
+    while entries.len() >= HISTORY_LIMIT {
+        let _ = rs.remove(mut entries, 0)
+    }
+    entries.push(text.clone())
+}
+

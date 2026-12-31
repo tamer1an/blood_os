@@ -1,0 +1,39 @@
+namespace os.drivers.usb.pool
+
+test "allocates lowest free address" {
+    let pool = AddressPool.new(127)
+    assert pool.allocate() == .Some(1)
+    assert pool.allocate() == .Some(2)
+    assert pool.allocate() == .Some(3)
+    pool.release(1)
+    assert pool.allocate() == .Some(1)
+    assert pool.allocate() == .Some(4)
+}
+
+test "release ignores reserved and out of range" {
+    let pool = AddressPool.new(4)
+    assert pool.allocate() == .Some(1)
+    pool.release(0)
+    pool.release(5)
+    assert pool.allocate() == .Some(2)
+}
+
+test "exhaustion and reuse" {
+    let pool = AddressPool.new(2)
+    assert pool.allocate() == .Some(1)
+    assert pool.allocate() == .Some(2)
+    assert pool.allocate() == .None
+    pool.release(2)
+    assert pool.allocate() == .Some(2)
+    assert pool.allocate() == .None
+}
+
+test "slots reuse inactive and keep indices" {
+    let slots: Vec<u8> = [7, 0, 8]
+    assert open_slot(mut slots, 3, { value => value == 0 }, 9) == .Some(1)
+    assert slots == [7, 9, 8]
+    assert open_slot(mut slots, 3, { value => value == 0 }, 5) == .None
+    slots[0] = 0
+    assert open_slot(mut slots, 3, { value => value == 0 }, 6) == .Some(0)
+}
+

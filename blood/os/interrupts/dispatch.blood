@@ -1,0 +1,102 @@
+/// Who handles which vector, and the common path every interrupt, exception and system call takes.
+/// All gates keep interrupts off, so a handler is never interrupted by another one.
+namespace os.interrupts.dispatch
+
+@derive(Copy, Eq)
+pub enum Handler {
+    Timer
+    Spurious
+    Reschedule
+    Ps2
+    Ahci
+    Nvme
+}
+
+priv const ALL: [Handler; 6] = [Handler.Timer, Handler.Spurious, Handler.Reschedule, Handler.Ps2, Handler.Ahci, Handler.Nvme]
+
+pub const FIRST_VECTOR: u64 = 0x20
+
+/// Tells the entry code to go on with what was interrupted.
+pub const RESUME: u64 = 0
+
+/// Tells it to leave the program and return from `hw.Hw.user_resume`.
+pub const LEAVE: u64 = 1
+
+/// Position in `ALL` plus one; 0 means nobody.
+pub const HANDLERS: hw.AtomicsU8 = hw.AtomicsU8 { slot: 3100, len: 256 }
+
+pub const NAMES: hw.Lock<Vec<str>> = hw.Lock<Vec<str>> { slot: 3043, key: std.hot.box_key<Vec<str>>() }
+
+/// Refuses exceptions, the system call vector and anything already taken.
+pub fn register(vector: u64, name: str, handler: Handler) -> bool needs { hw.Hw } {
+    if vector < FIRST_VECTOR || vector > 0xFF || vector == os.interrupts.idt.SYSCALL_VECTOR {
+        return false
+    }
+    let code = (rs.position(ALL, { h => h == handler }) ?? 0).to_u8() + 1
+    if HANDLERS.at(vector).compare_exchange(0, code).is_err() {
+        return false
+    }
+    NAMES.with({ mut names => names.push(name.clone()) })
+    os.interrupts.idt.install(vector)
+    true
+}
+
+pub fn registered() -> Vec<str> needs { hw.Hw } {
+    NAMES.get()
+}
+
+pub fn handler(vector: u64) -> Option<Handler> needs { hw.Hw } {
+    if vector > 0xFF {
+        return .None
+    }
+    match HANDLERS.at(vector).load() {
+        0 => .None
+        code => .Some(ALL[code.to_u64() - 1])
+    }
+}
+
+/// Called by the entry code with the saved registers at `frame` and the floating-point state at
+/// `fpu`; answers `RESUME` or `LEAVE`.
+pub fn entered(frame: u64, fpu: u64) -> u64 needs { hw.Hw } {
+    let vector = hw.Hw.r64(frame + os.user.context.FRAME_VECTOR)
+    let from_user = hw.Hw.r64(frame + os.user.context.FRAME_IRET + 8) & 3 == 3
+    if vector < FIRST_VECTOR {
+        return os.interrupts.exceptions.raised(vector, frame, from_user)
+    }
+    if vector == os.interrupts.idt.SYSCALL_VECTOR {
+        return if from_user { os.user.syscall.entered(frame, fpu) } else { RESUME }
+    }
+    match handler(vector) {
+        .Some(Handler.Timer) => return os.interrupts.preempt.on_tick(frame, fpu, from_user)
+        .Some(Handler.Spurious) => os.interrupts.apic.on_spurious()
+        .Some(Handler.Reschedule) => os.interrupts.apic.end_of_interrupt()
+        .Some(Handler.Ps2) => {
+            os.drivers.ps2.on_interrupt()
+            os.interrupts.apic.end_of_interrupt()
+        }
+        .Some(Handler.Ahci) => {
+            os.drivers.ahci.on_interrupt()
+            os.interrupts.apic.end_of_interrupt()
+        }
+        .Some(Handler.Nvme) => {
+            os.drivers.nvme.on_interrupt()
+            os.interrupts.apic.end_of_interrupt()
+        }
+        .None => os.interrupts.apic.end_of_interrupt()
+    }
+    RESUME
+}
+
+test "a vector takes one handler and exceptions take none" {
+    provide { hw.Hw } {
+        NAMES.set(Vec.new())
+        assert register(0x51, "first", .Ahci)
+        assert !register(0x51, "second", .Nvme)
+        assert !register(14, "fault", .Nvme)
+        assert !register(0x80, "syscall", .Nvme)
+        assert handler(0x51) == .Some(.Ahci)
+        assert handler(0x52).is_none()
+        assert registered() == ["first"]
+        HANDLERS.at(0x51).store(0)
+    }
+}

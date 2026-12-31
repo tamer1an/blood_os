@@ -1,0 +1,266 @@
+namespace os.user.loader
+
+priv const EHDR: u64 = 64
+
+priv const PHDR: u64 = 56
+
+priv const FILE_SIZE: u64 = 0x4000
+
+priv const PF_R: u32 = 4
+
+priv const DT_NULL: i64 = 0
+
+@derive(Copy)
+priv struct Part {
+    pub kind: u32
+    pub flags: u32
+    pub offset: u64
+    pub vaddr: u64
+    pub filesz: u64
+    pub memsz: u64
+    pub align: u64
+}
+
+priv fn segment(kind: u32, flags: u32, offset: u64, vaddr: u64, filesz: u64, memsz: u64) -> Part {
+    Part { kind, flags, offset, vaddr, filesz, memsz, align: 1 }
+}
+
+priv fn executable(vaddr: u64) -> Part {
+    segment(os.user.elf.PT_LOAD, PF_R | os.user.elf.PF_X, 0x1000, vaddr, 0x1000, 0x1000)
+}
+
+priv fn writable(vaddr: u64) -> Part {
+    segment(os.user.elf.PT_LOAD, PF_R | os.user.elf.PF_W, 0x2000, vaddr, 0x1000, 0x1000)
+}
+
+priv fn dynamic(offset: u64, filesz: u64) -> Part {
+    segment(os.user.elf.PT_DYNAMIC, PF_R, offset, os.user.layout.IMAGE_BASE, filesz, filesz)
+}
+
+priv fn put_u16(mut bytes: [u8], offset: u64, value: u16) {
+    rs.copy(mut bytes[offset..offset + 2], rs.to_le_bytes_u16(value))
+}
+
+priv fn put_u32(mut bytes: [u8], offset: u64, value: u32) {
+    rs.copy(mut bytes[offset..offset + 4], rs.to_le_bytes_u32(value))
+}
+
+priv fn put_u64(mut bytes: [u8], offset: u64, value: u64) {
+    rs.copy(mut bytes[offset..offset + 8], rs.to_le_bytes_u64(value))
+}
+
+priv fn build(entry: u64, segments: [Part]) -> Vec<u8> {
+    let bytes: Vec<u8> = Vec.filled(FILE_SIZE, 0u8)
+    rs.copy(mut bytes[0..4], b"\x7fELF")
+    bytes[4] = 2
+    bytes[5] = 1
+    bytes[6] = 1
+    put_u16(mut bytes, 16, os.user.elf.ET_EXEC)
+    put_u16(mut bytes, 18, os.user.elf.EM_X86_64)
+    put_u32(mut bytes, 20, 1)
+    put_u64(mut bytes, 24, entry)
+    put_u64(mut bytes, 32, EHDR)
+    put_u16(mut bytes, 52, EHDR.to_u16())
+    put_u16(mut bytes, 54, PHDR.to_u16())
+    put_u16(mut bytes, 56, segments.len().to_u16())
+    for index in 0..segments.len() {
+        let item = segments[index]
+        let base = EHDR + index * PHDR
+        put_u32(mut bytes, base, item.kind)
+        put_u32(mut bytes, base + 4, item.flags)
+        put_u64(mut bytes, base + 8, item.offset)
+        put_u64(mut bytes, base + 16, item.vaddr)
+        put_u64(mut bytes, base + 24, item.vaddr)
+        put_u64(mut bytes, base + 32, item.filesz)
+        put_u64(mut bytes, base + 40, item.memsz)
+        put_u64(mut bytes, base + 48, item.align)
+    }
+    bytes
+}
+
+priv fn put_dynamic_tag(mut bytes: [u8], offset: u64, index: u64, tag: i64, value: u64) {
+    put_u64(mut bytes, offset + index * 16, tag.to_u64())
+    put_u64(mut bytes, offset + index * 16 + 8, value)
+}
+
+/// Runs `f` with 64 pages for the frame allocator to hand out.
+priv fn with_frames(f: || -> ()) needs { hw.Hw } {
+    os.statics.init()
+    let arena = hw.Hw.dma_alloc(64 * 4096, 4096)
+    os.memory.FRAME_ALLOCATOR.with({ mut a => a.init([os.memory.frame.PhysicalMemoryRegion { start: arena, pages: 64 }], .None) })
+    f()
+    hw.Hw.dma_free(arena)
+}
+
+priv fn allocated() -> u64 needs { hw.Hw } {
+    os.memory.FRAME_ALLOCATOR.with({ mut a => a.stats().allocated })
+}
+
+/// The refusal of a damaged image, which must not cost any memory.
+priv fn prepare_error(image: [u8]) -> LoadError needs { hw.Hw } {
+    let error: Option<LoadError> = .None
+    with_frames({ =>
+        error = prepare(image).err()
+        assert allocated() == 0
+    })
+    rs.unwrap(error)
+}
+
+/// Pages and relocations of a good image.
+priv fn load(image: [u8]) -> (u64, u64) needs { hw.Hw } {
+    let out: (u64, u64) = (0, 0)
+    with_frames({ =>
+        let loaded = rs.unwrap_ok(prepare(image))
+        out = (loaded.pages.len(), loaded.relocations)
+        assert allocated() == out.0
+        release_pages(0, mut loaded.pages)
+        assert allocated() == 0
+    })
+    out
+}
+
+test "aslr uses the full aligned image window" {
+    assert os.user.layout.ASLR_ALIGN == 4096
+    assert os.user.layout.ASLR_SLOTS == 16_777_216
+    assert os.user.layout.IMAGE_BASE % os.user.layout.ASLR_ALIGN == 0
+    assert os.user.layout.ASLR_SLOTS * os.user.layout.ASLR_ALIGN == os.user.layout.IMAGE_LIMIT - os.user.layout.IMAGE_BASE
+}
+
+test "entry must land inside an executable segment" {
+    provide { hw.Hw } {
+        let base = os.user.layout.IMAGE_BASE
+        let image = build(base + 0x1800, [executable(base), writable(base + 0x1000)])
+        assert prepare_error(image) == LoadError.EntryOutOfRange
+        let outside = build(base + 0x3000, [executable(base), writable(base + 0x1000)])
+        assert prepare_error(outside) == LoadError.EntryOutOfRange
+        let past_end = build(base + 0x1000, [executable(base), writable(base + 0x1000)])
+        assert prepare_error(past_end) == LoadError.EntryOutOfRange
+    }
+}
+
+test "rejects images over the page budget" {
+    provide { hw.Hw } {
+        let base = os.user.layout.IMAGE_BASE
+        let huge = segment(os.user.elf.PT_LOAD, PF_R | os.user.elf.PF_X, 0x1000, base, 0x1000, 0x1000_0000)
+        let image = build(base, [huge])
+        assert prepare_error(image) == LoadError.TooManyPages
+    }
+}
+
+test "zero length segments are skipped" {
+    provide { hw.Hw } {
+        let base = os.user.layout.IMAGE_BASE
+        let empty = Part { memsz: 0, filesz: 0, ..executable(base + 0x1000) }
+        let image = build(base, [executable(base), empty])
+        assert load(image).0 == 1
+        let only_empty = build(base, [empty])
+        assert prepare_error(only_empty) == LoadError.EntryOutOfRange
+    }
+}
+
+test "shared pages cannot be writable and executable" {
+    provide { hw.Hw } {
+        let base = os.user.layout.IMAGE_BASE
+        let image = build(base, [
+            segment(os.user.elf.PT_LOAD, PF_R | os.user.elf.PF_W, 0x2000, base, 0, 0x2000),
+            segment(os.user.elf.PT_LOAD, PF_R | os.user.elf.PF_X, 0, base, 0, 0x1000),
+        ])
+        assert prepare_error(image) == LoadError.WritableExecutable
+        let separate = build(base, [executable(base), writable(base + 0x1000)])
+        assert load(separate).0 == 2
+    }
+}
+
+test "relocations apply inside the loaded image" {
+    provide { hw.Hw } {
+        let base = os.user.layout.IMAGE_BASE
+        let image = build(base, [
+            executable(base),
+            writable(base + 0x1000),
+            dynamic(0x3000, 64),
+        ])
+        put_dynamic_tag(mut image, 0x3000, 0, os.user.elf.DT_RELA, base + 0x1000)
+        put_dynamic_tag(mut image, 0x3000, 1, os.user.elf.DT_RELASZ, 24)
+        put_dynamic_tag(mut image, 0x3000, 2, os.user.elf.DT_RELAENT, 24)
+        put_dynamic_tag(mut image, 0x3000, 3, DT_NULL, 0)
+        put_u64(mut image, 0x2000, base + 0x10)
+        put_u64(mut image, 0x2008, os.user.elf.R_X86_64_RELATIVE.to_u64())
+        put_u64(mut image, 0x2010, 0x30)
+        assert load(image).1 == 1
+    }
+}
+
+test "a relocation table outside the image is rejected" {
+    provide { hw.Hw } {
+        let base = os.user.layout.IMAGE_BASE
+        let image = build(base, [
+            executable(base),
+            writable(base + 0x1000),
+            dynamic(0x3000, 48),
+        ])
+        put_dynamic_tag(mut image, 0x3000, 0, os.user.elf.DT_RELA, base + 0x5000)
+        put_dynamic_tag(mut image, 0x3000, 1, os.user.elf.DT_RELASZ, 24)
+        put_dynamic_tag(mut image, 0x3000, 2, os.user.elf.DT_RELAENT, 24)
+        assert prepare_error(image) == LoadError.RelocationOutOfRange
+    }
+}
+
+test "a relocation target outside the image is rejected" {
+    provide { hw.Hw } {
+        let base = os.user.layout.IMAGE_BASE
+        let image = build(base, [
+            executable(base),
+            writable(base + 0x1000),
+            dynamic(0x3000, 64),
+        ])
+        put_dynamic_tag(mut image, 0x3000, 0, os.user.elf.DT_RELA, base + 0x1000)
+        put_dynamic_tag(mut image, 0x3000, 1, os.user.elf.DT_RELASZ, 24)
+        put_dynamic_tag(mut image, 0x3000, 2, os.user.elf.DT_RELAENT, 24)
+        put_dynamic_tag(mut image, 0x3000, 3, DT_NULL, 0)
+        put_u64(mut image, 0x2000, base + 0x5000)
+        put_u64(mut image, 0x2008, os.user.elf.R_X86_64_RELATIVE.to_u64())
+        put_u64(mut image, 0x2010, 0)
+        assert prepare_error(image) == LoadError.RelocationOutOfRange
+    }
+}
+
+
+test "damaged images are refused or loaded, and never keep memory" {
+    provide { hw.Hw } {
+        let base = os.user.layout.IMAGE_BASE
+        let good = build(base, [executable(base), writable(base + 0x1000), dynamic(0x3000, 64)])
+        put_u16(mut good, 16, os.user.elf.ET_DYN)
+        put_dynamic_tag(mut good, 0x3000, 0, os.user.elf.DT_RELA, base + 0x1000)
+        put_dynamic_tag(mut good, 0x3000, 1, os.user.elf.DT_RELASZ, 72)
+        put_dynamic_tag(mut good, 0x3000, 2, os.user.elf.DT_RELAENT, 24)
+        let edges: [u64; 10] = [0, 1, 0xFFF, 0x1000, 0x7FFF_FFFF, 0xFFFF_FFFF, 1 << 63, std.u64.MAX - 0xFFF, std.u64.MAX, base]
+        let seed = 0x9E37_79B9_7F4A_7C15u64
+        for _ in 0..2000 {
+            let bytes = good.clone()
+            for _ in 0..1 + roll(mut seed) % 4 {
+                let area: (u64, u64) = [(16u64, 48u64), (64, 168), (0x2000, 72), (0x3000, 64)][roll(mut seed) % 4]
+                let at = area.0 + roll(mut seed) % (area.1 / 8) * 8
+                let value = if roll(mut seed) % 3 == 0 { roll(mut seed) >> (roll(mut seed) % 64).to_u32() } else { edges[roll(mut seed) % 10] }
+                if roll(mut seed) % 2 == 0 { put_u64(mut bytes, at, value) } else { put_u16(mut bytes, at + roll(mut seed) % 4 * 2, value.to_u16()) }
+            }
+            with_frames({ =>
+                if prepare(bytes) is .Ok(loaded) {
+                    let pages = loaded.pages.clone()
+                    for page in pages {
+                        assert !(page.writable && page.executable)
+                        assert page.va >= os.user.layout.IMAGE_BASE && page.va < os.user.layout.IMAGE_LIMIT
+                    }
+                    release_pages(0, mut pages)
+                }
+                assert allocated() == 0
+            })
+        }
+    }
+}
+
+priv fn roll(mut seed: u64) -> u64 {
+    seed ^= seed << 13u32
+    seed ^= seed >> 7u32
+    seed ^= seed << 17u32
+    seed
+}

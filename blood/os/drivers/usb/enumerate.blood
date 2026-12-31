@@ -1,0 +1,85 @@
+namespace os.drivers.usb.enumerate
+
+priv fn stage<T>(address: u8, name: str, move result: Result<T, os.drivers.usb.error.UsbError>) -> Result<T, os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    if result is .Err(error) {
+        os.utils.bootlog.log("USB: enumeration addr ${address}: ${name} failed: ${error}\n")
+    }
+    result
+}
+
+pub fn enumerate(
+    mut host: os.drivers.usb.host.UsbHost,
+    speed: os.drivers.usb.device.DeviceSpeed,
+    route: Option<os.drivers.usb.device.HubRoute>,
+    root_port: u8,
+) -> Result<os.drivers.usb.device.UsbDevice, os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    let assigned: Option<u8> = .None
+    let result = enumerate_assigned(mut host, speed, route, root_port, mut assigned)
+    if result.is_err() {
+        if assigned is .Some(address) {
+            host.drop_address(address)
+        }
+    }
+    result
+}
+
+priv fn enumerate_assigned(
+    mut host: os.drivers.usb.host.UsbHost,
+    speed: os.drivers.usb.device.DeviceSpeed,
+    route: Option<os.drivers.usb.device.HubRoute>,
+    root_port: u8,
+    mut assigned: Option<u8>,
+) -> Result<os.drivers.usb.device.UsbDevice, os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    let placement = os.drivers.usb.device.DevicePlacement { speed, route, root_port }
+    let target = os.drivers.usb.device.UsbTarget.new(0, speed, speed.initial_packet_size(), route)
+    let head: [u8; 8] = [0u8; 8]
+    let sets_address = host.sends_set_address()
+    if sets_address {
+        stage(target.address, "device descriptor (8)", host.control_read(target, os.drivers.usb.protocol.SetupPacket.get_descriptor(os.drivers.usb.protocol.DESCRIPTOR_DEVICE, 0, 8), mut head))?
+    }
+    let address = stage(target.address, "address assignment", host.allocate_address(placement))?
+    assigned = .Some(address)
+    target.address = address
+    if sets_address {
+        let unaddressed = target
+        unaddressed.address = 0
+        stage(0, "set address", host.control_write(unaddressed, os.drivers.usb.protocol.SetupPacket.set_address(address)))?
+        os.drivers.usb.delay_ms(os.drivers.usb.protocol.ENUMERATION_SETTLE_MS)
+    } else {
+        os.drivers.usb.delay_ms(os.drivers.usb.protocol.ENUMERATION_SETTLE_MS)
+        stage(target.address, "device descriptor (8)", host.control_read(target, os.drivers.usb.protocol.SetupPacket.get_descriptor(os.drivers.usb.protocol.DESCRIPTOR_DEVICE, 0, 8), mut head))?
+    }
+    target.max_packet = speed.endpoint_zero_packet(head[7])
+    if !sets_address {
+        host.set_endpoint_zero_mps(target)?
+        os.drivers.usb.delay_ms(os.drivers.usb.protocol.ENUMERATION_SETTLE_MS)
+    }
+    let raw: [u8; 18] = [0u8; 18]
+    stage(target.address, "device descriptor", host.control_read(target, os.drivers.usb.protocol.SetupPacket.get_descriptor(os.drivers.usb.protocol.DESCRIPTOR_DEVICE, 0, os.drivers.usb.protocol.DEVICE_DESCRIPTOR_SIZE.to_u16()), mut raw))?
+    let descriptor: os.drivers.usb.descriptor.DeviceDescriptor = os.drivers.usb.descriptor.DeviceDescriptor.parse(raw).ok_or(os.drivers.usb.error.UsbError.NoDevice)?
+    let header: [u8; 9] = [0u8; 9]
+    stage(target.address, "config header", host.control_read(target, os.drivers.usb.protocol.SetupPacket.get_descriptor(os.drivers.usb.protocol.DESCRIPTOR_CONFIGURATION, 0, os.drivers.usb.protocol.CONFIG_DESCRIPTOR_HEADER_SIZE.to_u16()), mut header))?
+    let config: os.drivers.usb.descriptor.ConfigDescriptor = os.drivers.usb.descriptor.ConfigDescriptor.parse(header).ok_or(os.drivers.usb.error.UsbError.NoDevice)?
+    let limit = std.num.max(host.max_transfer(), os.drivers.usb.protocol.CONFIG_DESCRIPTOR_HEADER_SIZE)
+    let full_length = std.num.min(config.total_length.to_u64(), limit)
+    let full: Vec<u8> = Vec.filled(full_length, 0u8)
+    stage(target.address, "config descriptor", host.control_read(target, os.drivers.usb.protocol.SetupPacket.get_descriptor(os.drivers.usb.protocol.DESCRIPTOR_CONFIGURATION, 0, full_length.to_u16()), mut full))?
+    let parsed: os.drivers.usb.descriptor.ConfigDescriptor = os.drivers.usb.descriptor.ConfigDescriptor.parse(full).ok_or(os.drivers.usb.error.UsbError.NoDevice)?
+    stage(target.address, "set configuration", host.control_write(target, os.drivers.usb.protocol.SetupPacket.set_configuration(parsed.config_value)))?
+    let device = os.drivers.usb.device.UsbDevice {
+        address,
+        speed,
+        vendor_id: descriptor.vendor_id,
+        product_id: descriptor.product_id,
+        device_class: descriptor.device_class,
+        max_packet_size0: target.max_packet,
+        config_value: parsed.config_value,
+        num_interfaces: parsed.num_interfaces,
+        route,
+        root_port,
+    }
+    host.register(device)
+    assigned = .None
+    .Ok(device)
+}
+

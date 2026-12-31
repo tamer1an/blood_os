@@ -1,0 +1,327 @@
+/// The kernel's own page tables: an identity map of physical memory plus one table per CPU that user
+/// programs run on, holding only the entry code, its tables and its stacks.
+namespace os.memory.paging
+
+pub struct PagingSnapshot {
+    pub active: bool
+    pub cr3: u64
+    pub user_cr3: u64
+    pub kpti: bool
+    pub identity_end: u64
+    pub extra_pages: u64
+    pub nx: bool
+    pub exec_regions: u64
+    pub mmio_regions: u64
+    pub frames: os.memory.frame.FrameStats
+}
+
+@derive(Copy)
+pub struct KptiRange {
+    pub start: u64
+    pub len: u64
+    pub writable: bool
+    pub executable: bool
+}
+
+/// `mappers` is empty until `init` and holds one mapper after it.
+pub struct PagingState {
+    pub mappers: Vec<os.memory.paging.map.Mapper>
+    pub kpti_data: u64
+}
+
+pub fn PagingState.empty() -> PagingState {
+    PagingState { mappers: Vec.new(), kpti_data: 0 }
+}
+
+pub const PAGING: hw.Lock<PagingState> = hw.Lock<PagingState> { slot: 230, key: std.hot.box_key<PagingState>() }
+
+priv const IA32_PAT: u32 = 0x277
+
+priv const IA32_EFER: u32 = 0xC000_0080
+
+priv const EFER_NXE: u64 = 1 << 11
+
+priv const CR0_WRITE_PROTECT: u64 = 1 << 16
+
+priv const PAT_ENTRY_ONE_MASK: u64 = 0b111u64 << 8
+
+priv const PAT_ENTRY_ONE_WC: u64 = 0b001u64 << 8
+
+/// Page attribute setup every CPU needs: write-combining as cache type 1, and read-only pages that
+/// bind the kernel too. Returns whether write-combining is available.
+pub fn init_cpu_attributes() -> bool needs { hw.Hw } {
+    hw.Hw.write_cr0(hw.Hw.read_cr0() | CR0_WRITE_PROTECT)
+    if hw.cpuid(1, 0).edx & 1u32 << 16 == 0 {
+        return false
+    }
+    hw.Hw.wrmsr(IA32_PAT, hw.Hw.rdmsr(IA32_PAT) & ~PAT_ENTRY_ONE_MASK | PAT_ENTRY_ONE_WC)
+    true
+}
+
+priv fn nx_supported() -> bool needs { hw.Hw } {
+    hw.cpuid(0x8000_0000, 0).eax >= 0x8000_0001 && hw.cpuid(0x8000_0001, 0).edx & 1u32 << 20 != 0
+}
+
+pub struct BootRegions {
+    pub phys_top: u64
+    pub executable: Vec<os.memory.frame.PhysicalMemoryRegion>
+    pub mmio: Vec<os.memory.frame.PhysicalMemoryRegion>
+    pub framebuffer_base: u64
+    pub framebuffer_size: u64
+    pub acpi_rsdp: u64
+}
+
+pub fn init(boot: BootRegions) -> Result<(), str> needs { hw.Hw } {
+    let nx = nx_supported()
+    let write_combining = init_cpu_attributes()
+    let mapper = os.memory.paging.map.Mapper.build(boot.phys_top, boot.executable, boot.mmio, nx).ok_or("paging: no frames available for page tables")?
+    if boot.framebuffer_size > 0 {
+        let mapped = if write_combining {
+            mapper.ensure_write_combining_range(boot.framebuffer_base, boot.framebuffer_size)
+        } else {
+            mapper.ensure_device_range(boot.framebuffer_base, boot.framebuffer_size)
+        }
+        if !mapped {
+            return .Err("paging: cannot map the framebuffer")
+        }
+        let how = if write_combining { "write-combining" } else { "uncached" }
+        os.utils.bootlog.log("PAGING: framebuffer 0x${rs.hex(boot.framebuffer_base, 0)} ${boot.framebuffer_size / 1024} KiB mapped ${how}\n")
+    }
+    if boot.acpi_rsdp != 0 && !mapper.ensure_range(boot.acpi_rsdp, os.memory.paging.layout.PAGE_SIZE) {
+        return .Err("paging: cannot map the ACPI root table")
+    }
+    let kpti_data = os.memory.allocate_frames(os.cpu_.MAX_CPUS).ok_or("paging: no frames available for the KPTI scratch pages")?
+    hw.Hw.mem_fill(kpti_data, 0, os.cpu_.MAX_CPUS * os.memory.paging.layout.PAGE_SIZE)
+    for index in 0..os.cpu_.MAX_CPUS {
+        if !mapper.map_kernel_page(os.cpu_.data_va(index), kpti_data + index * os.memory.paging.layout.PAGE_SIZE, true, false) {
+            return .Err("paging: cannot map the KPTI scratch pages")
+        }
+    }
+    if nx {
+        hw.Hw.wrmsr(IA32_EFER, hw.Hw.rdmsr(IA32_EFER) | EFER_NXE)
+    }
+    let cr3 = mapper.pml4().phys()
+    hw.Hw.write_cr3(cr3)
+    os.cpu_.bind_gs(0)
+    os.memory.paging.kpti.initialize_current(0, cr3)
+    hw.Hw.percpu_start()
+    let _ = mapper.take_changed_range()
+    PAGING.set(PagingState { mappers: [mapper], kpti_data })
+    .Ok(())
+}
+
+pub fn kernel_cr3() -> u64 needs { hw.Hw } {
+    PAGING.with({ mut state => if state.mappers.is_empty() { 0 } else { state.mappers[0].pml4().phys() } })
+}
+
+pub fn init_cpu_root(index: u64, ranges: [KptiRange]) -> Option<u64> needs { hw.Hw } {
+    let root = PAGING.with({ mut state =>
+        if state.mappers.is_empty() {
+            Option<u64>.None
+        } else {
+            let kpti_data = state.kpti_data
+            rs.map_or(state.mappers[0].build_user_root(index, ranges, kpti_data), Option<u64>.None, { root => .Some(root.phys()) })
+        }
+    })?
+    os.memory.paging.kpti.set_user_root(root)
+    .Some(root)
+}
+
+/// Forgets cached translations for whatever the last operation changed.
+priv fn settle(mut mapper: os.memory.paging.map.Mapper, tell: bool) needs { hw.Hw } {
+    if mapper.take_changed_range() is .Some((start, end, reason)) {
+        if tell {
+            os.utils.bootlog.log("PAGING: remap 0x${rs.hex(start, 0)}..0x${rs.hex(end, 0)} reason ${reason} invalidated\n")
+        }
+        flush_range(start, end)
+    }
+}
+
+pub fn ensure_device_range(addr: u64, len: u64) -> bool needs { hw.Hw } {
+    PAGING.with({ mut state =>
+        if state.mappers.is_empty() {
+            false
+        } else {
+            let mapped = state.mappers[0].ensure_device_range(addr, len)
+            settle(mut state.mappers[0], true)
+            mapped
+        }
+    })
+}
+
+pub fn ensure_executable_page(va: u64) -> bool needs { hw.Hw } {
+    PAGING.with({ mut state =>
+        if state.mappers.is_empty() {
+            false
+        } else {
+            let done = state.mappers[0].make_executable(va)
+            settle(mut state.mappers[0], true)
+            done
+        }
+    })
+}
+
+/// Gives each part of the kernel image only the rights it needs: code cannot be written, data
+/// cannot be run.
+pub fn protect_ranges(ranges: [KptiRange]) -> bool needs { hw.Hw } {
+    PAGING.with({ mut state =>
+        let ok = !state.mappers.is_empty()
+        for range in ranges {
+            if ok {
+                ok = state.mappers[0].protect(range)
+            }
+        }
+        if ok {
+            settle(mut state.mappers[0], false)
+        }
+        ok
+    })
+}
+
+/// What `use_user` replaced; give it back with `restore`.
+@derive(Copy)
+pub struct UserSwitch {
+    pub cpu_: u64
+    pub previous: u64
+    pub kernel_previous: u64
+    pub kernel: bool
+}
+
+pub fn UserSwitch.restore(this: UserSwitch) needs { hw.Hw } {
+    PAGING.with({ mut state =>
+        if !state.mappers.is_empty() {
+            let _ = state.mappers[0].set_user_entry(this.cpu_, this.previous)
+            if this.kernel {
+                let _ = state.mappers[0].set_kernel_user_entry(this.kernel_previous)
+            }
+        }
+    })
+    if this.kernel {
+        hw.Hw.write_cr3(hw.Hw.read_cr3())
+    }
+}
+
+pub fn use_user(pdpt: u64) -> UserSwitch needs { hw.Hw } {
+    let installed: u64 = if pdpt == 0 {
+        0
+    } else {
+        pdpt | os.memory.paging.layout.PRESENT | os.memory.paging.layout.WRITABLE | os.memory.paging.layout.USER
+    }
+    let cpu_ = os.cpu_.current()
+    let kpti = os.memory.paging.kpti.active()
+    let (previous, kernel_previous): (u64, u64) = PAGING.with({ mut state =>
+        if state.mappers.is_empty() {
+            (0u64, 0u64)
+        } else {
+            let previous = state.mappers[0].set_user_entry(cpu_, installed)
+            let kernel_previous: u64 = if kpti { 0 } else { state.mappers[0].set_kernel_user_entry(installed) }
+            (previous, kernel_previous)
+        }
+    })
+    if !kpti {
+        hw.Hw.write_cr3(hw.Hw.read_cr3())
+    }
+    UserSwitch { cpu_, previous, kernel_previous, kernel: !kpti }
+}
+
+pub fn map_user_page(pdpt: u64, va: u64, frame: u64, writable: bool, executable: bool) -> bool needs { hw.Hw } {
+    PAGING.with({ mut state =>
+        if state.mappers.is_empty() {
+            false
+        } else {
+            let mapped = state.mappers[0].map_user_page(pdpt, va, frame, writable, executable)
+            settle(mut state.mappers[0], false)
+            mapped
+        }
+    })
+}
+
+pub fn translate_user(pdpt: u64, va: u64, write: bool) -> Option<u64> needs { hw.Hw } {
+    PAGING.with({ mut state => if state.mappers.is_empty() { .None } else { state.mappers[0].translate_user(pdpt, va, write) } })
+}
+
+pub fn map_user_large_page(pdpt: u64, va: u64, block: u64, writable: bool, executable: bool) -> bool needs { hw.Hw } {
+    PAGING.with({ mut state =>
+        if state.mappers.is_empty() {
+            false
+        } else {
+            let mapped = state.mappers[0].map_user_large_page(pdpt, va, block, writable, executable)
+            settle(mut state.mappers[0], false)
+            mapped
+        }
+    })
+}
+
+pub fn unmap_user_large_page(pdpt: u64, va: u64) -> Option<u64> needs { hw.Hw } {
+    PAGING.with({ mut state =>
+        if state.mappers.is_empty() {
+            Option<u64>.None
+        } else {
+            let block = state.mappers[0].unmap_user_large_page(pdpt, va)
+            settle(mut state.mappers[0], false)
+            block
+        }
+    })
+}
+
+pub fn unmap_user_page(pdpt: u64, va: u64) -> Option<u64> needs { hw.Hw } {
+    PAGING.with({ mut state =>
+        if state.mappers.is_empty() {
+            Option<u64>.None
+        } else {
+            let frame = state.mappers[0].unmap_user_page(pdpt, va)
+            settle(mut state.mappers[0], false)
+            frame
+        }
+    })
+}
+
+priv fn flush_range(start: u64, end: u64) needs { hw.Hw } {
+    let page = os.memory.paging.layout.align_down(start, os.memory.paging.layout.PAGE_SIZE)
+    while page < end {
+        hw.Hw.invlpg(page)
+        let next = page.saturating_add(os.memory.paging.layout.PAGE_SIZE)
+        if next <= page {
+            break
+        }
+        page = next
+    }
+}
+
+pub fn snapshot() -> PagingSnapshot needs { hw.Hw } {
+    let frames = os.memory.FRAME_ALLOCATOR.with({ mut g => g.stats() })
+    let user_cr3 = os.memory.paging.kpti.user_cr3()
+    let kpti = os.memory.paging.kpti.active()
+    PAGING.with({ mut state =>
+        if state.mappers.is_empty() {
+            PagingSnapshot { active: false, cr3: 0, user_cr3: 0, kpti: false, identity_end: 0, extra_pages: 0, nx: false, exec_regions: 0, mmio_regions: 0, frames }
+        } else {
+            let mapper = state.mappers[0]
+            PagingSnapshot {
+                active: true,
+                cr3: mapper.pml4().phys(),
+                user_cr3,
+                kpti,
+                identity_end: mapper.identity_end(),
+                extra_pages: mapper.extra_pages(),
+                nx: mapper.nx(),
+                exec_regions: mapper.exec_count(),
+                mmio_regions: mapper.mmio_count(),
+                frames,
+            }
+        }
+    })
+}
+pub fn log_state() needs { hw.Hw } {
+    let snapshot = snapshot()
+    if !snapshot.active {
+        os.utils.bootlog.log("PAGING: inactive, firmware page tables still in use\n")
+        return
+    }
+    let t1 = if snapshot.kpti {
+        "on"
+    } else {
+        "off"
+    }
+    os.utils.bootlog.log("PAGING: own 4-level tables, CR3 0x${rs.hex(snapshot.cr3, 0)}, identity 0..${snapshot.identity_end / (1024u64 * 1024)} MiB, user base 0x${rs.hex(os.memory.paging.layout.USER_VA_BASE, 0)} reserved, NX ${rs.bool_u8(snapshot.nx)}, MMIO ${snapshot.mmio_regions} region(s), extra ${snapshot.extra_pages} page(s), frames ${snapshot.frames.allocated} of ${snapshot.frames.total} allocated, KPTI ${t1} user CR3 0x${rs.hex(snapshot.user_cr3, 0)}\n")
+}

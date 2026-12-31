@@ -1,0 +1,32 @@
+namespace os.user.pager
+
+pub struct Job {
+    pub owner: os.user.table.Owner
+    pub path: str
+    pub handle: os.fs.vfs.OpenFile
+}
+
+pub const PENDING: hw.Lock<Vec<Job>> = hw.Lock<Vec<Job>> { slot: 603, key: std.hot.box_key<Vec<Job>>() }
+
+pub fn prepare(
+    vfs: os.fs.vfs.VfsManager,
+    owner: os.user.table.Owner,
+    context: os.fs.context.FsContext,
+    move path: str,
+) -> Result<Job, u64> needs { hw.Hw } {
+    let (_, handle) = vfs.open_handle_in(context, path).map_err({ move x => os.user.file.fs_errno(x) })?
+    .Ok(Job { owner, path, handle })
+}
+
+pub fn queue(move job: Job) needs { hw.Hw } {
+    hw.push(PENDING, job)
+}
+
+pub fn take() -> Option<Job> needs { hw.Hw } {
+    PENDING.with({ mut g => (try g.pop()).ok() })
+}
+
+pub fn clear() needs { hw.Hw } {
+    PENDING.with({ mut g => g.clear() })
+}
+

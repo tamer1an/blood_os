@@ -1,0 +1,327 @@
+namespace os.drivers.keymap
+
+@derive(Copy, Eq, Show)
+pub enum KeyboardLayout {
+    En
+    Uk
+}
+
+pub fn KeyboardLayout.tag(this: KeyboardLayout) -> u64 {
+    match this {
+        .En => 0
+        .Uk => 1
+    }
+}
+
+pub fn KeyboardLayout.label(this: KeyboardLayout) -> str {
+    match this {
+        KeyboardLayout.En => "EN"
+        KeyboardLayout.Uk => "UK"
+    }
+}
+
+
+@derive(Copy, Eq, Show)
+pub enum PhysicalKey {
+    Digit1
+    Digit2
+    Digit3
+    Digit4
+    Digit5
+    Digit6
+    Digit7
+    Digit8
+    Digit9
+    Digit0
+    Minus
+    Equal
+    KeyQ
+    KeyW
+    KeyE
+    KeyR
+    KeyT
+    KeyY
+    KeyU
+    KeyI
+    KeyO
+    KeyP
+    BracketLeft
+    BracketRight
+    KeyA
+    KeyS
+    KeyD
+    KeyF
+    KeyG
+    KeyH
+    KeyJ
+    KeyK
+    KeyL
+    Semicolon
+    Quote
+    Grave
+    Backslash
+    KeyZ
+    KeyX
+    KeyC
+    KeyV
+    KeyB
+    KeyN
+    KeyM
+    Comma
+    Period
+    Slash
+    Space
+}
+
+pub fn PhysicalKey.tag(this: PhysicalKey) -> u64 {
+    match this {
+        .Digit1 => 0
+        .Digit2 => 1
+        .Digit3 => 2
+        .Digit4 => 3
+        .Digit5 => 4
+        .Digit6 => 5
+        .Digit7 => 6
+        .Digit8 => 7
+        .Digit9 => 8
+        .Digit0 => 9
+        .Minus => 10
+        .Equal => 11
+        .KeyQ => 12
+        .KeyW => 13
+        .KeyE => 14
+        .KeyR => 15
+        .KeyT => 16
+        .KeyY => 17
+        .KeyU => 18
+        .KeyI => 19
+        .KeyO => 20
+        .KeyP => 21
+        .BracketLeft => 22
+        .BracketRight => 23
+        .KeyA => 24
+        .KeyS => 25
+        .KeyD => 26
+        .KeyF => 27
+        .KeyG => 28
+        .KeyH => 29
+        .KeyJ => 30
+        .KeyK => 31
+        .KeyL => 32
+        .Semicolon => 33
+        .Quote => 34
+        .Grave => 35
+        .Backslash => 36
+        .KeyZ => 37
+        .KeyX => 38
+        .KeyC => 39
+        .KeyV => 40
+        .KeyB => 41
+        .KeyN => 42
+        .KeyM => 43
+        .Comma => 44
+        .Period => 45
+        .Slash => 46
+        .Space => 47
+    }
+}
+
+pub const PHYSICAL_KEYS: u64 = 48
+
+@derive(Copy)
+pub struct KeyChars {
+    pub lower: u32
+    pub upper: u32
+    pub letter: bool
+}
+
+priv fn key(lower: u32, upper: u32, letter: bool) -> KeyChars {
+    KeyChars { lower, upper, letter }
+}
+
+priv fn plain(lower: u32, upper: u32) -> KeyChars {
+    key(lower, upper, false)
+}
+
+priv fn letter(lower: u32, upper: u32) -> KeyChars {
+    key(lower, upper, true)
+}
+
+priv const EN: [KeyChars; 48] = [
+    plain('1', '!'), plain('2', '@'), plain('3', '#'), plain('4', '$'), plain('5', '%'),
+    plain('6', '^'), plain('7', '&'), plain('8', '*'), plain('9', '('), plain('0', ')'),
+    plain('-', '_'), plain('=', '+'), letter('q', 'Q'), letter('w', 'W'), letter('e', 'E'),
+    letter('r', 'R'), letter('t', 'T'), letter('y', 'Y'), letter('u', 'U'), letter('i', 'I'),
+    letter('o', 'O'), letter('p', 'P'), plain('[', '{'), plain(']', '}'), letter('a', 'A'),
+    letter('s', 'S'), letter('d', 'D'), letter('f', 'F'), letter('g', 'G'), letter('h', 'H'),
+    letter('j', 'J'), letter('k', 'K'), letter('l', 'L'), plain(';', ':'), plain('\'', '"'),
+    plain('`', '~'), plain('\\', '|'), letter('z', 'Z'), letter('x', 'X'), letter('c', 'C'),
+    letter('v', 'V'), letter('b', 'B'), letter('n', 'N'), letter('m', 'M'), plain(',', '<'),
+    plain('.', '>'), plain('/', '?'), plain(' ', ' '),
+]
+
+priv const UK: [KeyChars; 48] = [
+    plain('1', '!'), plain('2', '@'), plain('3', '#'), plain('4', '$'),
+    plain('5', '%'), plain('6', '^'), plain('7', '&'), plain('8', '*'),
+    plain('9', '('), plain('0', ')'), plain('-', '_'), plain('=', '+'),
+    letter(0x439, 0x419), letter(0x446, 0x426), letter(0x443, 0x423), letter(0x43A, 0x41A),
+    letter(0x435, 0x415), letter(0x43D, 0x41D), letter(0x433, 0x413), letter(0x448, 0x428),
+    letter(0x449, 0x429), letter(0x437, 0x417), letter(0x445, 0x425), letter(0x457, 0x407),
+    letter(0x444, 0x424), letter(0x456, 0x406), letter(0x432, 0x412), letter(0x430, 0x410),
+    letter(0x43F, 0x41F), letter(0x440, 0x420), letter(0x43E, 0x41E), letter(0x43B, 0x41B),
+    letter(0x434, 0x414), letter(0x436, 0x416), letter(0x454, 0x404), plain('\'', 0x491),
+    plain('\\', '|'), letter(0x44F, 0x42F), letter(0x447, 0x427), letter(0x441, 0x421),
+    letter(0x43C, 0x41C), letter(0x438, 0x418), letter(0x442, 0x422), letter(0x44C, 0x42C),
+    letter(0x431, 0x411), letter(0x44E, 0x42E), plain('.', ','), plain(' ', ' '),
+]
+
+pub fn char_for(layout: KeyboardLayout, key: PhysicalKey, shift: bool, caps: bool) -> u32 {
+    let chars = if layout == .Uk { UK[key.tag()] } else { EN[key.tag()] }
+    let upper: bool = if chars.letter {
+        shift != caps
+    } else {
+        shift
+    }
+    if upper {
+        chars.upper
+    } else {
+        chars.lower
+    }
+}
+
+pub fn ps2_physical(code: u8) -> Option<PhysicalKey> {
+    .Some(match code {
+        0x02 => PhysicalKey.Digit1
+        0x03 => PhysicalKey.Digit2
+        0x04 => PhysicalKey.Digit3
+        0x05 => PhysicalKey.Digit4
+        0x06 => PhysicalKey.Digit5
+        0x07 => PhysicalKey.Digit6
+        0x08 => PhysicalKey.Digit7
+        0x09 => PhysicalKey.Digit8
+        0x0A => PhysicalKey.Digit9
+        0x0B => PhysicalKey.Digit0
+        0x0C => PhysicalKey.Minus
+        0x0D => PhysicalKey.Equal
+        0x10 => PhysicalKey.KeyQ
+        0x11 => PhysicalKey.KeyW
+        0x12 => PhysicalKey.KeyE
+        0x13 => PhysicalKey.KeyR
+        0x14 => PhysicalKey.KeyT
+        0x15 => PhysicalKey.KeyY
+        0x16 => PhysicalKey.KeyU
+        0x17 => PhysicalKey.KeyI
+        0x18 => PhysicalKey.KeyO
+        0x19 => PhysicalKey.KeyP
+        0x1A => PhysicalKey.BracketLeft
+        0x1B => PhysicalKey.BracketRight
+        0x1E => PhysicalKey.KeyA
+        0x1F => PhysicalKey.KeyS
+        0x20 => PhysicalKey.KeyD
+        0x21 => PhysicalKey.KeyF
+        0x22 => PhysicalKey.KeyG
+        0x23 => PhysicalKey.KeyH
+        0x24 => PhysicalKey.KeyJ
+        0x25 => PhysicalKey.KeyK
+        0x26 => PhysicalKey.KeyL
+        0x27 => PhysicalKey.Semicolon
+        0x28 => PhysicalKey.Quote
+        0x29 => PhysicalKey.Grave
+        0x2B => PhysicalKey.Backslash
+        0x2C => PhysicalKey.KeyZ
+        0x2D => PhysicalKey.KeyX
+        0x2E => PhysicalKey.KeyC
+        0x2F => PhysicalKey.KeyV
+        0x30 => PhysicalKey.KeyB
+        0x31 => PhysicalKey.KeyN
+        0x32 => PhysicalKey.KeyM
+        0x33 => PhysicalKey.Comma
+        0x34 => PhysicalKey.Period
+        0x35 => PhysicalKey.Slash
+        0x39 => PhysicalKey.Space
+        0x56 => PhysicalKey.Backslash
+        _ => return .None
+    })
+}
+
+pub fn hid_physical(usage: u8) -> Option<PhysicalKey> {
+    .Some(match usage {
+        v if v >= 0x04 && v <= 0x1D => {
+            let offset = (usage - 0x04).to_u64()
+            return .Some(match offset {
+                0 => PhysicalKey.KeyA
+                1 => PhysicalKey.KeyB
+                2 => PhysicalKey.KeyC
+                3 => PhysicalKey.KeyD
+                4 => PhysicalKey.KeyE
+                5 => PhysicalKey.KeyF
+                6 => PhysicalKey.KeyG
+                7 => PhysicalKey.KeyH
+                8 => PhysicalKey.KeyI
+                9 => PhysicalKey.KeyJ
+                10 => PhysicalKey.KeyK
+                11 => PhysicalKey.KeyL
+                12 => PhysicalKey.KeyM
+                13 => PhysicalKey.KeyN
+                14 => PhysicalKey.KeyO
+                15 => PhysicalKey.KeyP
+                16 => PhysicalKey.KeyQ
+                17 => PhysicalKey.KeyR
+                18 => PhysicalKey.KeyS
+                19 => PhysicalKey.KeyT
+                20 => PhysicalKey.KeyU
+                21 => PhysicalKey.KeyV
+                22 => PhysicalKey.KeyW
+                23 => PhysicalKey.KeyX
+                24 => PhysicalKey.KeyY
+                25 => PhysicalKey.KeyZ
+                _ => return .None
+            })
+        }
+        0x1E => PhysicalKey.Digit1
+        0x1F => PhysicalKey.Digit2
+        0x20 => PhysicalKey.Digit3
+        0x21 => PhysicalKey.Digit4
+        0x22 => PhysicalKey.Digit5
+        0x23 => PhysicalKey.Digit6
+        0x24 => PhysicalKey.Digit7
+        0x25 => PhysicalKey.Digit8
+        0x26 => PhysicalKey.Digit9
+        0x27 => PhysicalKey.Digit0
+        0x2C => PhysicalKey.Space
+        0x2D => PhysicalKey.Minus
+        0x2E => PhysicalKey.Equal
+        0x2F => PhysicalKey.BracketLeft
+        0x30 => PhysicalKey.BracketRight
+        0x31 => PhysicalKey.Backslash
+        0x33 => PhysicalKey.Semicolon
+        0x34 => PhysicalKey.Quote
+        0x35 => PhysicalKey.Grave
+        0x36 => PhysicalKey.Comma
+        0x37 => PhysicalKey.Period
+        0x38 => PhysicalKey.Slash
+        0x32 => PhysicalKey.Backslash
+        0x64 => PhysicalKey.Backslash
+        _ => return .None
+    })
+}
+
+pub const LAYOUT: hw.AtomicU8 = hw.AtomicU8 { slot: 26 }
+
+pub fn layout() -> KeyboardLayout needs { hw.Hw } {
+    if LAYOUT.load() == KeyboardLayout.Uk.tag().to_u8() { .Uk } else { .En }
+}
+
+pub fn set_layout(layout: KeyboardLayout) needs { hw.Hw } {
+    LAYOUT.store(layout.tag().to_u8())
+}
+
+pub fn cycle_layout() -> KeyboardLayout needs { hw.Hw } {
+    let next: KeyboardLayout = match layout() {
+        KeyboardLayout.En => KeyboardLayout.Uk
+        KeyboardLayout.Uk => KeyboardLayout.En
+    }
+    set_layout(next)
+    next
+}
+

@@ -1,0 +1,79 @@
+/// Everything one user program owns: its registers, page tables, image, stack and mappings.
+namespace os.user.space
+
+/// Programs carried inside the kernel, in the order `hw_symbol` knows them.
+@derive(Copy, Eq)
+pub enum Embedded {
+    Smoke
+    Fault
+    Hello
+    Session
+    Init
+    Shell
+}
+
+pub fn Embedded.bytes(this: Embedded) -> Vec<u8> needs { hw.Hw } {
+    let index: u64 = match this {
+        .Smoke => 0
+        .Fault => 1
+        .Hello => 2
+        .Session => 3
+        .Init => 4
+        .Shell => 5
+    }
+    let start = hw.Hw.symbol(hw.SYM_PROGRAMS + index * 2)
+    hw.bytes(start, hw.Hw.symbol(hw.SYM_PROGRAMS + index * 2 + 1) - start)
+}
+
+pub struct UserSpace {
+    pub context: os.user.context.UserContext
+    pub fpu: os.fpu.FpuState
+    pub fs: os.fs.context.FsContext
+    pub image: os.user.loader.Image
+    pub memory: os.user.mem.ProgramMemory
+    pub stack: Vec<os.user.loader.Page>
+    pub tables: os.memory.paging.user.UserTables
+}
+
+/// Gives everything back. The program must not run again.
+pub fn UserSpace.release(mut this: UserSpace) needs { hw.Hw } {
+    this.memory.release()
+    os.user.loader.release_pages(this.tables.pdpt(), mut this.image.pages)
+    os.user.loader.release_pages(this.tables.pdpt(), mut this.stack)
+    this.tables.release()
+    this.fpu.release()
+}
+
+/// Loads a program into fresh page tables. On an error nothing stays allocated.
+pub fn build(bytes: [u8], move fs: os.fs.context.FsContext) -> Result<UserSpace, os.user.loader.LoadError> needs { hw.Hw } {
+    let image = os.user.loader.prepare(bytes)?
+    let stack: Vec<os.user.loader.Page> = [os.user.loader.Page { va: os.user.layout.STACK_BOTTOM + i * os.memory.paging.layout.PAGE_SIZE, frame: 0, writable: true, executable: false, mapped: false } for i in 0..os.user.layout.STACK_PAGES]
+    let tables = os.memory.paging.user.UserTables.new()
+    let fpu = os.fpu.initial()
+    let pdpt = rs.map_or(tables, 0, { t => t.pdpt() })
+    let failure: Option<os.user.loader.LoadError> = .None
+    if pdpt == 0 || fpu.is_none() || !os.user.loader.allocate_frames(mut stack) {
+        failure = .Some(.OutOfMemory)
+    } else if !os.user.loader.map_pages(pdpt, mut image.pages) || !os.user.loader.map_pages(pdpt, mut stack) {
+        failure = .Some(.MapFailed)
+    }
+    if failure is .Some(error) {
+        os.user.loader.release_pages(pdpt, mut image.pages)
+        os.user.loader.release_pages(pdpt, mut stack)
+        if tables is .Some(t) {
+            t.release()
+        }
+        if fpu is .Some(f) {
+            hw.Hw.dma_free(f.addr)
+        }
+        return .Err(error)
+    }
+    let context = os.user.context.UserContext.new(
+        image.entry,
+        os.user.layout.STACK_TOP - 8,
+        os.user.layout.RFLAGS_INIT,
+        os.interrupts.gdt.USER_CODE.to_u64(),
+        os.interrupts.gdt.USER_DATA.to_u64(),
+    )
+    .Ok(UserSpace { context, fpu: rs.unwrap(fpu), fs, image, memory: os.user.mem.ProgramMemory.new(pdpt), stack, tables: rs.unwrap(tables) })
+}

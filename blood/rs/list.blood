@@ -421,3 +421,30 @@ pub fn max_by_key<T: std.Clone, K: std.Ord>(v: [T], key: (T) -> K) -> Option<T> 
     }
     .Some(v[best].clone())
 }
+
+/// Takes the first element; the rest move up, so this is for short queues.
+pub fn pop_front<T>(mut v: Vec<T>) -> Option<T> {
+    if v.is_empty() { .None } else { .Some(rs.remove(mut v, 0)) }
+}
+
+/// Puts `items` into `v`, the first of them at `at`.
+pub fn splice_in<T>(mut v: Vec<T>, at: u64, move items: Vec<T>) {
+    let tail = drain(mut v, at, v.len())
+    v.append_move(items)
+    v.append_move(tail)
+}
+
+/// Changes the value in `v`, if there is one.
+pub fn on_some<T>(mut v: Option<T>, f: |mut T| -> ()) {
+    v = match move v {
+        .Some(x) => {
+            f(mut x)
+            .Some(x)
+        }
+        .None => .None
+    }
+}
+
+pub fn vec_of<T: std.Clone>(v: [T]) -> Vec<T> {
+    [x.clone() for x in v]
+}

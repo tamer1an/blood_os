@@ -1,0 +1,39 @@
+/// The timer tick: keeps the clock and takes the CPU away from a program whose turn is over.
+namespace os.interrupts.preempt
+
+pub const QUANTUM: hw.AtomicsU64 = hw.AtomicsU64 { slot: 192, len: 32 }
+
+pub const REPORTED: hw.AtomicBool = hw.AtomicBool { slot: 224 }
+
+pub fn install() -> bool needs { hw.Hw } {
+    QUANTUM.each(os.user.config.SCHED_QUANTUM_TICKS)
+    os.interrupts.dispatch.register(os.interrupts.apic.TIMER_VECTOR, "apic-timer", .Timer)
+}
+
+pub fn on_tick(frame: u64, fpu: u64, from_user: bool) -> u64 needs { hw.Hw } {
+    let index = os.cpu_.current()
+    if index == 0 {
+        os.utils.timer.tick()
+    }
+    os.interrupts.apic.end_of_interrupt()
+    if !from_user {
+        return os.interrupts.dispatch.RESUME
+    }
+    let left = QUANTUM.at(index).load()
+    if left > 1 {
+        QUANTUM.at(index).store(left - 1)
+        return os.interrupts.dispatch.RESUME
+    }
+    QUANTUM.at(index).store(os.user.config.SCHED_QUANTUM_TICKS)
+    let context = os.user.context.from_frame(frame)
+    if !REPORTED.swap(true) {
+        os.utils.bootlog.log("USER: timer preemption at RIP 0x${rs.hex(context.rip, 0)}\n")
+    }
+    os.fpu.commit(fpu)
+    os.user.syscall.set_yield(context)
+    os.interrupts.dispatch.LEAVE
+}
+
+pub fn reset_quantum() needs { hw.Hw } {
+    QUANTUM.at(os.cpu_.current()).store(os.user.config.SCHED_QUANTUM_TICKS)
+}

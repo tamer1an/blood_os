@@ -1,0 +1,148 @@
+namespace os.drivers.ahci.regs
+
+pub const HBA_GHC: u64 = 0x04
+
+pub const HBA_PI: u64 = 0x0C
+
+pub const HBA_GHC_AE: u32 = 1u32 << 31
+
+pub const HBA_GHC_IE: u32 = 1u32 << 1
+
+pub const PORT_SIG_SATA: u32 = 0x0000_0101
+
+pub const PORT_REGS_OFFSET: u64 = 0x100
+
+pub const PORT_STRIDE: u64 = 0x80
+
+pub const PORT_CLB: u64 = 0x00
+
+pub const PORT_CLBU: u64 = 0x04
+
+pub const PORT_FB: u64 = 0x08
+
+pub const PORT_FBU: u64 = 0x0C
+
+pub const PORT_IS: u64 = 0x10
+
+pub const PORT_IE: u64 = 0x14
+
+pub const PORT_IE_DHRE: u32 = 1
+
+pub const PORT_CMD: u64 = 0x18
+
+pub const PORT_TFD: u64 = 0x20
+
+pub const PORT_SSTS: u64 = 0x28
+
+pub const PORT_SCTL: u64 = 0x2C
+
+pub const PORT_SERR: u64 = 0x30
+
+pub const PORT_SIG: u64 = 0x24
+
+pub const PORT_CI: u64 = 0x38
+
+pub const PORT_CTBA: u64 = 0x08
+
+pub const CMD_HEADER_OPTS_CFL_READ: u32 = 0x05
+
+pub const CMD_HEADER_PRDTL_SHIFT: u32 = 16
+
+pub const PORT_CMD_ST: u32 = 1
+
+pub const PORT_CMD_FRE: u32 = 1u32 << 4
+
+pub const PORT_CMD_CR: u32 = 1u32 << 15
+
+pub const PORT_CMD_FR: u32 = 1u32 << 14
+
+pub const PORT_TFD_ERR: u32 = 1
+
+pub const PORT_SSTS_DET_NONE: u32 = 0
+
+pub const PORT_SSTS_DET_PRESENT: u32 = 3
+
+pub const PORT_SSTS_DET_OFFLINE: u32 = 4
+
+pub const PORT_SIG_UNASSIGNED: u32 = 0xFFFF_FFFF
+
+pub const SLOT_COUNT: u64 = 32
+
+pub const COMMAND_LIST_BYTES: u64 = SLOT_COUNT * 32
+
+pub const FIS_RECEIVE_BYTES: u64 = 256
+
+pub const COMMAND_TABLE_BYTES: u64 = 0x80u64 + 0x10
+
+pub const ALL_PORTS_ALIGNMENT: u64 = 1024
+
+pub const FIS_H2D_REGISTER: u8 = 0x27
+
+pub const FIS_COMMAND_FLAG: u8 = 0x80
+
+pub const ATA_CMD_IDENTIFY: u8 = 0xEC
+
+pub const ATA_CMD_READ_DMA: u8 = 0xC8
+
+pub const ATA_CMD_WRITE_DMA: u8 = 0xCA
+
+pub const ATA_CMD_READ_DMA_EXT: u8 = 0x25
+
+pub const ATA_CMD_WRITE_DMA_EXT: u8 = 0x35
+
+pub const ATA_CMD_FLUSH_CACHE_EXT: u8 = 0xEA
+
+pub struct VolatileRegs {
+    pub base: u64
+}
+
+pub fn VolatileRegs.new(base: u64) -> VolatileRegs {
+    VolatileRegs { base }
+}
+
+pub fn VolatileRegs.read(this: VolatileRegs, offset: u64) -> u32 needs { hw.Hw } {
+    hw.Hw.r32(this.base + offset)
+}
+
+pub fn VolatileRegs.write(this: VolatileRegs, offset: u64, value: u32) needs { hw.Hw } {
+    hw.Hw.w32(this.base + offset, value)
+}
+
+
+/// Writes the command table at `table`: the command itself and one region of memory for its data.
+pub fn write_command_table(table: u64, fis: [u8; 64], dba: u64, byte_count: u32) needs { hw.Hw } {
+    hw.Hw.mem_fill(table, 0, COMMAND_TABLE_BYTES)
+    hw.Hw.mem_put(table, fis)
+    let (low, high) = split_address(dba)
+    let prdt = table + 128
+    hw.Hw.w32(prdt, low)
+    hw.Hw.w32(prdt + 4, high)
+    hw.Hw.w32(prdt + 8, 0)
+    hw.Hw.w32(prdt + 12, byte_count)
+}
+
+pub fn split_address(address: u64) -> (u32, u32) {
+    (address.to_u32(), (address >> 32).to_u32())
+}
+
+
+pub fn build_command_fis(command: u8, device: u8, lba: u64, count: u16, lba48: bool) -> [u8; 64] {
+    let fis: [u8; 64] = [0u8; 64]
+    fis[0] = FIS_H2D_REGISTER
+    fis[1] = FIS_COMMAND_FLAG
+    fis[2] = command
+    fis[3] = 0
+    fis[4] = lba.to_u8()
+    fis[5] = (lba >> 8).to_u8()
+    fis[6] = (lba >> 16).to_u8()
+    fis[7] = device
+    if lba48 {
+        fis[8] = (lba >> 24).to_u8()
+        fis[9] = (lba >> 32).to_u8()
+        fis[10] = (lba >> 40).to_u8()
+    }
+    fis[12] = count.to_u8()
+    fis[13] = (count >> 8).to_u8()
+    fis
+}
+

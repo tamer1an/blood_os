@@ -1,0 +1,530 @@
+/// The system calls. A call either answers at once or stops the program with an event for the
+/// scheduler. Every address and length a program passes is checked before it is used.
+namespace os.user.syscall
+
+priv const FILE_CHUNK: u64 = 64 * 1024
+
+priv const MAX_WRITE: u64 = 64 * 1024
+
+priv const INFO_MAX: u64 = 16 * 1024
+
+priv const MAP_FILL_MAX: u64 = 4 * 1024 * 1024
+
+priv const STAR: u32 = 0xC000_0081
+
+priv const LSTAR: u32 = 0xC000_0082
+
+priv const SFMASK: u32 = 0xC000_0084
+
+priv const EFER: u32 = 0xC000_0080
+
+/// TF, IF, DF, NT and AC: none of them may reach the kernel from a program.
+priv const ENTRY_FLAGS_CLEARED: u64 = 0x4_4700
+
+pub const WRITE_BYTES: hw.AtomicU64 = hw.AtomicU64 { slot: 676 }
+
+pub const READ_BYTES: hw.AtomicU64 = hw.AtomicU64 { slot: 677 }
+
+pub const FAULT_COUNT: hw.AtomicU64 = hw.AtomicU64 { slot: 678 }
+
+pub const LINES_READ: hw.AtomicU64 = hw.AtomicU64 { slot: 679 }
+
+/// Why the program that ran last on each CPU stopped, and its registers at that point.
+pub const EVENTS: hw.Locks<Vec<os.user.process.Event>> = hw.Locks<Vec<os.user.process.Event>> { slot: 711, len: 32, key: std.hot.box_key<Vec<os.user.process.Event>>() }
+
+pub const CONTEXTS: hw.Locks<os.user.context.UserContext> = hw.Locks<os.user.context.UserContext> { slot: 743, len: 32, key: std.hot.box_key<os.user.context.UserContext>() }
+
+pub const ARGS: hw.Locks<str> = hw.Locks<str> { slot: 775, len: 32, key: std.hot.box_key<str>() }
+
+pub const CURRENT_PID: hw.AtomicsU64 = hw.AtomicsU64 { slot: 903, len: 32 }
+
+pub const CAPS: hw.AtomicsU64 = hw.AtomicsU64 { slot: 935, len: 32 }
+
+enum Outcome {
+    Value(u64)
+    Leave(os.user.process.Event)
+}
+
+/// Points SYSCALL on this CPU at the entry code.
+pub fn init_cpu() needs { hw.Hw } {
+    hw.Hw.wrmsr(STAR, os.interrupts.gdt.KERNEL_CODE.to_u64() << 32 | (os.interrupts.gdt.KERNEL_DATA.to_u64() | 3) << 48)
+    hw.Hw.wrmsr(LSTAR, hw.Hw.symbol(hw.SYM_SYSCALL_ENTRY))
+    hw.Hw.wrmsr(SFMASK, ENTRY_FLAGS_CLEARED)
+    hw.Hw.wrmsr(EFER, hw.Hw.rdmsr(EFER) | 1)
+}
+
+/// Sets up this CPU for the program that is about to run.
+pub fn begin(caps: os.user.cap.CapSet, args: str) needs { hw.Hw } {
+    let cpu = os.cpu_.current()
+    CAPS.at(cpu).store(caps.bits())
+    ARGS.at(cpu).with({ mut a => { a = args.clone() } })
+    EVENTS.at(cpu).with({ mut e => e.clear() })
+    os.user.fault.reset()
+}
+
+/// Called for the program's own `int 0x80` or SYSCALL, with interrupts off.
+pub fn entered(frame: u64, fpu: u64) -> u64 needs { hw.Hw } {
+    let c = os.user.context.from_frame(frame)
+    if !os.user.abi.is_user_rip(c.rip) {
+        os.user.fault.record(os.user.fault.KIND_GENERAL_PROTECTION, 0, c.rip, 0)
+        return os.interrupts.dispatch.LEAVE
+    }
+    match dispatch(c) {
+        .Value(v) => {
+            hw.Hw.w64(frame, v)
+            os.interrupts.dispatch.RESUME
+        }
+        .Leave(event) => {
+            c.rax = 0
+            os.fpu.commit(fpu)
+            stop(event, c)
+            os.interrupts.dispatch.LEAVE
+        }
+    }
+}
+
+priv fn stop(move event: os.user.process.Event, context: os.user.context.UserContext) needs { hw.Hw } {
+    let cpu = os.cpu_.current()
+    CONTEXTS.at(cpu).set(context)
+    hw.push(EVENTS.at(cpu), event)
+}
+
+/// The program's turn is over; it goes on later from `context`.
+pub fn set_yield(context: os.user.context.UserContext) needs { hw.Hw } {
+    stop(.Yielded, context)
+}
+
+/// `.None` when the program stopped because of a fault.
+pub fn take_event() -> Option<os.user.process.Event> needs { hw.Hw } {
+    EVENTS.at(os.cpu_.current()).with({ mut e => (try e.pop()).ok() })
+}
+
+pub fn saved_context() -> os.user.context.UserContext needs { hw.Hw } {
+    CONTEXTS.at(os.cpu_.current()).get()
+}
+
+priv fn failed(code: u64) -> Outcome {
+    .Value(os.user.abi.errno(code))
+}
+
+/// A result as the program sees it: the value, or minus the error number.
+priv fn answer(move result: Result<u64, u64>) -> Outcome {
+    match result {
+        .Ok(v) => .Value(v)
+        .Err(code) => failed(code)
+    }
+}
+
+priv fn done(move result: Result<(), u64>) -> Outcome {
+    match result {
+        .Ok(_) => .Value(0)
+        .Err(code) => failed(code)
+    }
+}
+
+/// Runs `then` only for a program that holds `capability`.
+priv fn guarded(capability: u64, then: () -> Outcome) -> Outcome needs { hw.Hw } {
+    if caps().contains(capability) { then() } else { failed(os.user.abi.EPERM) }
+}
+
+/// For calls that take long enough to matter: the clock and devices keep running.
+priv fn with_interrupts(f: () -> Outcome) -> Outcome needs { hw.Hw } {
+    let on = hw.interrupts_enabled()
+    if !on {
+        hw.Hw.sti()
+    }
+    let result = f()
+    if !on {
+        hw.Hw.cli()
+    }
+    result
+}
+
+priv fn dispatch(c: os.user.context.UserContext) -> Outcome needs { hw.Hw } {
+    match c.rax {
+        os.user.abi.SYS_READ => answer(sys_read(c.rdi, c.rsi, c.rdx))
+        os.user.abi.SYS_WRITE => answer(sys_write(c.rdi, c.rsi, c.rdx))
+        os.user.abi.SYS_EXIT => .Leave(.Exited(c.rdi))
+        os.user.abi.SYS_YIELD => .Leave(.Yielded)
+        os.user.abi.SYS_UPTIME => .Value(os.utils.timer.uptime_ms())
+        os.user.abi.SYS_OPEN => answer(sys_open(c.rdi, c.rsi, c.rdx))
+        os.user.abi.SYS_CLOSE => done(os.user.file.close(c.rdi))
+        os.user.abi.SYS_LSEEK => answer(os.user.file.seek(c.rdi, c.rsi.to_i64(), c.rdx))
+        os.user.abi.SYS_MMAP => with_interrupts({ => answer(sys_mmap(c.rdi, c.rsi, c.rdx)) })
+        os.user.abi.SYS_MUNMAP => done(os.user.mem.with({ mut m => m.munmap(c.rdi, c.rsi) }))
+        os.user.abi.SYS_MMAP_FILE => with_interrupts({ => answer(sys_mmap_file(c.rdi, c.rsi, c.rdx)) })
+        os.user.abi.SYS_MAP_FILL => with_interrupts({ => answer(sys_map_fill(c.rdi, c.rsi, c.rdx, c.r10)) })
+        os.user.abi.SYS_BRK => answer(os.user.mem.with({ mut m => m.set_brk(c.rdi) }))
+        os.user.abi.SYS_GETCWD => answer(give(c.rdi, c.rsi, os.user.fsops.getcwd()))
+        os.user.abi.SYS_CHDIR => done(with_path(c.rdi, c.rsi, { p => os.user.fsops.chdir(p) }))
+        os.user.abi.SYS_READDIR => answer(sys_readdir(c.rdi, c.rsi, c.rdx))
+        os.user.abi.SYS_MKDIR => done(with_path(c.rdi, c.rsi, { p => os.user.fsops.mkdir(p) }))
+        os.user.abi.SYS_UNLINK => done(with_path(c.rdi, c.rsi, { p => os.user.fsops.unlink(p) }))
+        os.user.abi.SYS_RMDIR => done(with_path(c.rdi, c.rsi, { p => os.user.fsops.rmdir(p) }))
+        os.user.abi.SYS_LANG => .Value(match os.utils.i18n.current_lang() {
+            .En => os.user.abi.LANG_EN
+            .Uk => os.user.abi.LANG_UK
+        })
+        os.user.abi.SYS_STYLE => guarded(os.user.cap.CAP_SYS_TTY_CONFIG, { => done(set_style(c.rdi)) })
+        os.user.abi.SYS_TERM => sys_term(c.rdi, c.rsi)
+        os.user.abi.SYS_PROGRESS => guarded(os.user.cap.CAP_SYS_TTY_CONFIG, { =>
+            os.services.console.set_progress(c.rdi, c.rsi, c.rdx)
+            .Value(0)
+        })
+        os.user.abi.SYS_ARGS => answer(sys_args(c.rdi, c.rsi))
+        os.user.abi.SYS_PROMPT => guarded(os.user.cap.CAP_SYS_TTY_CONFIG, { => done(sys_prompt(c.rdi, c.rsi, c.rdx, c.r10)) })
+        os.user.abi.SYS_BUSY => guarded(os.user.cap.CAP_SYS_TTY_CONFIG, { => sys_busy(c.rdi != 0) })
+        os.user.abi.SYS_CANCEL => .Value(os.services.console.take_session_cancel().to_u64())
+        os.user.abi.SYS_SAVELOG => guarded(os.user.cap.CAP_SYS_MOUNT, { => done(sys_savelog()) })
+        os.user.abi.SYS_RESERVE => done(os.user.file.reserve(c.rdi, c.rsi))
+        os.user.abi.SYS_AVAIL => .Value(os.memory.FRAME_ALLOCATOR.with({ mut a => a.stats().free }).saturating_mul(os.memory.paging.layout.PAGE_SIZE))
+        os.user.abi.SYS_SET_LANG => guarded(os.user.cap.CAP_SYS_TTY_CONFIG, { => done(set_lang(c.rdi)) })
+        os.user.abi.SYS_THEME => match c.rdi {
+            0 => .Value(os.terminal.theme.active_kind().id())
+            1 => guarded(os.user.cap.CAP_SYS_TTY_CONFIG, { => done(set_theme(c.rsi)) })
+            _ => failed(os.user.abi.EINVAL)
+        }
+        os.user.abi.SYS_REBOOT => guarded(os.user.cap.CAP_SYS_BOOT, { => done(sys_reboot(c.rdi)) })
+        os.user.abi.SYS_KEYS => sys_keys(c.rdi, c.rsi)
+        os.user.abi.SYS_BUILD => answer(give(c.rdi, c.rsi, "${os.utils.buildinfo.VERSION}\n${os.utils.buildinfo.stamp()}"))
+        os.user.abi.SYS_INFO => answer(sys_info(c.rdi, c.rsi, c.rdx))
+        os.user.abi.SYS_DRIVE => guarded(os.user.cap.CAP_SYS_MOUNT, { => answer(sys_drive(c.rdi, c.rsi, c.rdx, c.r10)) })
+        os.user.abi.SYS_EXEC => leave_with_path(c, { p => .Exec(p.clone()) })
+        os.user.abi.SYS_EDIT => leave_with_path(c, { p => .Edit(p.clone()) })
+        os.user.abi.SYS_PAGER => leave_with_path(c, { p => .Pager(p.clone()) })
+        os.user.abi.SYS_SPAWN => match (read_path(c.rdi, c.rsi), read_optional_text(c.rdx, c.r10)) {
+            (.Ok(path), .Ok(args)) => .Leave(.Spawn { path, args })
+            (.Err(code), _) => failed(code)
+            (_, .Err(code)) => failed(code)
+        }
+        os.user.abi.SYS_WAIT => match c.rdi {
+            0 => .Leave(.Wait(.None))
+            pid if pid <= std.u32.MAX.to_u64() => .Leave(.Wait(.Some(pid.to_u32())))
+            _ => failed(os.user.abi.EINVAL)
+        }
+        os.user.abi.SYS_GETPID => .Value(CURRENT_PID.at(os.cpu_.current()).load())
+        os.user.abi.SYS_CAP_DROP => {
+            let current = caps()
+            if current.drop_bits(c.rdi) {
+                CAPS.at(os.cpu_.current()).store(current.bits())
+                .Value(0)
+            } else {
+                failed(os.user.abi.EINVAL)
+            }
+        }
+        os.user.abi.SYS_CAP_GET => .Value(caps().bits())
+        _ => failed(os.user.abi.ENOSYS)
+    }
+}
+
+/// Counts a bad address on the way out.
+priv fn checked<T>(move result: Result<T, u64>) -> Result<T, u64> needs { hw.Hw } {
+    if result.is_err() {
+        let _ = FAULT_COUNT.fetch_add(1)
+    }
+    result
+}
+
+/// Copies all of `bytes` to a buffer of `len`, or fails with `ERANGE`.
+priv fn give(pointer: u64, len: u64, bytes: [u8]) -> Result<u64, u64> needs { hw.Hw } {
+    if bytes.len() > len {
+        return .Err(os.user.abi.ERANGE)
+    }
+    checked(os.user.memory.write_user(pointer, bytes))?
+    .Ok(bytes.len())
+}
+
+priv fn read_path(pointer: u64, len: u64) -> Result<str, u64> needs { hw.Hw } {
+    if len == 0 {
+        return .Err(os.user.abi.EINVAL)
+    }
+    if len > os.user.config.PATH_LIMIT {
+        return .Err(os.user.abi.ENAMETOOLONG)
+    }
+    let buffer: Vec<u8> = Vec.filled(len, 0u8)
+    checked(os.user.memory.read_user(pointer, mut buffer))?
+    os.user.abi.path_text(buffer).ok_or(os.user.abi.EINVAL)
+}
+
+priv fn read_optional_text(pointer: u64, len: u64) -> Result<str, u64> needs { hw.Hw } {
+    if len == 0 { .Ok(rs.empty_str()) } else { read_path(pointer, len) }
+}
+
+priv fn with_path(pointer: u64, len: u64, f: (str) -> Result<(), u64>) -> Result<(), u64> needs { hw.Hw } {
+    f(read_path(pointer, len)?)
+}
+
+priv fn leave_with_path(c: os.user.context.UserContext, f: (str) -> os.user.process.Event) -> Outcome needs { hw.Hw } {
+    match read_path(c.rdi, c.rsi) {
+        .Ok(path) => .Leave(f(path))
+        .Err(code) => failed(code)
+    }
+}
+
+priv fn sys_write(fd: u64, pointer: u64, wanted: u64) -> Result<u64, u64> needs { hw.Hw } {
+    let len = std.num.min(wanted, MAX_WRITE)
+    if len == 0 {
+        return .Ok(0)
+    }
+    checked(os.user.memory.validate_user(pointer, len, false))?
+    let console = fd == 1 || fd == 2
+    let buffer: Vec<u8> = Vec.filled(std.num.min(len, if console { os.user.config.IO_CHUNK } else { FILE_CHUNK }), 0u8)
+    let total: u64 = 0
+    while total < len {
+        let chunk = std.num.min(buffer.len(), len - total)
+        checked(os.user.memory.read_user(pointer + total, mut buffer[..chunk]))?
+        let accepted: Result<u64, u64> = if console { .Ok(os.services.console.write(buffer[..chunk])) } else { os.user.file.write(fd, buffer[..chunk]) }
+        match accepted {
+            .Ok(count) => {
+                total += count
+                if count < chunk {
+                    break
+                }
+            }
+            .Err(code) if total == 0 => return .Err(code)
+            .Err(_) => break
+        }
+    }
+    let _ = WRITE_BYTES.fetch_add(total)
+    .Ok(total)
+}
+
+priv fn sys_read(fd: u64, pointer: u64, wanted: u64) -> Result<u64, u64> needs { hw.Hw } {
+    let len = std.num.min(wanted, if fd == 0 { os.user.config.IO_CHUNK } else { FILE_CHUNK })
+    if len == 0 {
+        return .Ok(0)
+    }
+    checked(os.user.memory.validate_user(pointer, len, true))?
+    let buffer: Vec<u8> = Vec.filled(len, 0u8)
+    let count: u64 = if fd == 0 {
+        if os.services.console.input_hold() {
+            os.services.console.set_input_hold(false)
+        }
+        os.services.input.read_line(mut buffer)
+    } else {
+        os.user.file.read(fd, mut buffer)?
+    }
+    if count == 0 {
+        return .Ok(0)
+    }
+    if fd == 0 {
+        let line = LINES_READ.fetch_add(1)
+        if line < 8 {
+            os.utils.bootlog.log("USER: read line ${line + 1} (${count} byte(s))\n")
+        }
+    }
+    checked(os.user.memory.write_user(pointer, buffer[..count]))?
+    let _ = READ_BYTES.fetch_add(count)
+    .Ok(count)
+}
+
+priv fn sys_open(pointer: u64, len: u64, flags: u64) -> Result<u64, u64> needs { hw.Hw } {
+    os.user.file.open(read_path(pointer, len)?, flags)
+}
+
+priv fn sys_mmap(hint: u64, len: u64, prot: u64) -> Result<u64, u64> needs { hw.Hw } {
+    if !os.user.abi.mapping_protection_valid(prot) {
+        return .Err(os.user.abi.EINVAL)
+    }
+    os.user.mem.with({ mut m => m.mmap(hint, len, os.user.abi.writable_mapping(prot), os.user.abi.executable_mapping(prot)) })
+}
+
+priv fn within_file(fd: u64, offset: u64, len: u64) -> Result<(), u64> needs { hw.Hw } {
+    let size = os.user.file.read_size(fd)?
+    if offset > size || len > size - offset {
+        return .Err(os.user.abi.EINVAL)
+    }
+    .Ok(())
+}
+
+priv fn sys_mmap_file(fd: u64, offset: u64, len: u64) -> Result<u64, u64> needs { hw.Hw } {
+    if len == 0 || offset % os.memory.paging.layout.PAGE_SIZE != 0 {
+        return .Err(os.user.abi.EINVAL)
+    }
+    within_file(fd, offset, len)?
+    os.user.mem.with({ mut m => m.reserve_file(len) })
+}
+
+priv fn sys_map_fill(fd: u64, offset: u64, addr: u64, len: u64) -> Result<u64, u64> needs { hw.Hw } {
+    if len == 0 || addr % os.memory.paging.layout.PAGE_SIZE != 0 {
+        return .Err(os.user.abi.EINVAL)
+    }
+    let take = std.num.min(len, MAP_FILL_MAX)
+    within_file(fd, offset, take)?
+    if !os.user.abi.user_range(addr, take) {
+        return .Err(os.user.abi.EFAULT)
+    }
+    let buffer: Vec<u8> = Vec.filled(std.num.min(take, FILE_CHUNK), 0u8)
+    let filled: u64 = 0
+    while filled < take {
+        let chunk = std.num.min(take - filled, buffer.len())
+        let count = os.user.file.read_at(fd, offset + filled, mut buffer[..chunk])?
+        if count == 0 {
+            return .Err(os.user.abi.EIO)
+        }
+        os.user.mem.with({ mut m => m.fill_file_pages(addr + filled, buffer[..count]) })?
+        filled += count
+    }
+    .Ok(take)
+}
+
+priv fn sys_readdir(fd: u64, pointer: u64, len: u64) -> Result<u64, u64> needs { hw.Hw } {
+    if len == 0 {
+        return .Err(os.user.abi.EINVAL)
+    }
+    let length = std.num.min(len, os.user.config.DIRENT_MAX)
+    checked(os.user.memory.validate_user(pointer, length, true))?
+    let buffer: Vec<u8> = Vec.filled(length, 0u8)
+    let count = os.user.file.readdir(fd, mut buffer)?
+    give(pointer, length, buffer[..count])
+}
+
+priv fn sys_args(pointer: u64, len: u64) -> Result<u64, u64> needs { hw.Hw } {
+    let args = ARGS.at(os.cpu_.current()).get()
+    if args.len() > len {
+        return .Err(os.user.abi.ENAMETOOLONG)
+    }
+    give(pointer, len, args)
+}
+
+priv fn set_style(id: u64) -> Result<(), u64> needs { hw.Hw } {
+    if id > 0xFF {
+        return .Err(os.user.abi.EINVAL)
+    }
+    os.services.console.set_style(common.style.Style.from_u8(id.to_u8()).ok_or(os.user.abi.EINVAL)?)
+    .Ok(())
+}
+
+priv fn set_lang(id: u64) -> Result<(), u64> needs { hw.Hw } {
+    match id {
+        os.user.abi.LANG_EN => os.utils.i18n.set_lang(.En)
+        os.user.abi.LANG_UK => os.utils.i18n.set_lang(.Uk)
+        _ => return .Err(os.user.abi.EINVAL)
+    }
+    .Ok(())
+}
+
+priv fn set_theme(id: u64) -> Result<(), u64> needs { hw.Hw } {
+    let _ = os.terminal.theme.set_kind(common.theme.ThemeKind.from_id(id).ok_or(os.user.abi.EINVAL)?)
+    .Ok(())
+}
+
+priv fn sys_term(op: u64, value: u64) -> Outcome needs { hw.Hw } {
+    match op {
+        0 => .Value(os.services.console.columns())
+        1 => guarded(os.user.cap.CAP_SYS_TTY_CONFIG, { =>
+            os.services.console.request_clear()
+            .Value(0)
+        })
+        2 => guarded(os.user.cap.CAP_SYS_TTY_CONFIG, { => show_ram(value) })
+        _ => failed(os.user.abi.EINVAL)
+    }
+}
+
+priv fn show_ram(mode: u64) -> Outcome needs { hw.Hw } {
+    match mode {
+        0 | 1 => {
+            os.services.console.set_ram_visible(mode == 1)
+            .Value(mode)
+        }
+        2 => .Value(rs.bool_u64(os.services.console.toggle_ram_visible()))
+        _ => failed(os.user.abi.EINVAL)
+    }
+}
+
+priv fn sys_prompt(prompt_at: u64, prompt_len: u64, hint_at: u64, hint_len: u64) -> Result<(), u64> needs { hw.Hw } {
+    let prompt = read_optional_text(prompt_at, prompt_len)?
+    let hint = read_optional_text(hint_at, hint_len)?
+    let changed = !os.services.console.session_text_is(prompt, hint)
+    if prompt.is_empty() && hint.is_empty() {
+        os.services.console.set_input_hold(true)
+    }
+    if changed {
+        os.utils.bootlog.log("USER: prompt ${prompt.len()} hint ${hint.len()} (busy ${rs.bool_u8(os.services.console.session_busy())})\n")
+    }
+    os.services.console.set_session_text(prompt, hint)
+    .Ok(())
+}
+
+priv fn sys_busy(busy: bool) -> Outcome needs { hw.Hw } {
+    if busy != os.services.console.session_busy() {
+        os.utils.bootlog.log("USER: busy ${rs.bool_u8(busy)}\n")
+        if busy {
+            os.services.console.clear_progress()
+        }
+    }
+    os.services.console.set_session_busy(busy)
+    .Value(0)
+}
+
+priv fn sys_savelog() -> Result<(), u64> needs { hw.Hw } {
+    os.diagnostics.save_log(os.user.file.vfs()?).map_err({ move e => os.user.file.fs_errno(e) })
+}
+
+priv fn sys_reboot(mode: u64) -> Result<(), u64> needs { hw.Hw } {
+    let accepted = match mode {
+        0 => os.utils.reboot.request()
+        1 => os.utils.reboot.request_recovery()
+        2 => os.utils.reboot.request_shutdown()
+        _ => return .Err(os.user.abi.EINVAL)
+    }
+    if accepted { .Ok(()) } else { .Err(os.user.abi.EBUSY) }
+}
+
+priv fn sys_keys(mode: u64, layout: u64) -> Outcome needs { hw.Hw } {
+    match mode {
+        0 => .Value(match os.drivers.keymap.layout() {
+            .En => 0
+            .Uk => 1
+        })
+        1 => guarded(os.user.cap.CAP_SYS_TTY_CONFIG, { => done(set_layout(layout)) })
+        _ => failed(os.user.abi.EINVAL)
+    }
+}
+
+priv fn set_layout(id: u64) -> Result<(), u64> needs { hw.Hw } {
+    match id {
+        0 => os.drivers.keymap.set_layout(.En)
+        1 => os.drivers.keymap.set_layout(.Uk)
+        _ => return .Err(os.user.abi.EINVAL)
+    }
+    .Ok(())
+}
+
+priv fn sys_info(op: u64, pointer: u64, len: u64) -> Result<u64, u64> needs { hw.Hw } {
+    if len == 0 || !(op == os.user.abi.INFO_DRIVES || op == os.user.abi.INFO_MEM || op == os.user.abi.INFO_CPU) {
+        return .Err(os.user.abi.EINVAL)
+    }
+    let length = std.num.min(len, INFO_MAX)
+    checked(os.user.memory.validate_user(pointer, length, true))?
+    let buffer: Vec<u8> = Vec.filled(length, 0u8)
+    let count = os.sysinfo.info_report(op, os.user.file.vfs()?, os.user.file.context(), mut buffer).ok_or(os.user.abi.ERANGE)?
+    give(pointer, length, buffer[..count])
+}
+
+priv fn sys_drive(id: u64, partition: u64, pointer: u64, len: u64) -> Result<u64, u64> needs { hw.Hw } {
+    if id > 0xFF || len == 0 || partition != os.user.abi.NO_PARTITION && partition > std.u32.MAX.to_u64() {
+        return .Err(os.user.abi.EINVAL)
+    }
+    let number: Option<u32> = if partition == os.user.abi.NO_PARTITION { .None } else { .Some(partition.to_u32()) }
+    let length = std.num.min(len, INFO_MAX)
+    checked(os.user.memory.validate_user(pointer, length, true))?
+    let buffer: Vec<u8> = Vec.filled(length, 0u8)
+    let count = os.user.fsops.drive(id.to_u8(), number, mut buffer)?
+    give(pointer, length, buffer[..count])
+}
+
+pub fn caps() -> os.user.cap.CapSet needs { hw.Hw } {
+    os.user.cap.CapSet.from_bits(CAPS.at(os.cpu_.current()).load())
+}
+
+pub fn set_current_pid(pid: u32) needs { hw.Hw } {
+    CURRENT_PID.at(os.cpu_.current()).store(pid.to_u64())
+}
+
+/// Starts the counters the smoke test looks at from zero.
+pub fn reset_counters() needs { hw.Hw } {
+    WRITE_BYTES.store(0)
+    READ_BYTES.store(0)
+    FAULT_COUNT.store(0)
+}

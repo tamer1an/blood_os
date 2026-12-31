@@ -1,0 +1,47 @@
+namespace os.drivers.usb.trace
+
+pub struct AttachTrace {
+    pub kind: str
+    pub event_kind: os.drivers.usb.events.EventKind
+    pub host: u8
+    pub location: os.drivers.usb.host.PortLocation
+    pub address: u8
+    pub started: u64
+    pub last: u64
+}
+
+pub fn AttachTrace.new(
+    kind: str,
+    event_kind: os.drivers.usb.events.EventKind,
+    host: u8,
+    location: os.drivers.usb.host.PortLocation,
+    address: u8,
+) -> AttachTrace needs { hw.Hw } {
+    let now = os.utils.timer.uptime_ms()
+    os.utils.bootlog.log("USB: ${kind} addr ${address}: attach start (${location.label()})\n")
+    os.drivers.usb.events.record(event_kind, host, .Some(location), address, "start", os.drivers.usb.events.EventData.None)
+    AttachTrace { kind: kind.clone(), event_kind, host, location, address, started: now, last: now }
+}
+
+pub fn AttachTrace.stage(mut this: AttachTrace, stage: str) needs { hw.Hw } {
+    this.emit(stage, rs.empty_str(), os.drivers.usb.events.EventData.None)
+}
+
+pub fn AttachTrace.fail_(mut this: AttachTrace, stage: str, error: os.drivers.usb.error.UsbError) needs { hw.Hw } {
+    this.emit(stage, " failed (${error})", os.drivers.usb.events.EventData.Failed(error))
+}
+
+pub fn AttachTrace.done(mut this: AttachTrace) needs { hw.Hw } {
+    this.emit("done", " ok", os.drivers.usb.events.EventData.Ok)
+}
+
+pub fn AttachTrace.emit(mut this: AttachTrace, stage: str, move detail: str, data: os.drivers.usb.events.EventData) needs { hw.Hw } {
+    let now = os.utils.timer.uptime_ms()
+    let delta = now.saturating_sub(this.last)
+    let total = now.saturating_sub(this.started)
+    os.utils.bootlog.log("USB: ${this.kind} addr ${this.address}: ${stage} (+${delta} ms, total ${total} ms)${detail}\n")
+    os.drivers.usb.events.record(this.event_kind, this.host, .Some(this.location), this.address, stage, data)
+    this.last = now
+}
+
+

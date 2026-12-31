@@ -1,0 +1,7 @@
+namespace os.lm_.scan
+
+pub fn scan_with_progress(vfs: os.fs.vfs.VfsManager, target: str, progress: (u64, u64) -> ()) -> Result<common.lm_.Scan, os.lm_.error.LmError> needs { hw.Hw } {
+    let file = os.lm_.source.ModelFile.open(vfs, target).map_err({ move x => os.lm_.error.LmError.Fs(move x) })?
+    common.lm_.scan_source(file.len, { at, mut out => file.read_at(at, mut out) }, os.utils.timer.uptime_ms, progress).map_err({ move _ => os.lm_.error.LmError.Source })
+}
+

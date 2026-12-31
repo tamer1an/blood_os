@@ -1,0 +1,40 @@
+namespace os.user.pid
+
+test "first pid follows the root" {
+    let next = ROOT_PID + 1
+    assert allocate(mut next, 4, { _ => false }) == .Some(2)
+    assert next == 3
+}
+
+test "skips used pids and keeps the cursor" {
+    let next = 2
+    let pid = allocate(mut next, 4, { pid => pid == 2 || pid == 3 })
+    assert pid == .Some(4)
+    assert next == 2
+}
+
+test "wraps after the last pid" {
+    let next = 4
+    assert allocate(mut next, 4, { _ => false }) == .Some(4)
+    assert allocate(mut next, 4, { _ => false }) == .Some(2)
+}
+
+test "returns none when every pid is used" {
+    let next = 3
+    assert allocate(mut next, 3, { _ => true }) == .None
+    assert next == 3
+}
+
+test "a single root leaves no child pids" {
+    let next = 2
+    assert allocate(mut next, ROOT_PID, { _ => false }) == .None
+    assert allocate(mut next, 0, { _ => false }) == .None
+}
+
+test "repairs a cursor outside the range" {
+    let next = 0
+    assert allocate(mut next, 3, { _ => false }) == .Some(2)
+    let next = 99
+    assert allocate(mut next, 3, { _ => false }) == .Some(2)
+}
+

@@ -1,0 +1,362 @@
+namespace os.services.console
+
+priv const OUTPUT_LIMIT: u64 = 64u64 * 1024
+
+pub const DEFAULT_COLUMNS: u64 = 80
+
+priv const INPUT_HOLD_TIMEOUT_MS: u64 = 3_000
+
+pub const CLEAR_REQUESTED: hw.AtomicBool = hw.AtomicBool { slot: 231 }
+
+pub const RAM_VISIBLE: hw.AtomicBool = hw.AtomicBool { slot: 232 }
+
+pub const SESSION_BUSY: hw.AtomicBool = hw.AtomicBool { slot: 233 }
+
+pub const SESSION_INPUT_HOLD: hw.AtomicBool = hw.AtomicBool { slot: 234 }
+
+pub const INPUT_HOLD_SINCE: hw.AtomicU64 = hw.AtomicU64 { slot: 235 }
+
+pub const SESSION_CANCEL: hw.AtomicU8 = hw.AtomicU8 { slot: 236 }
+
+pub const PROGRESS_DONE: hw.AtomicU64 = hw.AtomicU64 { slot: 237 }
+
+pub const PROGRESS_TOTAL: hw.AtomicU64 = hw.AtomicU64 { slot: 238 }
+
+pub const PROGRESS_KIND: hw.AtomicU64 = hw.AtomicU64 { slot: 239 }
+
+pub const PROGRESS_START: hw.AtomicU64 = hw.AtomicU64 { slot: 240 }
+
+pub const PROGRESS_WAIT: hw.AtomicBool = hw.AtomicBool { slot: 241 }
+
+@derive(Copy)
+pub struct StyledByte {
+    pub byte: u8
+    pub style: common.style.Style
+}
+
+pub struct Line {
+    pub text: str
+    pub style: common.style.Style
+}
+
+pub struct ConsoleState {
+    pub buffer: Vec<StyledByte>
+    pub dropped: u64
+    pub style: common.style.Style
+    pub columns: u64
+    pub prompt: str
+    pub hint: str
+}
+
+pub const CONSOLE: hw.Lock<ConsoleState> = hw.Lock<ConsoleState> { slot: 242, key: std.hot.box_key<ConsoleState>() }
+
+pub fn set_style(style: common.style.Style) needs { hw.Hw } {
+    CONSOLE.with({ mut g => { g.style = style } })
+}
+
+pub fn columns() -> u64 needs { hw.Hw } {
+    CONSOLE.with({ mut g => g.columns })
+}
+
+pub fn set_columns(columns: u64) needs { hw.Hw } {
+    CONSOLE.with({ mut g => { g.columns = std.num.max(columns, 1) } })
+}
+
+pub fn request_clear() needs { hw.Hw } {
+    CLEAR_REQUESTED.store(true)
+}
+
+pub fn take_clear() -> bool needs { hw.Hw } {
+    CLEAR_REQUESTED.swap(false)
+}
+
+pub fn set_session_text(prompt: str, hint: str) needs { hw.Hw } {
+    let (state_lease, state) = CONSOLE.lock()
+    defer CONSOLE.unlock(move state_lease, move state)
+    state.prompt.clear()
+    state.prompt.push(prompt)
+    state.hint.clear()
+    state.hint.push(hint)
+}
+
+pub fn session_prompt() -> Option<str> needs { hw.Hw } {
+    let (state_lease, state) = CONSOLE.lock()
+    defer CONSOLE.unlock(move state_lease, move state)
+    rs.then((!state.prompt.is_empty()), { => state.prompt.clone() })
+}
+
+pub fn session_hint() -> Option<str> needs { hw.Hw } {
+    let (state_lease, state) = CONSOLE.lock()
+    defer CONSOLE.unlock(move state_lease, move state)
+    rs.then((!state.hint.is_empty()), { => state.hint.clone() })
+}
+
+pub fn session_text_is(prompt: str, hint: str) -> bool needs { hw.Hw } {
+    let (state_lease, state) = CONSOLE.lock()
+    defer CONSOLE.unlock(move state_lease, move state)
+    state.prompt == prompt && state.hint == hint
+}
+
+pub fn clear_session_text() needs { hw.Hw } {
+    let (state_lease, state) = CONSOLE.lock()
+    defer CONSOLE.unlock(move state_lease, move state)
+    state.prompt.clear()
+    state.hint.clear()
+    SESSION_BUSY.store(false)
+    SESSION_CANCEL.store(0)
+}
+
+pub fn set_session_busy(busy: bool) needs { hw.Hw } {
+    SESSION_BUSY.store(busy)
+}
+
+pub fn session_busy() -> bool needs { hw.Hw } {
+    SESSION_BUSY.load()
+}
+
+pub fn set_input_hold(hold: bool) needs { hw.Hw } {
+    SESSION_INPUT_HOLD.store(hold)
+    if hold {
+        INPUT_HOLD_SINCE.store(os.utils.timer.uptime_ms())
+    } else {
+        INPUT_HOLD_SINCE.store(0)
+    }
+}
+
+pub fn input_hold() -> bool needs { hw.Hw } {
+    if !SESSION_INPUT_HOLD.load() {
+        return false
+    }
+    let since = INPUT_HOLD_SINCE.load()
+    if since == 0 || os.utils.timer.uptime_ms().saturating_sub(since) >= INPUT_HOLD_TIMEOUT_MS {
+        SESSION_INPUT_HOLD.store(false)
+        INPUT_HOLD_SINCE.store(0)
+        return false
+    }
+    true
+}
+
+pub fn request_session_cancel(exit: bool) needs { hw.Hw } {
+    SESSION_CANCEL.store(if exit {
+        2
+    } else {
+        1
+    })
+}
+
+pub fn take_session_cancel() -> u8 needs { hw.Hw } {
+    SESSION_CANCEL.swap(0)
+}
+
+pub fn set_ram_visible(visible: bool) needs { hw.Hw } {
+    RAM_VISIBLE.store(visible)
+}
+
+pub fn ram_visible() -> bool needs { hw.Hw } {
+    RAM_VISIBLE.load()
+}
+
+pub fn toggle_ram_visible() -> bool needs { hw.Hw } {
+    let shown = !RAM_VISIBLE.load()
+    RAM_VISIBLE.store(shown)
+    shown
+}
+
+pub fn set_progress(done: u64, total: u64, kind: u64) needs { hw.Hw } {
+    if total == std.u64.MAX {
+        set_progress_wait(kind)
+        return
+    }
+    PROGRESS_WAIT.store(false)
+    if total == 0 {
+        clear_progress()
+        return
+    }
+    if PROGRESS_TOTAL.load() == 0 {
+        PROGRESS_START.store(os.utils.timer.uptime_ms())
+    }
+    PROGRESS_KIND.store(kind)
+    PROGRESS_DONE.store(std.num.min(done, total))
+    PROGRESS_TOTAL.store(total)
+}
+
+pub fn set_progress_wait(kind: u64) needs { hw.Hw } {
+    PROGRESS_START.store(os.utils.timer.uptime_ms())
+    PROGRESS_DONE.store(0)
+    PROGRESS_TOTAL.store(0)
+    PROGRESS_KIND.store(kind)
+    PROGRESS_WAIT.store(true)
+}
+
+pub fn progress_active() -> bool needs { hw.Hw } {
+    PROGRESS_WAIT.load() || PROGRESS_TOTAL.load() != 0
+}
+
+pub fn progress() -> Option<(u64, u64, u64, u64)> needs { hw.Hw } {
+    if PROGRESS_WAIT.load() {
+        return .Some((0, 0, PROGRESS_KIND.load(), PROGRESS_START.load()))
+    }
+    let total = PROGRESS_TOTAL.load()
+    if total == 0 {
+        return .None
+    }
+    .Some((std.num.min(PROGRESS_DONE.load(), total), total, PROGRESS_KIND.load(), PROGRESS_START.load()))
+}
+
+pub fn clear_progress() needs { hw.Hw } {
+    PROGRESS_TOTAL.store(0)
+    PROGRESS_DONE.store(0)
+    PROGRESS_KIND.store(0)
+    PROGRESS_START.store(0)
+    PROGRESS_WAIT.store(false)
+}
+
+pub fn write(bytes: [u8]) -> u64 needs { hw.Hw } {
+    let (state_lease, state) = CONSOLE.lock()
+    defer CONSOLE.unlock(move state_lease, move state)
+    let room = OUTPUT_LIMIT.saturating_sub(state.buffer.len())
+    let accepted = std.num.min(room, bytes.len())
+    let style = state.style
+    let v1 = bytes[..accepted]
+    for byte in v1 {
+        state.buffer.push(StyledByte { byte, style })
+    }
+    state.dropped = state.dropped.saturating_add(bytes.len() - accepted)
+    accepted
+}
+
+pub fn drain_lines() -> Vec<Line> needs { hw.Hw } {
+    let (state_lease, state) = CONSOLE.lock()
+    defer CONSOLE.unlock(move state_lease, move state)
+    let lines: Vec<Line> = Vec.new()
+    let current: Vec<u8> = Vec.new()
+    let style = state.style
+    let consumed: u64 = 0u64
+    for index in 0..state.buffer.len() {
+        let item = state.buffer[index]
+        match item.byte {
+            '\n' => {
+                let line_style: common.style.Style = if current.is_empty() {
+                    item.style
+                } else {
+                    style
+                }
+                lines.push(Line { text: std.text.from_utf8_lossy(current), style: line_style })
+                current.clear()
+                consumed = index + 1
+            }
+            '\r' => {}
+            value => {
+                if current.is_empty() {
+                    style = item.style
+                }
+                current.push(value)
+            }
+        }
+    }
+    if consumed > 0 {
+        let _ = rs.drain(mut state.buffer, 0, consumed)
+    }
+    lines
+}
+
+pub fn tail_line() -> Line needs { hw.Hw } {
+    let (state_lease, state) = CONSOLE.lock()
+    defer CONSOLE.unlock(move state_lease, move state)
+    let text: Vec<u8> = Vec.new()
+    let style = state.style
+    let first: bool = true
+    for item in state.buffer {
+        if item.byte == '\r' {
+            continue
+        }
+        if first {
+            style = item.style
+            first = false
+        }
+        text.push(item.byte)
+    }
+    Line { text: std.text.from_utf8_lossy(text), style }
+}
+
+pub fn take_tail() -> Line needs { hw.Hw } {
+    let (state_lease, state) = CONSOLE.lock()
+    defer CONSOLE.unlock(move state_lease, move state)
+    let buffer = std.mem.take(mut state.buffer)
+    let text: Vec<u8> = Vec.new()
+    let style = state.style
+    let first: bool = true
+    for item in buffer {
+        if item.byte == '\r' {
+            continue
+        }
+        if first {
+            style = item.style
+            first = false
+        }
+        text.push(item.byte)
+    }
+    Line { text: std.text.from_utf8_lossy(text), style }
+}
+
+priv fn parse_lines(buffer: [StyledByte]) -> Vec<Line> {
+    let lines: Vec<Line> = Vec.new()
+    let current: Vec<u8> = Vec.new()
+    let style = common.style.Style.Text
+    for item in buffer {
+        match item.byte {
+            '\n' => {
+                let line_style: common.style.Style = if current.is_empty() {
+                    item.style
+                } else {
+                    style
+                }
+                lines.push(Line { text: std.text.from_utf8_lossy(current), style: line_style })
+                current.clear()
+            }
+            '\r' => {}
+            value => {
+                if current.is_empty() {
+                    style = item.style
+                }
+                current.push(value)
+            }
+        }
+    }
+    if !current.is_empty() {
+        lines.push(Line { text: std.text.from_utf8_lossy(current), style })
+    }
+    lines
+}
+
+pub fn flush_lines() -> Vec<Line> needs { hw.Hw } {
+    let (state_lease, state) = CONSOLE.lock()
+    defer CONSOLE.unlock(move state_lease, move state)
+    let buffer = std.mem.take(mut state.buffer)
+    let split = rs.rposition(buffer, { item => item.byte == '\n' }).map_or(0, { move index => index + 1 })
+    let tail: [StyledByte] = buffer[split..]
+    if !tail.is_empty() && tail[0].style == common.style.Style.Command {
+        rs.extend(mut state.buffer, tail)
+        parse_lines(buffer[..split])
+    } else {
+        parse_lines(buffer)
+    }
+}
+
+pub fn flush_lines_all() -> Vec<Line> needs { hw.Hw } {
+    let buffer: Vec<StyledByte> = {
+        let (state_lease, state) = CONSOLE.lock()
+        defer CONSOLE.unlock(move state_lease, move state)
+        std.mem.take(mut state.buffer)
+    }
+    parse_lines(buffer)
+}
+
+pub fn reset() needs { hw.Hw } {
+    let (state_lease, state) = CONSOLE.lock()
+    defer CONSOLE.unlock(move state_lease, move state)
+    state.buffer.clear()
+    state.dropped = 0
+    state.style = common.style.Style.Text
+}
+

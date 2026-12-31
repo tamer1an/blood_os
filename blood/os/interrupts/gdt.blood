@@ -1,0 +1,96 @@
+/// Segment tables and the stacks the CPU switches to by itself. Each CPU gets one block of memory:
+/// a page with its GDT and TSS, then every stack that must be mapped while a program runs.
+namespace os.interrupts.gdt
+
+pub const KERNEL_CODE: u16 = 0x08
+
+pub const KERNEL_DATA: u16 = 0x10
+
+pub const USER_DATA: u16 = 0x1B
+
+pub const USER_CODE: u16 = 0x23
+
+pub const IST_DOUBLE_FAULT: u8 = 1
+
+pub const IST_NMI: u8 = 2
+
+pub const IST_MACHINE_CHECK: u8 = 3
+
+priv const PAGE: u64 = 4096
+
+/// Interrupts and `int 0x80` from a program land here, SYSCALL on a second stack of this size.
+priv const ENTRY_STACK_PAGES: u64 = 32
+
+/// Each of the double fault, NMI and machine check stacks.
+priv const IST_STACK_PAGES: u64 = 4
+
+priv const AREA_PAGES: u64 = 1 + ENTRY_STACK_PAGES + 3 * IST_STACK_PAGES + ENTRY_STACK_PAGES + 1
+
+priv const TSS_AT: u64 = 128
+
+priv const TSS_BYTES: u64 = 104
+
+priv const GDT_ENTRIES: u64 = 7
+
+pub const AREAS: hw.AtomicsU64 = hw.AtomicsU64 { slot: 3010, len: 32 }
+
+/// Descriptor of a present TSS at `base`, in two quadwords. The other descriptors are constants
+/// with the accessed bit already set, so the CPU never needs to write the table.
+priv fn tss_descriptor(base: u64) -> (u64, u64) {
+    let low = TSS_BYTES - 1 | (base & 0xFF_FFFF) << 16 | 0x89u64 << 40 | (base >> 24 & 0xFF) << 56
+    (low, base >> 32)
+}
+
+/// Builds and loads the tables of CPU `index`, which must be the CPU this runs on.
+pub fn init_cpu(index: u64) -> bool needs { hw.Hw } {
+    if index >= os.cpu_.MAX_CPUS {
+        return false
+    }
+    let .Some(area) = os.memory.allocate_frames(AREA_PAGES) else {
+        return false
+    }
+    hw.Hw.mem_fill(area, 0, AREA_PAGES * PAGE)
+    let tss = area + TSS_AT
+    let interrupt_top = area + (1 + ENTRY_STACK_PAGES) * PAGE
+    hw.Hw.w32(tss + 4, (interrupt_top & 0xFFFF_FFFF).to_u32())
+    hw.Hw.w32(tss + 8, (interrupt_top >> 32).to_u32())
+    for ist in 0..3 {
+        let top = interrupt_top + (ist + 1) * IST_STACK_PAGES * PAGE
+        hw.Hw.w32(tss + 36 + ist * 8, (top & 0xFFFF_FFFF).to_u32())
+        hw.Hw.w32(tss + 40 + ist * 8, (top >> 32).to_u32())
+    }
+    // An I/O permission map past the end of the segment: programs reach no port.
+    hw.Hw.w16(tss + 102, TSS_BYTES.to_u16())
+    let (tss_low, tss_high) = tss_descriptor(tss)
+    let entries: [u64; 7] = [0u64, 0x00AF_9B00_0000_FFFF, 0x00CF_9300_0000_FFFF, 0x00CF_F300_0000_FFFF, 0x00AF_FB00_0000_FFFF, tss_low, tss_high]
+    for i in 0..GDT_ENTRIES {
+        hw.Hw.w64(area + i * 8, entries[i])
+    }
+    hw.Hw.load_gdt(area, (GDT_ENTRIES * 8 - 1).to_u16())
+    AREAS.at(index).store(area)
+    let syscall_top = interrupt_top + (3 * IST_STACK_PAGES + ENTRY_STACK_PAGES) * PAGE
+    os.memory.paging.kpti.set_syscall_stack_top(syscall_top)
+    os.memory.paging.kpti.set_iret_stack_top(syscall_top + PAGE)
+    true
+}
+
+/// What a program's page tables must map of CPU `index`: the tables read-only, the stacks writable.
+pub fn ranges(index: u64) -> Vec<os.memory.paging.KptiRange> needs { hw.Hw } {
+    let area = AREAS.at(index).load()
+    if area == 0 {
+        return Vec.new()
+    }
+    [
+        os.memory.paging.KptiRange { start: area, len: PAGE, writable: false, executable: false },
+        os.memory.paging.KptiRange { start: area + PAGE, len: (AREA_PAGES - 1) * PAGE, writable: true, executable: false },
+    ]
+}
+
+test "the TSS descriptor spreads its base over both quadwords" {
+    let (low, high) = tss_descriptor(0x1234_5678_9ABC_DEF0)
+    assert high == 0x1234_5678
+    assert low >> 16 & 0xFF_FFFF == 0xBC_DEF0
+    assert low >> 56 == 0x9A
+    assert low >> 40 & 0xFF == 0x89
+    assert low & 0xFFFF == 103
+}

@@ -1,0 +1,84 @@
+/// A user program and the single step the scheduler takes with it.
+namespace os.user.process
+
+/// Why a program gave up the CPU.
+pub enum Event {
+    Yielded
+    Spawn { path: str, args: str }
+    Wait(Option<u32>)
+    Exec(str)
+    Edit(str)
+    Pager(str)
+    Exited(u64)
+    Faulted(os.user.fault.Fault)
+}
+
+/// The program is gone after this event.
+pub fn Event.terminal(this: Event) -> bool {
+    this is .Exited(_) | .Faulted(_)
+}
+
+pub struct Step {
+    pub event: Event
+    pub lines: Vec<os.services.console.Line>
+}
+
+pub struct Process {
+    pub space: os.user.space.UserSpace
+    pub caps: os.user.cap.CapSet
+    pub args: str
+}
+
+pub fn Process.build(bytes: [u8], move fs: os.fs.context.FsContext, caps: os.user.cap.CapSet, move args: str) -> Result<Process, os.user.loader.LoadError> needs { hw.Hw } {
+    .Ok(Process { space: os.user.space.build(bytes, fs)?, caps, args })
+}
+
+pub fn Process.release(mut this: Process) needs { hw.Hw } {
+    this.space.release()
+}
+
+/// Mapped pages: image and stack.
+pub fn Process.pages(this: Process) -> u64 {
+    this.space.image.pages.len() + this.space.stack.len()
+}
+
+/// Sets what the system call that stopped the program returns.
+pub fn Process.resume_with(mut this: Process, value: u64) {
+    this.space.context.rax = value
+}
+
+/// Runs another image in place of the current one.
+pub fn Process.replace(mut this: Process, move space: os.user.space.UserSpace) needs { hw.Hw } {
+    this.space.release()
+    this.space = space
+}
+
+/// Lets the program run until it needs the kernel's scheduler. Its files, folder and memory map are
+/// where system calls on this CPU find them only for that long.
+pub fn Process.step(mut this: Process, mut files: os.user.file.FileTable) -> Step needs { hw.Hw } {
+    let cpu = os.cpu_.current()
+    let map = os.memory.paging.use_user(this.space.tables.pdpt())
+    exchange(cpu, mut this.space, mut files)
+    os.user.mem.PDPT.at(cpu).store(this.space.tables.pdpt())
+    os.user.syscall.begin(this.caps, this.args)
+    os.user.entry.resume(this.space.context, this.space.fpu)
+    os.user.mem.PDPT.at(cpu).store(0)
+    exchange(cpu, mut this.space, mut files)
+    map.restore()
+    this.caps = os.user.syscall.caps()
+    let lines = os.services.console.drain_lines()
+    let event = match os.user.syscall.take_event() {
+        .Some(e) => {
+            this.space.context = os.user.syscall.saved_context()
+            e
+        }
+        .None => Event.Faulted(os.user.fault.last() ?? os.user.fault.Fault { kind: os.user.fault.KIND_GENERAL_PROTECTION, error: 0, rip: this.space.context.rip, address: 0 })
+    }
+    Step { event, lines }
+}
+
+priv fn exchange(cpu: u64, mut space: os.user.space.UserSpace, mut files: os.user.file.FileTable) needs { hw.Hw } {
+    os.user.file.TABLE.at(cpu).with({ mut bound => std.mem.swap(mut bound, mut files) })
+    os.user.file.FS.at(cpu).with({ mut bound => std.mem.swap(mut bound, mut space.fs) })
+    os.user.mem.ACTIVE.at(cpu).with({ mut bound => std.mem.swap(mut bound, mut space.memory) })
+}

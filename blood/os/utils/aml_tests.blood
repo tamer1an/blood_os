@@ -1,0 +1,350 @@
+namespace os.utils.aml
+
+priv fn pkglen(payload: u64) -> Vec<u8> {
+    let value = payload + 1
+    if value <= 0x3F {
+        return [value.to_u8()]
+    }
+    let two = payload + 2
+    if two <= 0xFFF {
+        return [0x40 | (two & 0x0F).to_u8(), (two >> 4).to_u8()]
+    }
+    let three = payload + 3
+    assert three <= 0xFFFFF
+    [
+        0x80 | (three & 0x0F).to_u8(),
+        (three >> 4 & 0xFF).to_u8(),
+        (three >> 12 & 0xFF).to_u8(),
+    ]
+}
+
+priv fn absolute(segments: [str]) -> Vec<u8> {
+    let out: Vec<u8> = [ROOT_CHAR]
+    if segments.len() == 1 {
+        rs.extend(mut out, rs.bytes_of(segments[0]))
+        return out
+    }
+    out.push(MULTI_NAME_PREFIX)
+    out.push(segments.len().to_u8())
+    for segment in segments {
+        rs.extend(mut out, rs.bytes_of(segment))
+    }
+    out
+}
+
+priv fn name(path: [str], data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [NAME_OP]
+    rs.extend(mut out, absolute(path))
+    rs.extend(mut out, data)
+    out
+}
+
+priv fn device(name_bytes: [u8], body: [u8]) -> Vec<u8> {
+    let payload = rs.vec_of(name_bytes)
+    rs.extend(mut payload, body)
+    let out: Vec<u8> = [EXT_OP, EXT_DEVICE_OP]
+    rs.extend(mut out, pkglen(payload.len()))
+    rs.extend(mut out, payload)
+    out
+}
+
+priv fn scope_(name_bytes: [u8], body: [u8]) -> Vec<u8> {
+    let payload = rs.vec_of(name_bytes)
+    rs.extend(mut payload, body)
+    let out: Vec<u8> = [SCOPE_OP]
+    rs.extend(mut out, pkglen(payload.len()))
+    rs.extend(mut out, payload)
+    out
+}
+
+priv fn method(name_bytes: [u8], body: [u8]) -> Vec<u8> {
+    let payload = rs.vec_of(name_bytes)
+    payload.push(0)
+    rs.extend(mut payload, body)
+    let out: Vec<u8> = [METHOD_OP]
+    rs.extend(mut out, pkglen(payload.len()))
+    rs.extend(mut out, payload)
+    out
+}
+
+priv fn single(segment: str) -> Vec<u8> {
+    rs.bytes_of(segment)
+}
+
+priv fn dword(value: u32) -> Vec<u8> {
+    let out: Vec<u8> = [DWORD_PREFIX]
+    rs.extend(mut out, rs.to_le_bytes_u32(value))
+    out
+}
+
+priv fn string(value: str) -> Vec<u8> {
+    let out: Vec<u8> = [STRING_PREFIX]
+    rs.extend(mut out, rs.bytes_of(value))
+    out.push(0)
+    out
+}
+
+priv fn buffer(data: [u8]) -> Vec<u8> {
+    let payload: Vec<u8> = [WORD_PREFIX]
+    rs.extend(mut payload, rs.to_le_bytes_u16(data.len().to_u16()))
+    rs.extend(mut payload, data)
+    let out: Vec<u8> = [BUFFER_OP]
+    rs.extend(mut out, pkglen(payload.len()))
+    rs.extend(mut out, payload)
+    out
+}
+
+priv fn package(items: [Vec<u8>]) -> Vec<u8> {
+    let payload: Vec<u8> = [items.len().to_u8()]
+    for item in items {
+        rs.extend(mut payload, item)
+    }
+    let out: Vec<u8> = [PACKAGE_OP]
+    rs.extend(mut out, pkglen(payload.len()))
+    rs.extend(mut out, payload)
+    out
+}
+
+priv fn header() -> Vec<u8> {
+    let out = Vec.filled(HEADER_LENGTH, 0u8)
+    rs.copy(mut out[0..4], b"DSDT")
+    out
+}
+
+priv fn parse_tree(body: [u8]) -> Namespace needs { hw.Hw } {
+    let bytes = header()
+    rs.extend(mut bytes, body)
+    let namespace_ = Namespace.new()
+    namespace_.parse_block(0, bytes)
+    namespace_
+}
+
+priv fn position(haystack: [u8], needle: [u8]) -> Option<u64> {
+    rs.position([at for at in 0..haystack.len() + 1 - needle.len()], { at => haystack[at..at + needle.len()] == needle })
+}
+
+test "finds device under nested scopes" {
+    provide { hw.Hw } {
+        let inner = device(single("I2C1"), name(["_ADR"], dword(0x0015_0001)))
+        let pci0 = device(single("PCI0"), inner)
+        let tree = scope_(absolute(["_SB_"]), pci0)
+        let namespace_ = parse_tree(tree)
+        let node = rs.unwrap(namespace_.find("\\_SB_.PCI0.I2C1"))
+        assert node.adr == .Some(0x0015_0001)
+    }
+}
+
+test "decodes eisa hid" {
+    provide { hw.Hw } {
+        let hid: Vec<u8> = [DWORD_PREFIX]
+        rs.extend(mut hid, rs.to_le_bytes_u32(0x41D0_0C50))
+        let tree = device(single("TPD0"), name(["_HID"], hid))
+        let namespace_ = parse_tree(tree)
+        let node = rs.unwrap(namespace_.find("\\TPD0"))
+        assert node.hid == .Some("PNP0C50")
+        assert node.has_id("PNP0C50")
+    }
+}
+
+test "decodes cid package" {
+    provide { hw.Hw } {
+        let ids = package([string("PNP0C50"), string("ELAN1200")])
+        let tree = device(single("TPD0"), name(["_CID"], ids))
+        let namespace_ = parse_tree(tree)
+        let node = rs.unwrap(namespace_.find("\\TPD0"))
+        assert node.cid.len() == 2
+        assert node.has_id("PNP0C50")
+        assert node.has_id("ELAN1200")
+    }
+}
+
+test "captures crs buffer" {
+    provide { hw.Hw } {
+        let payload: Vec<u8> = [0x8Eu8, 0x03, 0x00, 0xAA]
+        let tree = device(single("TPD0"), name(["_CRS"], buffer(payload)))
+        let namespace_ = parse_tree(tree)
+        let node = rs.unwrap(namespace_.find("\\TPD0"))
+        assert node.crs == .Some(payload)
+        assert !node.crs_method
+    }
+}
+
+test "marks crs method" {
+    provide { hw.Hw } {
+        let body: Vec<u8> = [0xA4]
+        rs.extend(mut body, buffer([0x01u8]))
+        let method: Vec<u8> = [METHOD_OP]
+        let payload = single("_CRS")
+        payload.push(0)
+        rs.extend(mut payload, body)
+        rs.extend(mut method, pkglen(payload.len()))
+        rs.extend(mut method, payload)
+        let tree = device(single("TPD0"), method)
+        let namespace_ = parse_tree(tree)
+        let node = rs.unwrap(namespace_.find("\\TPD0"))
+        assert node.crs.is_none()
+        assert node.crs_method
+    }
+}
+
+test "rejects reversed buffer bounds" {
+    provide { hw.Hw } {
+        let bytes = header()
+        rs.extend(mut bytes, [NAME_OP, ROOT_CHAR, 'A', 'B', 'C', 'D', BUFFER_OP, 0x00, STRING_PREFIX])
+        let namespace_ = Namespace.new()
+        namespace_.parse_block(0, bytes)
+    }
+}
+
+test "caps deep scope and buffer nesting" {
+    provide { hw.Hw } {
+        let body = name(["_ADR"], dword(0x0015_0000))
+        for _ in 0..256 {
+            body = scope_(absolute(["_SB_"]), body)
+        }
+        let namespace_ = parse_tree(body)
+        assert namespace_.find("\\_SB_").is_some()
+        let nested: Vec<u8> = [ZERO_OP]
+        for _ in 0..4096 {
+            let wrapped: Vec<u8> = [BUFFER_OP]
+            let payload = nested
+            rs.extend(mut wrapped, pkglen(payload.len()))
+            rs.extend(mut wrapped, payload)
+            nested = wrapped
+        }
+        let tree = name(["_CRS"], nested)
+        let bytes = header()
+        rs.extend(mut bytes, tree)
+        let namespace_ = Namespace.new()
+        namespace_.parse_block(0, bytes)
+        assert namespace_.find("\\_CRS").is_none()
+    }
+}
+
+test "finds device inside if" {
+    provide { hw.Hw } {
+        let inner = device(single("I2C2"), name(["_ADR"], dword(0x0015_0002)))
+        let payload: Vec<u8> = [ONE_OP]
+        rs.extend(mut payload, inner)
+        let conditional: Vec<u8> = [IF_OP]
+        rs.extend(mut conditional, pkglen(payload.len()))
+        rs.extend(mut conditional, payload)
+        let tree = scope_(absolute(["_SB_"]), conditional)
+        let namespace_ = parse_tree(tree)
+        let node = rs.unwrap(namespace_.find("\\_SB_.I2C2"))
+        assert node.adr == .Some(0x0015_0002)
+    }
+}
+
+test "nearest with adr skips child devices" {
+    provide { hw.Hw } {
+        let controller = device(single("I2C1"), rs.concat([
+            name(["_ADR"], dword(0x0015_0001)),
+            device(single("TPD0"), name(["_HID"], string("ELAN1200"))),
+        ]))
+        let tree = header()
+        rs.extend(mut tree, controller)
+        let namespace_ = Namespace.new()
+        namespace_.parse_block(0, tree)
+        let node = rs.unwrap(namespace_.find("\\I2C1.TPD0"))
+        let parent = rs.unwrap(namespace_.nearest_with_adr(node.path))
+        assert parent.path == "\\I2C1"
+        assert parent.adr == .Some(0x0015_0001)
+    }
+}
+
+test "parent path handles roots" {
+    assert parent_path("\\_SB_.PCI0.I2C1") == .Some("\\_SB_.PCI0")
+    assert parent_path("\\_SB_") == .None
+    assert parent_path("\\") == .None
+    assert parent_path("\\A.B") == .Some("\\A")
+}
+
+test "tolerates truncated and noisy input" {
+    provide { hw.Hw } {
+        let tree = scope_(absolute(["_SB_"]), device(single("I2C1"), name(["_ADR"], dword(0x0015_0000))))
+        for length in 0..tree.len() {
+            let namespace_ = Namespace.new()
+            namespace_.parse_block(0, tree[..length])
+        }
+        let noisy = header()
+        rs.extend(mut noisy, tree)
+        noisy.push(0x5B)
+        noisy.push(0x9F)
+        let namespace_ = Namespace.new()
+        namespace_.parse_block(0, noisy)
+        assert namespace_.find("\\_SB_.I2C1").is_some()
+    }
+}
+
+test "device spans pick innermost" {
+    provide { hw.Hw } {
+        let inner = device(single("TPD0"), name(["_HID"], string("PNP0C50")))
+        let outer = device(single("I2C1"), rs.concat([name(["_ADR"], dword(0x0015_0001)), inner]))
+        let tree = header()
+        rs.extend(mut tree, scope_(absolute(["_SB_"]), outer))
+        let namespace_ = Namespace.new()
+        namespace_.parse_block(0, tree)
+        let inner_at = rs.unwrap(position(tree, b"PNP0C50"))
+        let span = rs.unwrap(namespace_.device_at(0, inner_at))
+        assert span.path == "\\_SB_.I2C1.TPD0"
+        let outer_at = rs.unwrap(position(tree, b"_ADR"))
+        let span = rs.unwrap(namespace_.device_at(0, outer_at))
+        assert span.path == "\\_SB_.I2C1"
+        assert namespace_.device_at(0, 4).is_none()
+        assert namespace_.device_at(1, inner_at).is_none()
+    }
+}
+
+test "normalises padded segments" {
+    assert normalise_path("\\_SB_.PCI0.I2C1") == normalise_path("\\_SB.PCI0.I2C1")
+    assert path_eq("\\_SB_.PCI0.I2C1", "\\_SB.PCI0.I2C1")
+    assert !path_eq("\\_SB_.PCI0.I2C1", "\\_SB.PCI0.I2C0")
+}
+
+test "method spans cover named methods" {
+    provide { hw.Hw } {
+        let marker: Vec<u8> = [0xAAu8, 0xBB]
+        let body: Vec<u8> = [0xA4u8, 0x0A, 0x01, marker[0], marker[1]]
+        let tree = device(single("ETPD"), method(single("_DSM"), body))
+        let bytes = header()
+        rs.extend(mut bytes, tree)
+        let namespace_ = Namespace.new()
+        namespace_.parse_block(0, bytes)
+        let offset = rs.unwrap(position(bytes, marker))
+        let span = rs.unwrap(namespace_.method_at(0, offset))
+        assert span.path == "\\ETPD._DSM"
+        assert (offset >= span.start && offset < span.end)
+        assert namespace_.method_at(0, HEADER_LENGTH).is_none()
+        assert namespace_.method_at(1, offset).is_none()
+    }
+}
+
+test "method spans keep crs method flag" {
+    provide { hw.Hw } {
+        let tree = device(single("TPD0"), method(single("_CRS"), [0xA4u8, 0x00]))
+        let namespace_ = parse_tree(tree)
+        let node = rs.unwrap(namespace_.find("\\TPD0"))
+        assert node.crs_method
+    }
+}
+
+test "reads s5 sleep types" {
+    provide { hw.Hw } {
+        let node = name(["_S5_"], package([dword(5), dword(0), dword(0), dword(0)]))
+        let bytes = header()
+        rs.extend(mut bytes, node)
+        let namespace_ = Namespace.new()
+        namespace_.parse_block(0, bytes)
+        assert namespace_.sleep_types() == .Some((5, 0))
+    }
+}
+
+test "reads memory ranges from fixed descriptor" {
+    let descriptor: Vec<u8> = [0x86, 0x09, 0x00, 0x00]
+    rs.extend(mut descriptor, rs.to_le_bytes_u32(0xEF23_7000))
+    rs.extend(mut descriptor, rs.to_le_bytes_u32(0x0000_1000))
+    let ranges = memory_ranges(descriptor)
+    assert ranges == [(0xEF23_7000, 0x1000)]
+}
+

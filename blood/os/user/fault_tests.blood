@@ -1,0 +1,17 @@
+namespace os.user.fault
+
+test "kinds have stable names" {
+    provide { hw.Hw } {
+        assert name(KIND_PAGE_FAULT) == "#PF Page Fault"
+        assert name(KIND_INVALID_OPCODE) == "#UD Invalid Opcode"
+        assert name(999) == "unknown fault"
+    }
+}
+
+test "last returns none after reset" {
+    provide { hw.Hw } {
+        reset()
+        assert last().is_none()
+    }
+}
+

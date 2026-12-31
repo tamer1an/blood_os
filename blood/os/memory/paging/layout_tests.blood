@@ -1,0 +1,179 @@
+namespace os.memory.paging.layout
+
+test "indices split an address into 512 entry levels" {
+    assert pml4_index(0) == 0
+    assert pml4_index(USER_VA_BASE) == 64
+    assert pdpt_index(0) == 0
+    assert pdpt_index(PDPT_SPAN) == 1
+    assert pd_index(LARGE_PAGE_SIZE) == 1
+    assert pt_index(0) == 0
+    assert pt_index(PAGE_SIZE) == 1
+    assert pt_index(PAGE_SIZE * 511) == 511
+    assert pt_index(PAGE_SIZE * 512) == 0
+}
+
+test "spans match the entry counts" {
+    assert LARGE_PAGE_SIZE == 2u64 * 1024 * 1024
+    assert PDPT_SPAN == 1024u64 * 1024 * 1024
+    assert PML4_SPAN == 512u64 * 1024 * 1024 * 1024
+    assert IDENTITY_MIN_BYTES == 4u64 * 1024 * 1024 * 1024
+}
+
+test "alignment rounds outward" {
+    assert align_down(0, LARGE_PAGE_SIZE) == 0
+    assert align_down(LARGE_PAGE_SIZE + 1, LARGE_PAGE_SIZE) == LARGE_PAGE_SIZE
+    assert align_up(0, LARGE_PAGE_SIZE) == 0
+    assert align_up(1, LARGE_PAGE_SIZE) == LARGE_PAGE_SIZE
+    assert align_up(LARGE_PAGE_SIZE, LARGE_PAGE_SIZE) == LARGE_PAGE_SIZE
+}
+
+test "kpti data lives in the last canonical pml4 slot" {
+    assert KPTI_DATA_VA >> 47 == 0x1_FFFF
+    assert pml4_index(KPTI_DATA_VA) == 511
+    assert KERNEL_CR3 == 0
+    assert USER_CR3 == 8
+    assert SYSCALL_STACK_TOP == 16
+    assert USER_RSP == 24
+    assert IRET_STACK_TOP == 40
+    assert CPU == 64
+    assert FPU_PTR == 72
+    assert FPU_MASK == 88
+}
+
+test "flags keep the high nx bit separate from the address" {
+    assert PRESENT == 1
+    assert WRITABLE == 2
+    assert USER == 4
+    assert LARGE == 128
+    assert NX == 1u64 << 63
+    assert ADDR_MASK & NX == 0
+    assert ADDR_MASK & 0xF_FFFF_FFFF_F000 == 0xF_FFFF_FFFF_F000
+}
+
+test "memory kinds select the expected cache bits" {
+    assert MemoryKind.Normal.cache_flags() == 0
+    assert MemoryKind.Device.cache_flags() == WRITE_THROUGH | CACHE_DISABLE
+    assert MemoryKind.WriteCombining.cache_flags() == WRITE_THROUGH
+    assert !MemoryKind.Normal.is_io()
+    assert MemoryKind.Device.is_io()
+    assert MemoryKind.WriteCombining.is_io()
+}
+
+test "entry checks distinguish uncached and write combining" {
+    let base = PRESENT | WRITABLE | LARGE
+    assert !entry_is_device(base)
+    assert !entry_is_write_combining(base)
+    assert entry_is_device(base | MemoryKind.Device.cache_flags())
+    assert !entry_is_write_combining(base | MemoryKind.Device.cache_flags())
+    assert entry_is_write_combining(base | MemoryKind.WriteCombining.cache_flags())
+    assert !entry_is_device(base | MemoryKind.WriteCombining.cache_flags())
+    assert entry_matches(base, MemoryKind.Normal)
+    assert entry_matches(base | MemoryKind.Device.cache_flags(), MemoryKind.Device)
+    assert entry_matches(base | MemoryKind.WriteCombining.cache_flags(), MemoryKind.WriteCombining)
+}
+
+test "user tables must be present user and inside the identity map" {
+    let identity_end = IDENTITY_MIN_BYTES
+    let table = 0x20_000 | PRESENT | USER | WRITABLE
+    assert user_table_physical(table, identity_end) == .Some(0x20_000)
+    assert user_table_physical(table | NX, identity_end) == .Some(0x20_000)
+    assert user_table_physical(table & ~USER, identity_end) == .None
+    assert user_table_physical(table & ~PRESENT, identity_end) == .None
+    assert user_table_physical(table | LARGE, identity_end) == .None
+    assert user_table_physical(PAGE_SIZE | PRESENT | USER, identity_end) == .Some(PAGE_SIZE)
+    assert user_table_physical(PRESENT | USER, identity_end) == .None
+    assert user_table_physical(identity_end | PRESENT | USER, identity_end) == .None
+    assert user_table_physical(identity_end - PAGE_SIZE | PRESENT | USER, identity_end) == .Some(identity_end - PAGE_SIZE)
+}
+
+test "user pages need the frame bounds and write rights" {
+    let identity_end = IDENTITY_MIN_BYTES
+    let page = 0x30_000 | PRESENT | USER | WRITABLE
+    assert user_page_physical(page, 0, false, identity_end) == .Some(0x30_000)
+    assert user_page_physical(page, 0x123, false, identity_end) == .Some(0x30_123)
+    assert user_page_physical(page, 0x123, true, identity_end) == .Some(0x30_123)
+    assert user_page_physical(page, 0x1000, false, identity_end) == .Some(0x30_000)
+    assert user_page_physical(page & ~WRITABLE, 0x123, true, identity_end) == .None
+    assert user_page_physical(page & ~WRITABLE, 0x123, false, identity_end) == .Some(0x30_123)
+    assert user_page_physical(page & ~USER, 0, false, identity_end) == .None
+    assert user_page_physical(page & ~PRESENT, 0, false, identity_end) == .None
+    assert user_page_physical(PRESENT | USER | WRITABLE, 0, false, identity_end) == .None
+    assert user_page_physical(identity_end | PRESENT | USER, 0, false, identity_end) == .None
+    assert user_page_physical(identity_end - PAGE_SIZE | PRESENT | USER, PAGE_SIZE - 1, false, identity_end) == .Some(identity_end - 1)
+}
+
+test "page chunks stay inside one page" {
+    assert page_chunk(0x1000, 0x2000) == PAGE_SIZE
+    assert page_chunk(0x1000, 0x1800) == 0x800
+    assert page_chunk(0x1FF0, 0x2000) == 0x10
+    assert page_chunk(0x1FF0, 0x3000) == 0x10
+    assert page_chunk(0x2000, 0x2001) == 1
+    assert page_chunk(0x1000, 0x1000) == 0
+    assert page_chunk(0x2000, 0x1000) == 0
+}
+
+test "page chunks cover the whole range exactly" {
+    let start = 0x1F00
+    let end = start + 3 * PAGE_SIZE + 0x20
+    let address = start
+    let calls = 0u32
+    while address < end {
+        let chunk = page_chunk(address, end)
+        assert chunk > 0
+        assert (address & PAGE_SIZE - 1) + chunk <= PAGE_SIZE
+        assert address + chunk <= end
+        address += chunk
+        calls += 1
+    }
+    assert address == end
+    assert calls == 4
+}
+
+test "user page entries refuse to replace a present mapping" {
+    let frame = 0x40_000
+    assert user_page_entry(0, frame, true, false, true) == .Some(frame | PRESENT | USER | WRITABLE | NX)
+    assert user_page_entry(0, frame, false, true, true) == .Some(frame | PRESENT | USER)
+    assert user_page_entry(0, frame, false, false, false) == .Some(frame | PRESENT | USER)
+    assert user_page_entry(NX, frame, false, false, true) == .Some(frame | PRESENT | USER | NX)
+    assert user_page_entry(PRESENT, frame, false, false, false) == .None
+    assert user_page_entry(frame | PRESENT | USER | WRITABLE, 0x50_000, true, false, true) == .None
+}
+
+test "image span covers unaligned image pages" {
+    assert image_span(0, 0x200000) == .None
+    assert image_span(0x100000, 0) == .None
+    assert image_span(0x20_1234, 0x1F00) == .Some((0x20_1000, 3))
+    assert image_span(0x20_0000, 0x20_0000) == .Some((0x20_0000, 0x200))
+    assert image_span(u64.MAX, 1) == .None
+}
+
+test "large page entries set ps without pat" {
+    let block = 0x40_0000
+    let value = rs.unwrap(user_large_page_entry(0, block, false, false, true))
+    assert value & LARGE == LARGE
+    assert value & 1u64 << 12 == 0
+    assert value & LARGE_ADDR_MASK == block
+    assert value == block | PRESENT | USER | LARGE | NX
+    assert user_large_page_entry(0, block, true, true, true) == .Some(block | PRESENT | USER | LARGE | WRITABLE)
+}
+
+test "large page entries need an aligned free slot" {
+    let block = 0x40_0000
+    assert user_large_page_entry(PRESENT, block, false, false, true) == .None
+    assert user_large_page_entry(0, block | LARGE, false, false, true) == .None
+    assert user_large_page_entry(0, block + PAGE_SIZE, false, false, true) == .None
+    assert user_large_page_entry(0, 0, false, false, true) == .None
+}
+
+test "large page translation keeps the offset inside the block" {
+    let block = 0x40_0000
+    let entry = block | PRESENT | USER | LARGE
+    assert user_large_page_physical(entry, 0x40_0000u64 + 0x1234, false, 0x1_0000_0000) == .Some(block + 0x1234)
+    assert user_large_page_physical(entry, 0x40_0000u64 + 0x1234, true, 0x1_0000_0000) == .None
+    let writable = entry | WRITABLE
+    assert user_large_page_physical(writable, 0x40_0000u64 + 0x10, true, 0x1_0000_0000) == .Some(block + 0x10)
+    assert user_large_page_physical(block | PRESENT | LARGE, 0, false, 0x1_0000_0000) == .None
+    assert user_large_page_physical(block | PRESENT | USER, 0x40_0000, false, 0x1_0000_0000) == .None
+    assert user_large_page_physical(entry, 0x40_0000, false, 0x40_0000) == .None
+}
+

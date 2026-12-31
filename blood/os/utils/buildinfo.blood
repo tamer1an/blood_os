@@ -1,0 +1,21 @@
+/// Which build this is. The stamp comes from `tools/stamp.sh` through the link step.
+namespace os.utils.buildinfo
+
+pub const VERSION: str = "1.1.0"
+
+pub const TEXT: hw.Lock<str> = hw.Lock<str> { slot: 3051, key: std.hot.box_key<str>() }
+
+/// Reads the stamp out of the kernel image; "unknown" when there is none.
+pub fn load() needs { hw.Hw } {
+    let start = hw.Hw.symbol(hw.SYM_STAMP)
+    let bytes = hw.bytes(start, hw.Hw.symbol(hw.SYM_STAMP + 1) - start)
+    TEXT.set(rs.from_utf8(bytes).ok() ?? "unknown")
+}
+
+pub fn stamp() -> str needs { hw.Hw } {
+    TEXT.try_with({ mut t => t.clone() }) ?? "unknown"
+}
+
+pub fn short_hash() -> str needs { hw.Hw } {
+    rs.first(rs.str_split(stamp(), " ")) ?? "unknown"
+}

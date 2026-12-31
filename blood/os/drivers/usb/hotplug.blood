@@ -1,0 +1,165 @@
+namespace os.drivers.usb.hotplug
+
+priv const ATTACH_ATTEMPTS: u32 = 3
+
+priv const ATTACH_RETRY_MS: u64 = 300
+
+@derive(Copy)
+pub struct Pending {
+    pub host: u64
+    pub location: os.drivers.usb.host.PortLocation
+    pub attempts: u32
+    pub due: u64
+    pub replug: bool
+}
+
+pub const PENDING: hw.Lock<Vec<Pending>> = hw.Lock<Vec<Pending>> { slot: 40, key: std.hot.box_key<Vec<Pending>>() }
+
+pub fn poll(mut hosts: [os.drivers.usb.host.UsbHost]) -> bool needs { hw.Hw } {
+    let removed: Vec<(u64, os.drivers.usb.host.PortLocation)> = Vec.new()
+    let attached: Vec<(u64, os.drivers.usb.host.PortLocation)> = Vec.new()
+    for index in 0..hosts.len() {
+        hosts[index].set_budget(os.drivers.usb.Budget.after(os.drivers.usb.HOST_SCAN_BUDGET_MS))
+        hosts[index].poll_ports({ event =>
+            match event {
+                os.drivers.usb.host.PortEvent.Removed { location } => removed.push((index, location))
+                os.drivers.usb.host.PortEvent.Attached { location } => attached.push((index, location))
+            }
+        })
+    }
+    let changed = !removed.is_empty() || !attached.is_empty()
+    for (index, location) in removed {
+        forget(index, location)
+        let (bus, device, function) = hosts[index].location()
+        let name = hosts[index].name()
+        let released: Vec<os.drivers.usb.device.DeviceKey> = hosts[index].release_port(location)
+        if released.is_empty() {
+            continue
+        }
+        os.utils.bootlog.log("USB: ${name} ${rs.hex((bus).to_u64(), 2)}:${rs.hex((device).to_u64(), 2)}.${function} ${location.label()}: removed, ${released.len()} device(s) released\n")
+        os.drivers.usb.events.record(os.drivers.usb.events.EventKind.Detach, index.to_u8(), .Some(location), 0, "released", os.drivers.usb.events.EventData.Count(released.len().to_u32()))
+        os.drivers.usb.hid.detach(mut hosts, released)
+        os.drivers.usb.msc.detach(mut hosts, released)
+    }
+    let hid_synced = os.drivers.usb.hid.sync(mut hosts)
+    let msc_synced = os.drivers.usb.msc.sync(mut hosts)
+    for (index, location) in attached {
+        let (bus, device, function) = hosts[index].location()
+        let name = hosts[index].name()
+        os.utils.bootlog.log("USB: ${name} ${rs.hex((bus).to_u64(), 2)}:${rs.hex((device).to_u64(), 2)}.${function} ${location.label()}: attached, scanning\n")
+        os.drivers.usb.events.record(os.drivers.usb.events.EventKind.Attach, index.to_u8(), .Some(location), 0, "port", os.drivers.usb.events.EventData.None)
+        enqueue(index, location)
+    }
+    if run_pending(mut hosts) {
+        changed = true
+    }
+    changed || hid_synced || msc_synced
+}
+
+priv fn enqueue(host: u64, location: os.drivers.usb.host.PortLocation) needs { hw.Hw } {
+    let (pending_lease, pending) = PENDING.lock()
+    defer PENDING.unlock(move pending_lease, move pending)
+    if (rs.any(pending, { job => job.host == host && job.location == location })) {
+        return
+    }
+    pending.push(Pending { host, location, attempts: 1, due: os.utils.timer.uptime_ms(), replug: false })
+}
+
+priv fn forget(host: u64, location: os.drivers.usb.host.PortLocation) needs { hw.Hw } {
+    let (pending_lease, pending) = PENDING.lock()
+    defer PENDING.unlock(move pending_lease, move pending)
+    pending.retain({ job => job.host != host || job.location.root_port != location.root_port || !location.path.is_prefix_of(job.location.path) })
+}
+
+priv fn schedule(job: Pending, now: u64) needs { hw.Hw } {
+    let (pending_lease, pending) = PENDING.lock()
+    defer PENDING.unlock(move pending_lease, move pending)
+    if (rs.any(pending, { item => item.host == job.host && item.location == job.location })) {
+        return
+    }
+    pending.push(Pending {
+        attempts: job.attempts + 1,
+        due: now.saturating_add(ATTACH_RETRY_MS),
+        replug: true,
+        ..job,
+    })
+}
+
+priv fn run_pending(mut hosts: [os.drivers.usb.host.UsbHost]) -> bool needs { hw.Hw } {
+    let now = os.utils.timer.uptime_ms()
+    let job: Pending = {
+        let (pending_lease, pending) = PENDING.lock()
+        defer PENDING.unlock(move pending_lease, move pending)
+        match (rs.position(pending, { job => job.due <= now })) {
+            .Some(position) => rs.remove(mut pending, position)
+            .None => return false
+        }
+    }
+    if job.host >= hosts.len() {
+        return false
+    }
+    let step: str = if job.replug {
+        "replug"
+    } else {
+        "probe"
+    }
+    let started = os.utils.timer.uptime_ms()
+    let outcome: os.drivers.usb.msc.AttachOutcome = if job.replug {
+        replug(mut hosts, job.host, job.location)
+    } else {
+        enumerate(mut hosts, job.host, job.location)
+    }
+    let elapsed = os.utils.timer.uptime_ms().saturating_sub(started)
+    os.utils.bootlog.log("USB: ${hosts[job.host].name()} ${job.location.label()}: ${step} attempt ${job.attempts}/${ATTACH_ATTEMPTS} in ${elapsed} ms\n")
+    let data: os.drivers.usb.events.EventData = match outcome {
+        os.drivers.usb.msc.AttachOutcome.Attached => os.drivers.usb.events.EventData.Ok
+        os.drivers.usb.msc.AttachOutcome.Ignored => os.drivers.usb.events.EventData.None
+        os.drivers.usb.msc.AttachOutcome.Failed(error) => os.drivers.usb.events.EventData.Failed(error)
+    }
+    os.drivers.usb.events.record(os.drivers.usb.events.EventKind.Attach, job.host.to_u8(), .Some(job.location), 0, step, data)
+    match outcome {
+        os.drivers.usb.msc.AttachOutcome.Attached => {
+            os.drivers.usb.events.record(os.drivers.usb.events.EventKind.Attach, job.host.to_u8(), .Some(job.location), 0, "scanned", os.drivers.usb.events.EventData.Millis(elapsed.to_u32()))
+            true
+        }
+        os.drivers.usb.msc.AttachOutcome.Ignored => false
+        os.drivers.usb.msc.AttachOutcome.Failed(error) => {
+            if job.attempts >= ATTACH_ATTEMPTS {
+                os.utils.bootlog.log("USB: ${hosts[job.host].name()} ${job.location.label()}: giving up after ${job.attempts} attempt(s) (${error})\n")
+                os.drivers.usb.events.record(os.drivers.usb.events.EventKind.Attach, job.host.to_u8(), .Some(job.location), 0, "give-up", os.drivers.usb.events.EventData.Failed(error))
+            } else {
+                schedule(job, now)
+            }
+            false
+        }
+    }
+}
+
+priv fn enumerate(
+    mut hosts: [os.drivers.usb.host.UsbHost],
+    host_index: u64,
+    location: os.drivers.usb.host.PortLocation,
+) -> os.drivers.usb.msc.AttachOutcome needs { hw.Hw } {
+    let budget = os.drivers.usb.Budget.after(os.drivers.usb.HOST_SCAN_BUDGET_MS).control_sliced(os.drivers.usb.HOTPLUG_CONTROL_MS)
+    hosts[host_index].set_budget(budget)
+    hosts[host_index].rescan_ports({ =>  })
+    os.drivers.usb.hub.rescan(mut hosts[host_index], budget, { =>  })
+    os.drivers.usb.probe_hid(mut hosts, { =>  })
+    os.drivers.usb.probe_storage_at(mut hosts, host_index, location)
+}
+
+priv fn replug(
+    mut hosts: [os.drivers.usb.host.UsbHost],
+    host_index: u64,
+    location: os.drivers.usb.host.PortLocation,
+) -> os.drivers.usb.msc.AttachOutcome needs { hw.Hw } {
+    let released = hosts[host_index].release_port(location)
+    if !released.is_empty() {
+        os.utils.bootlog.log("USB: ${hosts[host_index].name()} ${location.label()}: replug, ${released.len()} device(s) released\n")
+        os.drivers.usb.events.record(os.drivers.usb.events.EventKind.Detach, host_index.to_u8(), .Some(location), 0, "replug", os.drivers.usb.events.EventData.Count(released.len().to_u32()))
+        os.drivers.usb.hid.detach(mut hosts, released)
+        os.drivers.usb.msc.detach(mut hosts, released)
+    }
+    enumerate(mut hosts, host_index, location)
+}
+

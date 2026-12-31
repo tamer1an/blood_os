@@ -1,0 +1,368 @@
+namespace os.drivers.usb
+
+pub const HOSTS: hw.Lock<Vec<os.drivers.usb.host.UsbHost>> = hw.Lock<Vec<os.drivers.usb.host.UsbHost>> { slot: 41, key: std.hot.box_key<Vec<os.drivers.usb.host.UsbHost>>() }
+
+pub const LAST_POLL_MS: hw.AtomicU64 = hw.AtomicU64 { slot: 42 }
+
+pub const LAST_HOTPLUG_MS: hw.AtomicU64 = hw.AtomicU64 { slot: 43 }
+
+pub const KEY_CALLS: hw.AtomicU64 = hw.AtomicU64 { slot: 44 }
+
+pub const KEY_POLLS: hw.AtomicU64 = hw.AtomicU64 { slot: 45 }
+
+pub const MOUSE_CALLS: hw.AtomicU64 = hw.AtomicU64 { slot: 46 }
+
+pub const MOUSE_POLLS: hw.AtomicU64 = hw.AtomicU64 { slot: 47 }
+
+priv const KEY_POLL_INTERVAL_MS: u64 = 10
+
+pub const HOST_SCAN_BUDGET_MS: u64 = 2_000
+
+pub const HOTPLUG_CONTROL_MS: u64 = 300
+
+priv const HID_BUDGET_MS: u64 = 2_000
+
+priv const STORAGE_BUDGET_MS: u64 = 5_000
+
+priv const STORAGE_TRANSFER_MS: u64 = 300
+
+priv const STORAGE_PROBE_BUDGET_MS: u64 = 1_200
+
+priv const STORAGE_PROBE_TRANSFER_MS: u64 = 300
+
+priv const STORAGE_PROBE_CONTROL_MS: u64 = 300
+
+priv const RESCAN_DELAY_MS: u64 = 300
+
+priv const HOTPLUG_INTERVAL_MS: u64 = 500
+
+@derive(Copy)
+pub struct Budget {
+    pub deadline: u64
+    pub transfer_cap_ms: Option<u64>
+    pub control_cap_ms: Option<u64>
+}
+
+pub fn Budget.after(ms: u64) -> Budget needs { hw.Hw } {
+    Budget {
+        deadline: os.utils.timer.deadline_ms(std.num.max(ms, 1)),
+        transfer_cap_ms: .None,
+        control_cap_ms: .None,
+    }
+}
+
+pub fn Budget.sliced(this: Budget, ms: u64) -> Budget {
+    Budget {
+        deadline: this.deadline,
+        transfer_cap_ms: .Some(std.num.max(ms, 1)),
+        control_cap_ms: this.control_cap_ms,
+    }
+}
+
+pub fn Budget.control_sliced(this: Budget, ms: u64) -> Budget {
+    Budget {
+        deadline: this.deadline,
+        transfer_cap_ms: this.transfer_cap_ms,
+        control_cap_ms: .Some(std.num.max(ms, 1)),
+    }
+}
+
+pub fn Budget.relaxed(this: Budget) -> Budget {
+    Budget { deadline: this.deadline, transfer_cap_ms: .None, control_cap_ms: .None }
+}
+
+pub fn Budget.expired(this: Budget) -> bool needs { hw.Hw } {
+    os.utils.timer.timeout_elapsed(this.deadline)
+}
+
+pub fn Budget.remaining_ms(this: Budget) -> u64 needs { hw.Hw } {
+    os.utils.timer.remaining_ms(this.deadline)
+}
+
+pub fn Budget.transfer_timeout_ms(this: Budget, floor_ms: u64, ceiling_ms: u64) -> u64 needs { hw.Hw } {
+    let ceiling = this.transfer_cap_ms.map_or(ceiling_ms, { move cap => std.num.min(cap, ceiling_ms) })
+    std.num.clamp(this.remaining_ms(), std.num.min(floor_ms, ceiling), ceiling)
+}
+
+pub fn Budget.control_timeout_ms(this: Budget, ceiling_ms: u64) -> u64 needs { hw.Hw } {
+    let ceiling = this.control_cap_ms.map_or(ceiling_ms, { move cap => std.num.min(cap, ceiling_ms) })
+    std.num.min(std.num.max(this.remaining_ms(), 1), ceiling)
+}
+
+
+pub fn probe_hid(mut hosts: [os.drivers.usb.host.UsbHost], progress: () -> ()) needs { hw.Hw } {
+    os.drivers.usb.hid.probe(mut hosts, Budget.after(HID_BUDGET_MS), progress)
+}
+
+priv fn probe_storage(mut hosts: [os.drivers.usb.host.UsbHost], progress: () -> ()) needs { hw.Hw } {
+    let budget = Budget.after(STORAGE_BUDGET_MS)
+    for host in mut hosts {
+        host.set_budget(budget.sliced(STORAGE_TRANSFER_MS))
+    }
+    os.drivers.usb.msc.probe(mut hosts, budget, progress)
+    for host in mut hosts {
+        host.set_budget(budget.relaxed())
+    }
+}
+
+pub fn probe_storage_at(
+    mut hosts: [os.drivers.usb.host.UsbHost],
+    host_index: u64,
+    location: os.drivers.usb.host.PortLocation,
+) -> os.drivers.usb.msc.AttachOutcome needs { hw.Hw } {
+    let budget = Budget.after(STORAGE_PROBE_BUDGET_MS)
+    if host_index < hosts.len() {
+        hosts[host_index].set_budget(budget.sliced(STORAGE_PROBE_TRANSFER_MS).control_sliced(STORAGE_PROBE_CONTROL_MS))
+    }
+    let outcome = os.drivers.usb.msc.attach_location(mut hosts, host_index, location, budget)
+    if host_index < hosts.len() {
+        hosts[host_index].set_budget(budget.relaxed())
+    }
+    outcome
+}
+
+priv fn scan_hosts(mut hosts: [os.drivers.usb.host.UsbHost], progress: () -> ()) needs { hw.Hw } {
+    for host in mut hosts {
+        let budget = Budget.after(HOST_SCAN_BUDGET_MS)
+        host.set_budget(budget)
+        os.drivers.usb.hub.scan(mut host, budget, progress)
+        progress()
+    }
+}
+
+pub fn delay_ms(ms: u64) needs { hw.Hw } {
+    if ms == 0 {
+        return
+    }
+    os.task.sleep_ms(ms)
+}
+
+pub fn log_device(name: str, location: (u8, u8, u8), device: os.drivers.usb.device.UsbDevice) needs { hw.Hw } {
+    let via: str = match device.route {
+        .Some(route) => ", via hub ${route.hub_address} port ${route.hub_port}"
+        .None => rs.empty_str()
+    }
+    let (bus, device_number, function) = location
+    os.utils.bootlog.log("USB: ${name} ${rs.hex((bus).to_u64(), 2)}:${rs.hex((device_number).to_u64(), 2)}.${function} device addr ${device.address}: ${device.speed.name()}-speed, vid 0x${rs.hex((device.vendor_id).to_u64(), 4)} pid 0x${rs.hex((device.product_id).to_u64(), 4)} class 0x${rs.hex((device.device_class).to_u64(), 2)}, max packet ${device.max_packet_size0}, config ${device.config_value} with ${device.num_interfaces} interface(s)${via}\n")
+}
+
+priv fn log_digests() needs { hw.Hw } {
+    let (hosts_lease, hosts) = HOSTS.lock()
+    defer HOSTS.unlock(move hosts_lease, move hosts)
+    for host in hosts {
+        let (bus, device, function) = host.location()
+        let summary = host.summary()
+        if summary.is_empty() {
+            os.utils.bootlog.log("USB: digest ${host.name()} ${rs.hex((bus).to_u64(), 2)}:${rs.hex((device).to_u64(), 2)}.${function} | ${host.devices().len()} device(s)\n")
+        } else {
+            os.utils.bootlog.log("USB: digest ${host.name()} ${rs.hex((bus).to_u64(), 2)}:${rs.hex((device).to_u64(), 2)}.${function} | ${summary} | ${host.devices().len()} device(s)\n")
+        }
+    }
+    let (keyboards, mice) = os.drivers.usb.hid.counts()
+    os.utils.bootlog.log("USB: digest input | keyboard ${keyboards}, mouse ${mice}\n")
+}
+
+/// Keys reported so far, to log the first ones.
+pub const KEYS_SEEN: hw.AtomicU32 = hw.AtomicU32 { slot: 3001 }
+
+pub fn poll_key() -> Option<os.drivers.keys.Key> needs { hw.Hw } {
+    let _ = KEY_CALLS.fetch_add(1)
+    let now = os.utils.timer.uptime_ms()
+    let last = LAST_POLL_MS.load()
+    if last != std.u64.MAX && now.saturating_sub(last) < KEY_POLL_INTERVAL_MS {
+        return .None
+    }
+    LAST_POLL_MS.store(now)
+    let _ = KEY_POLLS.fetch_add(1)
+    let key = HOSTS.try_with({ mut hosts => os.drivers.usb.hid.poll(mut hosts) })?
+    if key is .Some(key) {
+        note_usb_key(key, now)
+    }
+    key
+}
+
+priv fn note_usb_key(key: os.drivers.keys.Key, now: u64) needs { hw.Hw } {
+    let count = KEYS_SEEN.fetch_add(1)
+    if count < 16 {
+        os.utils.bootlog.log("USB: key ${count + 1} ${key_name(key)} at ${now} ms\n")
+    }
+}
+
+priv fn key_name(key: os.drivers.keys.Key) -> str {
+    match key {
+        os.drivers.keys.Key.Char(_) => "char"
+        os.drivers.keys.Key.Backspace => "backspace"
+        os.drivers.keys.Key.Enter => "enter"
+        os.drivers.keys.Key.Up => "up"
+        os.drivers.keys.Key.Down => "down"
+        os.drivers.keys.Key.Left => "left"
+        os.drivers.keys.Key.Right => "right"
+        os.drivers.keys.Key.Home => "home"
+        os.drivers.keys.Key.End => "end"
+        os.drivers.keys.Key.PageUp => "page-up"
+        os.drivers.keys.Key.PageDown => "page-down"
+        os.drivers.keys.Key.Delete => "delete"
+        os.drivers.keys.Key.Escape => "escape"
+        os.drivers.keys.Key.Tab => "tab"
+        os.drivers.keys.Key.Save => "save"
+        os.drivers.keys.Key.Layout => "layout"
+        os.drivers.keys.Key.Copy => "copy"
+        os.drivers.keys.Key.Paste => "paste"
+        os.drivers.keys.Key.F11 => "f11"
+    }
+}
+
+pub fn poll_mouse(screen_w: i32, screen_h: i32) -> os.drivers.input.MouseBatch needs { hw.Hw } {
+    let _ = MOUSE_CALLS.fetch_add(1)
+    let .Some(batch) = HOSTS.try_with({ mut hosts => os.drivers.usb.hid.poll_mouse(mut hosts, screen_w, screen_h) }) else {
+        return os.drivers.input.MouseBatch.new()
+    }
+    let _ = MOUSE_POLLS.fetch_add(1)
+    batch
+}
+
+pub fn keyboard_ready() -> bool needs { hw.Hw } {
+    os.drivers.usb.hid.attached()
+}
+
+pub struct DashboardStats {
+    pub controllers: Vec<str>
+    pub devices: u64
+    pub keyboards: u64
+    pub mice: u64
+    pub hubs: u64
+}
+
+pub fn dashboard_stats() -> DashboardStats needs { hw.Hw } {
+    let (hosts_lease, hosts) = HOSTS.lock()
+    defer HOSTS.unlock(move hosts_lease, move hosts)
+    let controllers: Vec<str> = Vec.new()
+    let devices: u64 = 0u64
+    let hubs: u64 = 0u64
+    for host in hosts {
+        let name = host.name()
+        if !rs.has(controllers, name) {
+            controllers.push(name.clone())
+        }
+        devices += host.devices().len()
+        let v1 = host.devices()
+        hubs += [x1 for x1 in v1 if (x1).device_class == 0x09].len()
+    }
+    let (keyboards, mice) = os.drivers.usb.hid.counts()
+    DashboardStats { controllers, devices, keyboards, mice, hubs }
+}
+
+pub fn poll_hotplug() -> bool needs { hw.Hw } {
+    let now = os.utils.timer.uptime_ms()
+    let last = LAST_HOTPLUG_MS.load()
+    if last != 0 && now.saturating_sub(last) < HOTPLUG_INTERVAL_MS {
+        return false
+    }
+    LAST_HOTPLUG_MS.store(now)
+    HOSTS.with({ mut hosts => os.drivers.usb.hotplug.poll(mut hosts) })
+}
+
+pub fn log_interrupt_state() needs { hw.Hw } {
+    let (hosts_lease, hosts) = HOSTS.lock()
+    defer HOSTS.unlock(move hosts_lease, move hosts)
+    for host in hosts {
+        host.log_interrupt_state()
+    }
+    let (keyboards, mice) = os.drivers.usb.hid.counts()
+    let (key_reports, mouse_reports) = os.drivers.usb.hid.reports()
+    os.utils.bootlog.log("USB: input: key calls ${KEY_CALLS.load()}, polls ${KEY_POLLS.load()}, reports ${key_reports}, mouse calls ${MOUSE_CALLS.load()}, polls ${MOUSE_POLLS.load()}, reports ${mouse_reports}, keyboards ${keyboards}, mice ${mice}, ticks ${os.utils.timer.ticks()}, uptime ${os.utils.timer.uptime_ms()} ms\n")
+}
+
+pub fn shift_held() -> bool needs { hw.Hw } {
+    if !os.drivers.usb.hid.attached() {
+        return false
+    }
+    let _ = poll_key()
+    os.drivers.usb.hid.shift_held()
+}
+
+priv fn is_companion_controller(kind: os.drivers.pci.UsbKind) -> bool {
+    (kind is os.drivers.pci.UsbKind.Uhci | os.drivers.pci.UsbKind.Ohci)
+}
+
+priv fn log_stage(name: str, started: u64) needs { hw.Hw } {
+    os.utils.bootlog.log("USB: ${name} at ${os.utils.timer.uptime_ms().wrapping_sub(started)} ms\n")
+}
+
+priv fn log_pci_config(controller: os.drivers.pci.UsbController) needs { hw.Hw } {
+    let offset: u16 = 0x40
+    while offset < 0x100 {
+        let start = offset
+        let line: str = rs.empty_str()
+        for _ in 0..8 {
+            line.push(" ${rs.hex((os.drivers.pci.read_config_u32(controller.bus, controller.device, controller.function, offset.to_u8())).to_u64(), 8)}")
+            offset += 4
+        }
+        os.utils.bootlog.log("USB: ${controller.kind.name()} ${rs.hex((controller.bus).to_u64(), 2)}:${rs.hex((controller.device).to_u64(), 2)}.${controller.function} config ${rs.hex((start).to_u64(), 2)}:${line}\n")
+    }
+}
+
+pub fn init(controllers: [os.drivers.pci.UsbController], progress: () -> ()) needs { hw.Hw } {
+    os.utils.bootlog.log("USB: init start, build ${os.utils.buildinfo.stamp()}, ${controllers.len()} controller(s)\n")
+    let started = os.utils.timer.uptime_ms()
+    let hosts: Vec<os.drivers.usb.host.UsbHost> = Vec.with_capacity(controllers.len())
+    // Companion controllers last: their ports belong to the main one until it lets go.
+    let ordered: Vec<os.drivers.pci.UsbController> = [c.clone() for c in controllers if !is_companion_controller(c.kind)]
+    rs.extend(mut ordered, [c.clone() for c in controllers if is_companion_controller(c.kind)])
+    for controller in ordered {
+        if (controller.kind is os.drivers.pci.UsbKind.Ehci | os.drivers.pci.UsbKind.Xhci) {
+            log_pci_config(controller)
+        }
+        let budget = Budget.after(HOST_SCAN_BUDGET_MS)
+        let host: Option<os.drivers.usb.host.UsbHost> = match controller.kind {
+            os.drivers.pci.UsbKind.Uhci => os.drivers.usb.hcd_uhci.init(controller, budget, progress).map({ move host => os.drivers.usb.host.UsbHost.Uhci(host) })
+            os.drivers.pci.UsbKind.Ohci => os.drivers.usb.hcd_ohci.init(controller, budget, progress).map({ move host => os.drivers.usb.host.UsbHost.Ohci(host) })
+            os.drivers.pci.UsbKind.Ehci => os.drivers.usb.hcd_ehci.init(controller, budget, progress).map({ move host => os.drivers.usb.host.UsbHost.Ehci(host) })
+            os.drivers.pci.UsbKind.Xhci => os.drivers.usb.hcd_xhci.init(controller, budget, progress).map({ move host => os.drivers.usb.host.UsbHost.Xhci(host) })
+        }
+        if host is .Some(host) {
+            hosts.push(move host)
+        } else {
+            os.utils.bootlog.log("USB: ${controller.kind.name()} ${controller.bus}:${rs.hex_upper((controller.device).to_u64(), 2)}.${controller.function} init failed\n")
+        }
+        progress()
+    }
+    log_stage("controllers ready", started)
+    progress()
+    let handovers: u64 = rs.sum_u64([(x3).companion_handovers() for x3 in hosts])
+    if handovers > 0 {
+        os.utils.bootlog.log("USB: ${handovers} companion handover(s), rescanning ports\n")
+    }
+    for host in mut hosts {
+        if handovers > 0 || host.is_companion() {
+            host.set_budget(Budget.after(HOST_SCAN_BUDGET_MS))
+            host.rescan_ports(progress)
+        }
+    }
+    scan_hosts(mut hosts, progress)
+    log_stage("hub scan done", started)
+    progress()
+    if !hosts.is_empty() {
+        delay_ms(RESCAN_DELAY_MS)
+        for host in mut hosts {
+            host.set_budget(Budget.after(HOST_SCAN_BUDGET_MS))
+            host.rescan_ports(progress)
+        }
+        scan_hosts(mut hosts, progress)
+        log_stage("hub rescan done", started)
+        progress()
+    }
+    let host_count = hosts.len()
+    let device_count: u64 = rs.sum_u64([(x4).devices().len() for x4 in hosts])
+    HOSTS.set(hosts)
+    HOSTS.with({ mut hosts => probe_hid(mut hosts, progress) })
+    log_stage("hid probe done", started)
+    progress()
+    HOSTS.with({ mut hosts => probe_storage(mut hosts, progress) })
+    log_stage("storage probe done", started)
+    progress()
+    log_digests()
+    os.utils.bootlog.log("USB: init done, ${host_count} host(s), ${device_count} device(s) in ${os.utils.timer.uptime_ms().wrapping_sub(started)} ms\n")
+    progress()
+}
+

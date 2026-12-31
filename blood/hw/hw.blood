@@ -22,6 +22,13 @@ pub shareable extern service Hw {
     fn mem_put(to: u64, from: [u8]) = "hw_mem_put"
     fn mem_copy(to: u64, from: u64, n: u64) = "hw_mem_copy"
     fn mem_fill(to: u64, value: u8, n: u64) = "hw_mem_fill"
+    /// Zeroed memory a device may write to, or 0 when there is none. `align` is a power of two.
+    fn dma_alloc(bytes: u64, align: u64) -> u64 = "hw_dma_alloc"
+    fn dma_free(addr: u64) = "hw_dma_free"
+    /// Bytes of the kernel heap: all of it, in use now, and in use at the worst moment.
+    fn heap_size() -> u64 = "hw_heap_size"
+    fn heap_used() -> u64 = "hw_heap_used"
+    fn heap_peak() -> u64 = "hw_heap_peak"
 
     fn outb(port: u16, value: u8) = "hw_outb"
     fn outw(port: u16, value: u16) = "hw_outw"
@@ -55,4 +62,63 @@ pub shareable extern service Hw {
     fn write_cr4(v: u64) = "hw_write_cr4"
     fn invlpg(addr: u64) = "hw_invlpg"
     fn clflush(addr: u64) = "hw_clflush"
+    /// Loads the table and reloads every segment register plus the task register.
+    fn load_gdt(base: u64, limit: u16) = "hw_load_gdt"
+    fn load_idt(base: u64, limit: u16) = "hw_load_idt"
+    /// Sets XCR0 and returns what it holds afterwards.
+    fn xsetbv(value: u64) -> u64 = "hw_xsetbv"
+
+    /// Quadwords in this CPU's own page, by byte offset; valid after `percpu_start`.
+    fn percpu_get(offset: u64) -> u64 = "hw_percpu_get"
+    fn percpu_set(offset: u64, value: u64) = "hw_percpu_set"
+    /// From now on GS points at a per-CPU page on every CPU that runs Blood code.
+    fn percpu_start() = "hw_percpu_start"
+    /// Number of this CPU; 0 before `percpu_start`.
+    fn cpu() -> u64 = "hw_cpu"
+    /// Runs a user program from the 20 saved registers at `context` until it gives up the CPU.
+    fn user_resume(context: u64) = "hw_user_resume"
+    /// Stores `n` copies of a 32-bit word.
+    fn fill32(addr: u64, value: u32, n: u64) = "hw_fill32"
+    /// Calls a firmware function with up to ten arguments.
+    fn efi_call(function: u64, args: [u64]) -> u64 = "hw_efi_call"
+    /// Raises a breakpoint exception.
+    fn trap() = "hw_trap"
+    /// Address of a label in `blood/rt/entry.S`, by `SYM_*` number.
+    fn symbol(which: u64) -> u64 = "hw_symbol"
+}
+
+pub const SYM_ENTRY_START: u64 = 0
+pub const SYM_ENTRY_END: u64 = 1
+pub const SYM_VECTOR_STUBS: u64 = 2
+pub const SYM_SYSCALL_ENTRY: u64 = 3
+pub const SYM_AP_ENTER: u64 = 4
+pub const SYM_AP_REAL: u64 = 5
+pub const SYM_AP_PROTECTED: u64 = 7
+pub const SYM_AP_LONG: u64 = 9
+
+/// Start of the first program carried in the kernel; its end is next, then the second program.
+pub const SYM_PROGRAMS: u64 = 16
+
+pub const SYM_FONTS: u64 = 32
+
+pub const SYM_STAMP: u64 = 48
+
+/// What the CPUID instruction returned.
+@derive(Copy, Eq)
+pub struct Cpuid {
+    pub eax: u32
+    pub ebx: u32
+    pub ecx: u32
+    pub edx: u32
+}
+
+pub fn cpuid(leaf: u32, sub: u32) -> Cpuid needs { Hw } {
+    let r: [u32; 4] = [0u32; 4]
+    Hw.cpuid(leaf, sub, mut r)
+    Cpuid { eax: r[0], ebx: r[1], ecx: r[2], edx: r[3] }
+}
+
+/// Bit 9 of RFLAGS: this CPU takes interrupts now.
+pub fn interrupts_enabled() -> bool needs { Hw } {
+    Hw.rflags() & 0x200 != 0
 }

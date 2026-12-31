@@ -1,0 +1,40 @@
+namespace os.memory.paging.user
+
+pub struct UserTables {
+    pub pdpt: os.memory.paging.table.PageTable
+}
+
+pub fn UserTables.new() -> Option<UserTables> needs { hw.Hw } {
+    .Some(UserTables { pdpt: os.memory.paging.table.PageTable.allocate()? })
+}
+
+pub fn UserTables.pdpt(this: UserTables) -> u64 {
+    this.pdpt.phys()
+}
+
+
+/// Frees the tables themselves; whatever they mapped must be freed before.
+pub fn UserTables.release(this: UserTables) needs { hw.Hw } {
+    for pdpt_index in 0..os.memory.paging.layout.PAGE_ENTRIES {
+        let pdpt_entry = this.pdpt.entry(pdpt_index)
+        if pdpt_entry & os.memory.paging.layout.PRESENT == 0 || pdpt_entry & os.memory.paging.layout.LARGE != 0 {
+            continue
+        }
+        let pd = os.memory.paging.table.PageTable.from_phys(pdpt_entry & os.memory.paging.layout.ADDR_MASK)
+        for pd_index in 0..os.memory.paging.layout.PAGE_ENTRIES {
+            let pd_entry = pd.entry(pd_index)
+            if pd_entry & os.memory.paging.layout.PRESENT == 0 || pd_entry & os.memory.paging.layout.LARGE != 0 {
+                continue
+            }
+            release(os.memory.paging.table.PageTable.from_phys(pd_entry & os.memory.paging.layout.ADDR_MASK))
+        }
+        release(pd)
+    }
+    release(this.pdpt)
+}
+
+
+priv fn release(table: os.memory.paging.table.PageTable) needs { hw.Hw } {
+    let _ = os.memory.FRAME_ALLOCATOR.with({ mut g => g.deallocate_frame(table.phys()) })
+}
+

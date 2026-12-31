@@ -1,0 +1,232 @@
+namespace os.utils.reboot
+
+/// "FACP"
+priv const FADT_SIGNATURE: u32 = 0x5043_4146
+
+priv const FADT_RESET_REG: u64 = 114
+
+priv const FADT_RESET_VALUE: u64 = 126
+
+priv const FADT_FLAGS: u64 = 110
+
+priv const FADT_RESET_SUPPORTED: u32 = 1u32 << 10
+
+priv const GAS_ADDRESS: u64 = 4
+
+priv const GAS_ASID_IO: u8 = 1
+
+priv const GAS_ASID_MEMORY: u8 = 0
+
+priv const SLP_TYP_SHIFT: u16 = 10
+
+priv const SLP_ENABLE: u16 = 1u16 << 13
+
+pub const REQUESTED: hw.AtomicBool = hw.AtomicBool { slot: 1103 }
+
+pub const RECOVERY_REQUESTED: hw.AtomicBool = hw.AtomicBool { slot: 1104 }
+
+pub const SHUTDOWN_REQUESTED: hw.AtomicBool = hw.AtomicBool { slot: 1105 }
+
+pub const CLAIMED: hw.AtomicBool = hw.AtomicBool { slot: 1106 }
+
+pub fn request() -> bool needs { hw.Hw } {
+    if !claim() {
+        return false
+    }
+    RECOVERY_REQUESTED.store(false)
+    REQUESTED.store(true)
+    true
+}
+
+pub fn requested() -> bool needs { hw.Hw } {
+    REQUESTED.load()
+}
+
+pub fn request_recovery() -> bool needs { hw.Hw } {
+    if !claim() {
+        return false
+    }
+    write_recovery_flag()
+    RECOVERY_REQUESTED.store(true)
+    REQUESTED.store(true)
+    true
+}
+
+pub fn request_shutdown() -> bool needs { hw.Hw } {
+    if !claim() {
+        return false
+    }
+    RECOVERY_REQUESTED.store(false)
+    SHUTDOWN_REQUESTED.store(true)
+    true
+}
+
+pub fn take_shutdown_requested() -> bool needs { hw.Hw } {
+    SHUTDOWN_REQUESTED.swap(false)
+}
+
+priv fn claim() -> bool needs { hw.Hw } {
+    !CLAIMED.swap(true)
+}
+
+/// Tells the next boot to start the recovery menu.
+priv fn write_recovery_flag() needs { hw.Hw } {
+    let _ = os.efi.set_variable("MindOsRecovery", os.efi.GLOBAL_VARIABLE, os.efi.VARIABLE_KEPT, [1u8])
+}
+
+pub fn take_requested() -> bool needs { hw.Hw } {
+    REQUESTED.swap(false)
+}
+
+pub fn take_recovery_requested() -> bool needs { hw.Hw } {
+    RECOVERY_REQUESTED.swap(false)
+}
+
+pub fn reset(save: () -> ()) needs { hw.Hw } {
+    os.utils.bootlog.log("REBOOT: stage acpi\n")
+    save()
+    acpi_reset()
+    os.utils.bootlog.log("REBOOT: stage cf9\n")
+    save()
+    cf9_reset()
+    os.utils.bootlog.log("REBOOT: stage ps2\n")
+    save()
+    ps2_reset()
+    os.utils.bootlog.log("REBOOT: stage triple fault\n")
+    save()
+    triple_fault()
+}
+
+pub fn power_off(save: () -> ()) needs { hw.Hw } {
+    os.utils.bootlog.log("SHUTDOWN: requested\n")
+    save()
+    if acpi_power_off() {
+        os.utils.bootlog.log("SHUTDOWN: stage acpi done\n")
+        save()
+    } else {
+        os.utils.bootlog.log("SHUTDOWN: acpi unavailable\n")
+    }
+    os.utils.bootlog.log("SHUTDOWN: stage uefi\n")
+    save()
+    os.efi.reset_system(os.efi.RESET_SHUTDOWN)
+    os.utils.bootlog.log("SHUTDOWN: stage emulator\n")
+    save()
+    emulator_power_off()
+    os.utils.bootlog.log("SHUTDOWN: stage halt\n")
+    save()
+    halt_forever()
+}
+
+priv fn acpi_power_off() -> bool needs { hw.Hw } {
+    let .Some(rsdp) = os.utils.acpi.rsdp() else {
+        return false
+    }
+    let .Some(fadt) = os.utils.acpi.find_table(rsdp, FADT_SIGNATURE) else {
+        return false
+    }
+    let .Some((type_a, type_b)) = os.utils.acpi.s5_types() else {
+        os.utils.bootlog.log("SHUTDOWN: no ACPI _S5\n")
+        return false
+    }
+    let fadt_bytes = hw.bytes(fadt, 92)
+    let .Some(port_a) = os.utils.acpi_fadt.pm1a_cnt_block(fadt_bytes) else {
+        os.utils.bootlog.log("SHUTDOWN: no PM1a control block\n")
+        return false
+    }
+    let port_b = os.utils.acpi_fadt.pm1b_cnt_block(fadt_bytes)
+    os.utils.bootlog.log("SHUTDOWN: ACPI _S5 types 0x${rs.hex(type_a, 0)}/0x${rs.hex(type_b, 0)}, PM1a 0x${rs.hex((port_a).to_u64(), 0)}\n")
+    hw.Hw.outw(port_a, (type_a & 0x7).to_u16() << SLP_TYP_SHIFT | SLP_ENABLE)
+    io_wait()
+    if port_b is .Some(port_b) {
+        if type_b != 0 {
+            hw.Hw.outw(port_b, (type_b & 0x7).to_u16() << SLP_TYP_SHIFT | SLP_ENABLE)
+            io_wait()
+        }
+    }
+    true
+}
+
+priv fn emulator_power_off() needs { hw.Hw } {
+    hw.Hw.outw(0x604, 0x2000)
+    hw.Hw.outw(0xB004, 0x2000)
+    hw.Hw.outw(0x4004, 0x3400)
+    io_wait()
+}
+
+priv fn halt_forever() needs { hw.Hw } {
+    hw.Hw.cli()
+    while true {
+        hw.Hw.hlt()
+    }
+}
+
+priv fn acpi_reset() needs { hw.Hw } {
+    let .Some(rsdp) = os.utils.acpi.rsdp() else {
+        os.utils.bootlog.log("REBOOT: no RSDP\n")
+        return
+    }
+    let .Some(fadt) = os.utils.acpi.find_table(rsdp, FADT_SIGNATURE) else {
+        os.utils.bootlog.log("REBOOT: no FADT\n")
+        return
+    }
+    let len = os.utils.acpi.read_table_u32(fadt, 4).to_u64()
+    if len < FADT_RESET_VALUE + 1 {
+        return
+    }
+    let flags = os.utils.acpi.read_table_u32(fadt, FADT_FLAGS)
+    if flags & FADT_RESET_SUPPORTED == 0 {
+        os.utils.bootlog.log("REBOOT: FADT reset not supported\n")
+        return
+    }
+    let asid = os.utils.acpi.read_table_u8(fadt, FADT_RESET_REG)
+    let value = os.utils.acpi.read_table_u8(fadt, FADT_RESET_VALUE)
+    let address = os.utils.acpi.read_table_u64(fadt, FADT_RESET_REG + GAS_ADDRESS)
+    os.utils.bootlog.log("REBOOT: FADT reset asid ${asid} addr 0x${rs.hex(address, 0)} value 0x${rs.hex((value).to_u64(), 0)}\n")
+    if address == 0 {
+        return
+    }
+    match asid {
+        GAS_ASID_IO => {
+            for _ in 0..4 {
+                hw.Hw.outb(address.to_u16(), value)
+                io_wait()
+            }
+        }
+        GAS_ASID_MEMORY => {
+            if !os.memory.paging.ensure_device_range(address, 1) {
+                os.utils.bootlog.log("REBOOT: reset register is not mappable\n")
+                return
+            }
+            hw.Hw.w8(address, value)
+        }
+        _ => {}
+    }
+}
+
+priv fn cf9_reset() needs { hw.Hw } {
+    hw.Hw.outb(0xCF9, 0x02)
+    io_wait()
+    hw.Hw.outb(0xCF9, 0x06)
+    io_wait()
+    hw.Hw.outb(0xCF9, 0x04)
+    io_wait()
+}
+
+priv fn ps2_reset() needs { hw.Hw } {
+    hw.Hw.outb(0x64, 0xFE)
+    io_wait()
+}
+
+priv fn io_wait() needs { hw.Hw } {
+    for _ in 0..100_000 {
+        hw.Hw.pause()
+    }
+}
+
+/// An interrupt without an interrupt table resets the machine.
+priv fn triple_fault() needs { hw.Hw } {
+    hw.Hw.cli()
+    hw.Hw.load_idt(0, 0)
+    hw.Hw.trap()
+    halt_forever()
+}

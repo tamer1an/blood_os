@@ -1,0 +1,37 @@
+namespace os.terminal.history
+
+
+test "remembers unique commands in recent order" {
+    let entries: Vec<str> = []
+    let v1 = ["alpha", "beta", "gamma"]
+    for command in v1 {
+        remember(mut entries, command)
+    }
+    for _ in 0..10 {
+        remember(mut entries, "beta")
+        remember(mut entries, "gamma")
+    }
+    assert entries == ["alpha", "beta", "gamma"]
+}
+
+test "ignores blank commands and repeated input" {
+    let entries: Vec<str> = []
+    remember(mut entries, "")
+    remember(mut entries, "   ")
+    remember(mut entries, "pwd")
+    remember(mut entries, "pwd")
+    assert entries == ["pwd"]
+}
+
+test "evicts oldest unique commands at limit" {
+    let entries: Vec<str> = []
+    for index in 0..=HISTORY_LIMIT {
+        let command: str = "cmd${index}"
+        remember(mut entries, command)
+    }
+    assert entries.len() == HISTORY_LIMIT
+    assert rs.first(entries) == .Some("cmd1")
+    let last: str = "cmd${HISTORY_LIMIT}"
+    assert rs.last(entries) == .Some(last)
+}
+

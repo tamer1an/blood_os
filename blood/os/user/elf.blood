@@ -1,0 +1,253 @@
+namespace os.user.elf
+
+pub const EHDR_SIZE: u64 = 64
+
+pub const PHDR_SIZE: u64 = 56
+
+pub const MAX_PROGRAM_HEADERS: u16 = 64
+
+pub const PT_LOAD: u32 = 1
+
+pub const PT_DYNAMIC: u32 = 2
+
+pub const PF_X: u32 = 1
+
+pub const PF_W: u32 = 2
+
+pub const ET_EXEC: u16 = 2
+
+pub const ET_DYN: u16 = 3
+
+pub const EM_X86_64: u16 = 62
+
+pub const DT_NULL: i64 = 0
+
+pub const DT_RELA: i64 = 7
+
+pub const DT_RELASZ: i64 = 8
+
+pub const DT_RELAENT: i64 = 9
+
+pub const R_X86_64_NONE: u32 = 0
+
+pub const R_X86_64_RELATIVE: u32 = 8
+
+@derive(Copy, Eq, Show)
+pub enum ElfError {
+    TooSmall
+    BadMagic
+    NotElf64
+    NotLittleEndian
+    BadVersion
+    UnsupportedType
+    UnsupportedMachine
+    BadHeaderSize
+    BadProgramHeaderSize
+    NoProgramHeaders
+    TooManyProgramHeaders
+    ProgramHeaderOutOfRange
+    SegmentOutOfRange
+    SegmentLargerThanFile
+    SegmentOverflow
+    SegmentMisaligned
+    WritableExecutable
+    BadAlignment
+    BadDynamic
+}
+
+pub fn ElfError.as_str(this: ElfError) -> str {
+    match this {
+        ElfError.TooSmall => "file is smaller than the ELF64 header"
+        ElfError.BadMagic => "missing ELF magic"
+        ElfError.NotElf64 => "not a 64-bit ELF"
+        ElfError.NotLittleEndian => "not a little-endian ELF"
+        ElfError.BadVersion => "unsupported ELF version"
+        ElfError.UnsupportedType => "unsupported ELF type"
+        ElfError.UnsupportedMachine => "unsupported ELF machine"
+        ElfError.BadHeaderSize => "unexpected ELF header size"
+        ElfError.BadProgramHeaderSize => "unexpected program header size"
+        ElfError.NoProgramHeaders => "no program headers"
+        ElfError.TooManyProgramHeaders => "too many program headers"
+        ElfError.ProgramHeaderOutOfRange => "program header table out of range"
+        ElfError.SegmentOutOfRange => "segment out of file range"
+        ElfError.SegmentLargerThanFile => "segment file size exceeds memory size"
+        ElfError.SegmentOverflow => "segment address overflow"
+        ElfError.SegmentMisaligned => "segment offset and address are not page-congruent"
+        ElfError.WritableExecutable => "segment is both writable and executable"
+        ElfError.BadAlignment => "segment alignment is not a power of two"
+        ElfError.BadDynamic => "dynamic segment is malformed"
+    }
+}
+
+
+@derive(Copy, Show)
+pub struct ProgramHeader {
+    pub kind: u32
+    pub flags: u32
+    pub offset: u64
+    pub vaddr: u64
+    pub filesz: u64
+    pub memsz: u64
+    pub align: u64
+}
+
+
+pub struct ElfImage {
+    pub bytes: [u8]
+    pub kind: u16
+    pub entry: u64
+    pub headers: Vec<ProgramHeader>
+}
+
+pub fn ElfImage.parse(bytes: [u8]) -> Result<ElfImage, ElfError> {
+    if bytes.len() < EHDR_SIZE {
+        return .Err(ElfError.TooSmall)
+    }
+    if bytes[0..4] != b"\x7fELF" {
+        return .Err(ElfError.BadMagic)
+    }
+    if bytes[4] != 2 {
+        return .Err(ElfError.NotElf64)
+    }
+    if bytes[5] != 1 {
+        return .Err(ElfError.NotLittleEndian)
+    }
+    if bytes[6] != 1 {
+        return .Err(ElfError.BadVersion)
+    }
+    let kind: u16 = read_u16(bytes, 16).ok_or(ElfError.TooSmall)?
+    if kind != ET_EXEC && kind != ET_DYN {
+        return .Err(ElfError.UnsupportedType)
+    }
+    let machine: u16 = read_u16(bytes, 18).ok_or(ElfError.TooSmall)?
+    if machine != EM_X86_64 {
+        return .Err(ElfError.UnsupportedMachine)
+    }
+    let entry: u64 = read_u64(bytes, 24).ok_or(ElfError.TooSmall)?
+    let phoff: u64 = read_u64(bytes, 32).ok_or(ElfError.TooSmall)?
+    let ehsize: u16 = read_u16(bytes, 52).ok_or(ElfError.TooSmall)?
+    if ehsize.to_u64() != EHDR_SIZE {
+        return .Err(ElfError.BadHeaderSize)
+    }
+    let phentsize: u16 = read_u16(bytes, 54).ok_or(ElfError.TooSmall)?
+    if phentsize.to_u64() != PHDR_SIZE {
+        return .Err(ElfError.BadProgramHeaderSize)
+    }
+    let phnum: u16 = read_u16(bytes, 56).ok_or(ElfError.TooSmall)?
+    if phnum == 0 {
+        return .Err(ElfError.NoProgramHeaders)
+    }
+    if phnum > MAX_PROGRAM_HEADERS {
+        return .Err(ElfError.TooManyProgramHeaders)
+    }
+    let table_size: u64 = (try phnum.to_u64().checked_mul(PHDR_SIZE)).ok().ok_or(ElfError.ProgramHeaderOutOfRange)?
+    let table_end: u64 = (try phoff.checked_add(table_size)).ok().ok_or(ElfError.ProgramHeaderOutOfRange)?
+    if table_end > bytes.len() {
+        return .Err(ElfError.ProgramHeaderOutOfRange)
+    }
+    let headers: Vec<ProgramHeader> = Vec.with_capacity(phnum.to_u64())
+    let load_count: u64 = 0u64
+    let dynamic_count: u64 = 0u64
+    for index in 0..phnum.to_u64() {
+        let base = phoff + index * PHDR_SIZE
+        let header = ProgramHeader {
+            kind: read_u32(bytes, base).ok_or(ElfError.ProgramHeaderOutOfRange)?,
+            flags: read_u32(bytes, base + 4).ok_or(ElfError.ProgramHeaderOutOfRange)?,
+            offset: read_u64(bytes, base + 8).ok_or(ElfError.ProgramHeaderOutOfRange)?,
+            vaddr: read_u64(bytes, base + 16).ok_or(ElfError.ProgramHeaderOutOfRange)?,
+            filesz: read_u64(bytes, base + 32).ok_or(ElfError.ProgramHeaderOutOfRange)?,
+            memsz: read_u64(bytes, base + 40).ok_or(ElfError.ProgramHeaderOutOfRange)?,
+            align: read_u64(bytes, base + 48).ok_or(ElfError.ProgramHeaderOutOfRange)?,
+        }
+        validate_header(bytes, header)?
+        match header.kind {
+            PT_LOAD => { load_count += 1 }
+            PT_DYNAMIC => { dynamic_count += 1 }
+            _ => {}
+        }
+        headers.push(header)
+    }
+    if load_count == 0 {
+        return .Err(ElfError.NoProgramHeaders)
+    }
+    if dynamic_count > 1 {
+        return .Err(ElfError.BadDynamic)
+    }
+    .Ok(ElfImage { bytes, kind, entry, headers })
+}
+
+pub fn ElfImage.entry(this: ElfImage) -> u64 {
+    this.entry
+}
+
+pub fn ElfImage.is_pie(this: ElfImage) -> bool {
+    this.kind == ET_DYN
+}
+
+pub fn ElfImage.program_headers(this: ElfImage) -> [ProgramHeader] {
+    this.headers
+}
+
+pub fn ElfImage.segment_bytes(this: ElfImage, header: ProgramHeader) -> [u8] {
+    let start = header.offset
+    let end = start + header.filesz
+    this.bytes[start..end]
+}
+
+
+priv fn validate_header(bytes: [u8], header: ProgramHeader) -> Result<(), ElfError> {
+    let file_end: u64 = (try header.offset.checked_add(header.filesz)).ok().ok_or(ElfError.SegmentOutOfRange)?
+    if file_end > bytes.len() {
+        return .Err(ElfError.SegmentOutOfRange)
+    }
+    if header.kind == PT_DYNAMIC {
+        if header.filesz % 16 != 0 {
+            return .Err(ElfError.BadDynamic)
+        }
+        let _ = (try header.vaddr.checked_add(header.filesz)).ok().ok_or(ElfError.SegmentOverflow)?
+        return .Ok(())
+    }
+    if header.kind != PT_LOAD {
+        return .Ok(())
+    }
+    if header.filesz > header.memsz {
+        return .Err(ElfError.SegmentLargerThanFile)
+    }
+    let _ = (try header.vaddr.checked_add(header.memsz)).ok().ok_or(ElfError.SegmentOverflow)?
+    if header.flags & PF_W != 0 && header.flags & PF_X != 0 {
+        return .Err(ElfError.WritableExecutable)
+    }
+    if header.align > 1 {
+        if !rs.is_power_of_two_u64(header.align) {
+            return .Err(ElfError.BadAlignment)
+        }
+        if header.vaddr % header.align != header.offset % header.align {
+            return .Err(ElfError.SegmentMisaligned)
+        }
+    }
+    .Ok(())
+}
+
+priv fn read_u16(bytes: [u8], offset: u64) -> Option<u16> {
+    let slice: [u8] = slice_at(bytes, offset, 2)?
+    .Some(std.bytes.load_u16_le(slice, 0))
+}
+
+priv fn read_u32(bytes: [u8], offset: u64) -> Option<u32> {
+    let slice: [u8] = slice_at(bytes, offset, 4)?
+    .Some(std.bytes.load_u32_le(slice, 0))
+}
+
+priv fn read_u64(bytes: [u8], offset: u64) -> Option<u64> {
+    let slice: [u8] = slice_at(bytes, offset, 8)?
+    let raw: [u8; 8] = [0u8; 8]
+    rs.copy(mut raw, slice)
+    .Some(rs.u64_le(raw))
+}
+
+priv fn slice_at(bytes: [u8], offset: u64, len: u64) -> Option<[u8]> {
+    let start: u64 = rs.try_u64_u(offset).ok()?
+    let end = (try start.checked_add(len)).ok()?
+    rs.sub(bytes, start, end)
+}
+

@@ -1,0 +1,228 @@
+namespace os.memory.paging.layout
+
+pub const PAGE_SIZE: u64 = 4096
+
+pub const PAGE_ENTRIES: u64 = 512
+
+pub const LARGE_PAGE_SIZE: u64 = PAGE_SIZE * PAGE_ENTRIES
+
+pub const PDPT_SPAN: u64 = LARGE_PAGE_SIZE * PAGE_ENTRIES
+
+pub const PML4_SPAN: u64 = PDPT_SPAN * PAGE_ENTRIES
+
+pub const USER_SPACE_BYTES: u64 = PDPT_SPAN * PAGE_ENTRIES
+
+pub const IDENTITY_MIN_BYTES: u64 = 4u64 * 1024 * 1024 * 1024
+
+pub const USER_VA_BASE: u64 = 0x0000_2000_0000_0000
+
+pub const KPTI_DATA_VA: u64 = 0xFFFF_FF80_0000_0000
+
+pub const MMIO_ENSURE_BYTES: u64 = LARGE_PAGE_SIZE
+
+// Offsets in the per-CPU page; `blood/rt/entry.S` has the same numbers.
+pub const KERNEL_CR3: u64 = 0
+
+pub const USER_CR3: u64 = 8
+
+pub const SYSCALL_STACK_TOP: u64 = 16
+
+pub const USER_RSP: u64 = 24
+
+pub const IRET_STACK_TOP: u64 = 40
+
+pub const CPU: u64 = 64
+
+pub const FPU_PTR: u64 = 72
+
+pub const FPU_MASK: u64 = 88
+
+/// Above zero while a handler that interrupted kernel code runs.
+pub const IRQ_DEPTH: u64 = 96
+
+pub const KERNEL_RSP: u64 = 104
+
+pub const KERNEL_RFLAGS: u64 = 112
+
+
+// mod flags
+pub const PRESENT: u64 = 1u64 << 0
+
+pub const WRITABLE: u64 = 1u64 << 1
+
+pub const USER: u64 = 1u64 << 2
+
+pub const WRITE_THROUGH: u64 = 1u64 << 3
+
+pub const CACHE_DISABLE: u64 = 1u64 << 4
+
+pub const LARGE: u64 = 1u64 << 7
+
+pub const NX: u64 = 1u64 << 63
+
+pub const ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000
+
+pub const LARGE_ADDR_MASK: u64 = 0x000F_FFFF_FFE0_0000
+
+
+pub fn pml4_index(addr: u64) -> u64 {
+    addr >> 39 & 0x1FF
+}
+
+pub fn pdpt_index(addr: u64) -> u64 {
+    addr >> 30 & 0x1FF
+}
+
+pub fn pd_index(addr: u64) -> u64 {
+    addr >> 21 & 0x1FF
+}
+
+pub fn pt_index(addr: u64) -> u64 {
+    addr >> 12 & 0x1FF
+}
+
+pub fn align_down(value: u64, align: u64) -> u64 {
+    value & ~(align - 1)
+}
+
+@derive(Copy, Eq)
+pub enum MemoryKind {
+    Normal
+    Device
+    WriteCombining
+}
+
+pub fn MemoryKind.is_io(this: MemoryKind) -> bool {
+    !(this is MemoryKind.Normal)
+}
+
+pub fn MemoryKind.cache_flags(this: MemoryKind) -> u64 {
+    match this {
+        MemoryKind.Normal => 0
+        MemoryKind.Device => WRITE_THROUGH | CACHE_DISABLE
+        MemoryKind.WriteCombining => WRITE_THROUGH
+    }
+}
+
+
+pub fn entry_is_device(entry: u64) -> bool {
+    entry & (WRITE_THROUGH | CACHE_DISABLE) == WRITE_THROUGH | CACHE_DISABLE
+}
+
+pub fn entry_is_write_combining(entry: u64) -> bool {
+    entry & (WRITE_THROUGH | CACHE_DISABLE) == WRITE_THROUGH
+}
+
+pub fn entry_matches(entry: u64, kind: MemoryKind) -> bool {
+    match kind {
+        MemoryKind.Normal => true
+        MemoryKind.Device => entry_is_device(entry)
+        MemoryKind.WriteCombining => entry_is_write_combining(entry)
+    }
+}
+
+pub fn align_up(value: u64, align: u64) -> u64 {
+    align_down(value.saturating_add(align - 1), align)
+}
+
+pub fn image_span(base: u64, size: u64) -> Option<(u64, u64)> {
+    if base == 0 || size == 0 {
+        return .None
+    }
+    let .Some(end) = (try base.checked_add(size)).ok() else {
+        return .None
+    }
+    let start = align_down(base, PAGE_SIZE)
+    let end = align_up(end, PAGE_SIZE)
+    let .Some(bytes) = (try end.checked_sub(start)).ok() else {
+        return .None
+    }
+    .Some((start, bytes / PAGE_SIZE))
+}
+
+pub fn page_chunk(address: u64, end: u64) -> u64 {
+    if end <= address {
+        return 0
+    }
+    let page = PAGE_SIZE - (address & PAGE_SIZE - 1)
+    let remaining = end - address
+    if page < remaining {
+        page
+    } else {
+        remaining
+    }
+}
+
+pub fn user_table_physical(entry: u64, identity_end: u64) -> Option<u64> {
+    if entry & LARGE != 0 {
+        return .None
+    }
+    user_frame(entry, identity_end)
+}
+
+pub fn user_page_physical(entry: u64, va: u64, write: bool, identity_end: u64) -> Option<u64> {
+    if write && entry & WRITABLE == 0 {
+        return .None
+    }
+    match user_frame(entry, identity_end) {
+        .Some(frame) => .Some(frame | va & PAGE_SIZE - 1)
+        .None => .None
+    }
+}
+
+priv fn user_frame(entry: u64, identity_end: u64) -> Option<u64> {
+    if entry & (PRESENT | USER) != PRESENT | USER {
+        return .None
+    }
+    let frame = entry & ADDR_MASK
+    if frame == 0 || frame >= identity_end {
+        return .None
+    }
+    .Some(frame)
+}
+
+pub fn user_page_entry(existing: u64, frame: u64, writable: bool, executable: bool, nx: bool) -> Option<u64> {
+    if existing & PRESENT != 0 {
+        return .None
+    }
+    let value = frame | PRESENT | USER
+    if writable {
+        value |= WRITABLE
+    }
+    if nx && !executable {
+        value |= NX
+    }
+    .Some(value)
+}
+
+pub fn user_large_page_entry(existing: u64, block: u64, writable: bool, executable: bool, nx: bool) -> Option<u64> {
+    if existing & PRESENT != 0 {
+        return .None
+    }
+    if block == 0 || block & LARGE_PAGE_SIZE - 1 != 0 {
+        return .None
+    }
+    let value = block | PRESENT | USER | LARGE
+    if writable {
+        value |= WRITABLE
+    }
+    if nx && !executable {
+        value |= NX
+    }
+    .Some(value)
+}
+
+pub fn user_large_page_physical(entry: u64, va: u64, write: bool, identity_end: u64) -> Option<u64> {
+    if entry & LARGE == 0 || entry & (PRESENT | USER) != PRESENT | USER {
+        return .None
+    }
+    if write && entry & WRITABLE == 0 {
+        return .None
+    }
+    let block = entry & LARGE_ADDR_MASK
+    if block == 0 || block >= identity_end {
+        return .None
+    }
+    .Some(block | va & LARGE_PAGE_SIZE - 1)
+}
+

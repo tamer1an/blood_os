@@ -1,0 +1,164 @@
+namespace os.terminal.theme
+
+@derive(Copy)
+pub struct Palette {
+    pub background: common.palette.Rgb
+    pub mauve: common.palette.Rgb
+    pub subtext: common.palette.Rgb
+    pub green: common.palette.Rgb
+    pub teal: common.palette.Rgb
+    pub text: common.palette.Rgb
+    pub red: common.palette.Rgb
+    pub overlay: common.palette.Rgb
+    pub lavender: common.palette.Rgb
+    pub surface2: common.palette.Rgb
+    pub white: common.palette.Rgb
+    pub selection: common.palette.Rgb
+    pub label: common.palette.Rgb
+    pub border: common.palette.Rgb
+    pub surface: common.palette.Rgb
+    pub accent_dim: common.palette.Rgb
+    pub gradient: bool
+    pub hud_frame: bool
+}
+
+priv const HUD: Palette = Palette {
+    background: common.palette.BACKGROUND,
+    mauve: common.palette.TITLE,
+    subtext: common.palette.MUTED,
+    green: common.palette.SUCCESS,
+    teal: common.palette.ACCENT,
+    text: common.palette.TEXT,
+    red: common.palette.ERROR,
+    overlay: common.palette.MUTED,
+    lavender: common.palette.TITLE,
+    surface2: common.palette.BORDER,
+    white: common.palette.WHITE,
+    selection: common.palette.SELECTION,
+    label: common.palette.FAINT,
+    border: common.palette.BORDER,
+    surface: common.palette.SURFACE,
+    accent_dim: common.palette.ACCENT_DIM,
+    gradient: true,
+    hud_frame: true,
+}
+
+priv const CLASSIC: Palette = Palette {
+    background: common.palette.rgb(17, 17, 27),
+    mauve: common.palette.rgb(203, 166, 247),
+    subtext: common.palette.rgb(186, 194, 222),
+    green: common.palette.rgb(166, 227, 161),
+    teal: common.palette.rgb(137, 220, 235),
+    text: common.palette.rgb(205, 214, 244),
+    red: common.palette.rgb(243, 139, 168),
+    overlay: common.palette.rgb(147, 154, 183),
+    lavender: common.palette.rgb(180, 190, 254),
+    surface2: common.palette.rgb(88, 91, 112),
+    white: common.palette.rgb(255, 255, 255),
+    selection: common.palette.rgb(69, 71, 90),
+    label: common.palette.rgb(108, 112, 134),
+    border: common.palette.rgb(49, 50, 68),
+    surface: common.palette.rgb(24, 24, 37),
+    accent_dim: common.palette.rgb(88, 91, 112),
+    gradient: false,
+    hud_frame: false,
+}
+
+pub const ACTIVE: hw.AtomicU8 = hw.AtomicU8 { slot: 248 }
+
+pub fn active_kind() -> common.theme.ThemeKind needs { hw.Hw } {
+    if ACTIVE.load() == common.theme.ThemeKind.Classic.id().to_u8() {
+        common.theme.ThemeKind.Classic
+    } else {
+        common.theme.ThemeKind.Hud
+    }
+}
+
+pub fn set_kind(kind: common.theme.ThemeKind) -> bool needs { hw.Hw } {
+    let previous = ACTIVE.swap(kind.id().to_u8())
+    previous != kind.id().to_u8()
+}
+
+pub fn active() -> Palette needs { hw.Hw } {
+    match active_kind() {
+        common.theme.ThemeKind.Hud => HUD
+        common.theme.ThemeKind.Classic => CLASSIC
+    }
+}
+
+pub fn mauve() -> common.palette.Rgb needs { hw.Hw } {
+    active().mauve
+}
+
+pub fn subtext() -> common.palette.Rgb needs { hw.Hw } {
+    active().subtext
+}
+
+pub fn green() -> common.palette.Rgb needs { hw.Hw } {
+    active().green
+}
+
+pub fn teal() -> common.palette.Rgb needs { hw.Hw } {
+    active().teal
+}
+
+pub fn text() -> common.palette.Rgb needs { hw.Hw } {
+    active().text
+}
+
+pub fn red() -> common.palette.Rgb needs { hw.Hw } {
+    active().red
+}
+
+pub fn overlay() -> common.palette.Rgb needs { hw.Hw } {
+    active().overlay
+}
+
+pub fn lavender() -> common.palette.Rgb needs { hw.Hw } {
+    active().lavender
+}
+
+pub fn surface2() -> common.palette.Rgb needs { hw.Hw } {
+    active().surface2
+}
+
+pub fn white() -> common.palette.Rgb needs { hw.Hw } {
+    active().white
+}
+
+pub fn selection() -> common.palette.Rgb needs { hw.Hw } {
+    active().selection
+}
+
+pub fn label() -> common.palette.Rgb needs { hw.Hw } {
+    active().label
+}
+
+pub fn border() -> common.palette.Rgb needs { hw.Hw } {
+    active().border
+}
+
+pub fn surface() -> common.palette.Rgb needs { hw.Hw } {
+    active().surface
+}
+
+pub fn accent_dim() -> common.palette.Rgb needs { hw.Hw } {
+    active().accent_dim
+}
+
+pub fn style_color(style: common.style.Style) -> common.palette.Rgb needs { hw.Hw } {
+    let palette = active()
+    match style {
+        common.style.Style.Text => palette.text
+        common.style.Style.Dir => palette.teal
+        common.style.Style.Error => palette.red
+        common.style.Style.Success => palette.green
+        common.style.Style.Title => palette.mauve
+        common.style.Style.Hint => palette.overlay
+        common.style.Style.Accent => palette.lavender
+        common.style.Style.Muted => palette.subtext
+        common.style.Style.Command => palette.teal
+        common.style.Style.White => palette.white
+    }
+}
+

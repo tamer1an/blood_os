@@ -1,0 +1,112 @@
+namespace os.terminal.line_edit
+
+pub fn floor_boundary(text: str, index0: u64) -> u64 {
+    let index: u64 = index0
+    index = std.num.min(index, text.len())
+    while index > 0 && !rs.str_is_char_boundary(text, index) {
+        index -= 1
+    }
+    index
+}
+
+priv fn ceil_boundary(text: str, index0: u64) -> u64 {
+    let index: u64 = index0
+    index = std.num.min(index, text.len())
+    while index < text.len() && !rs.str_is_char_boundary(text, index) {
+        index += 1
+    }
+    index
+}
+
+pub fn prev_boundary(text: str, cursor: u64) -> u64 {
+    let cursor = floor_boundary(text, cursor)
+    if cursor == 0 { 0 } else { floor_boundary(text, cursor - 1) }
+}
+
+pub fn next_boundary(text: str, cursor: u64) -> u64 {
+    let cursor = ceil_boundary(text, cursor)
+    let v1 = rs.str_chars(text[cursor..])
+    if v1.is_empty() { text.len() } else { cursor + rs.char_len_utf8(v1[0]) }
+}
+
+pub fn insert(mut text: str, mut cursor: u64, ch: u32, limit: u64) -> bool {
+    if text.len() + rs.char_len_utf8(ch) > limit {
+        return false
+    }
+    let at = floor_boundary(text, cursor)
+    rs.str_insert(mut text, at, std.text.from_scalar(ch))
+    cursor = at + rs.char_len_utf8(ch)
+    true
+}
+
+pub fn backspace(mut text: str, mut cursor: u64) -> bool {
+    let at = floor_boundary(text, cursor)
+    let prev = prev_boundary(text, at)
+    if prev == at {
+        return false
+    }
+    rs.str_remove_range(mut text, prev, at)
+    cursor = prev
+    true
+}
+
+pub fn delete(mut text: str, mut cursor: u64) -> bool {
+    let at = floor_boundary(text, cursor)
+    let next = next_boundary(text, at)
+    if next == at {
+        return false
+    }
+    rs.str_remove_range(mut text, at, next)
+    cursor = at
+    true
+}
+
+pub fn visible_window(text: str, cursor: u64, available: i32, width: (u32) -> i32) -> (u64, u64) {
+    let available = std.num.max(available, 1)
+    let cursor = floor_boundary(text, cursor)
+    let start: u64 = 0
+    let used: i32 = 0
+    let v1 = rs.str_char_indices(text[..cursor])
+    for i1 in 0..v1.len() {
+        let (index, ch) = v1[(v1.len() - 1 - i1)]
+        let advance = std.num.max(width(ch), 0)
+        if used + advance > available {
+            start = index + rs.char_len_utf8(ch)
+            break
+        }
+        used += advance
+        start = index
+    }
+    let end = start
+    let used: i32 = 0
+    let v2 = rs.str_char_indices(text[start..])
+    for (index, ch) in v2 {
+        let advance = std.num.max(width(ch), 0)
+        if used + advance > available {
+            end = start + index
+            break
+        }
+        used += advance
+        end = start + index + rs.char_len_utf8(ch)
+    }
+    (start, end)
+}
+
+pub fn cursor_at_x(text: str, start: u64, end: u64, x: i32, width: (u32) -> i32) -> u64 {
+    let start = floor_boundary(text, start)
+    let end = std.num.min(std.num.max(ceil_boundary(text, end), start), text.len())
+    if x <= 0 {
+        return start
+    }
+    let used: i32 = 0
+    let v1 = rs.str_char_indices(text[start..end])
+    for (index, ch) in v1 {
+        let advance = std.num.max(width(ch), 0)
+        if x < used + (advance + 1) / 2 {
+            return start + index
+        }
+        used += advance
+    }
+    end
+}
+

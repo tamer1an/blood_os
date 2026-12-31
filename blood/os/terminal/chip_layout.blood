@@ -1,0 +1,98 @@
+namespace os.terminal.chip_layout
+
+@derive(Copy, Eq, Show)
+pub struct Rect {
+    pub x: i32
+    pub y: i32
+    pub w: i32
+    pub h: i32
+}
+
+pub fn Rect.new(x: i32, y: i32, w: i32, h: i32) -> Rect {
+    Rect { x, y, w, h }
+}
+
+pub fn Rect.contains(this: Rect, x: i32, y: i32) -> bool {
+    x >= this.x && x < this.x + this.w && y >= this.y && y < this.y + this.h
+}
+
+pub fn Rect.expand(this: Rect, margin: i32) -> Rect {
+    Rect.new(this.x - margin, this.y - margin, this.w + margin * 2, this.h + margin * 2)
+}
+
+pub fn Rect.union(this: Rect, other: Rect) -> Rect {
+    let x = std.num.min(this.x, other.x)
+    let y = std.num.min(this.y, other.y)
+    let right = std.num.max((this.x + this.w), other.x + other.w)
+    let bottom = std.num.max((this.y + this.h), other.y + other.h)
+    Rect.new(x, y, right - x, bottom - y)
+}
+
+pub fn Rect.intersects(this: Rect, other: Rect) -> bool {
+    this.x < other.x + other.w && other.x < this.x + this.w && this.y < other.y + other.h && other.y < this.y + this.h
+}
+
+
+@derive(Copy, Eq, Show)
+pub enum Hover {
+    Home
+    Chip(u64)
+}
+
+@derive(Eq, Show)
+pub enum ChipAction {
+    Command(str)
+    Drives
+    Lang
+}
+
+pub struct Chip {
+    pub label: str
+    pub action: ChipAction
+    pub text_w: i32
+    pub rect: Rect
+}
+
+pub struct Layout {
+    pub chips: Vec<Chip>
+    pub home: Rect
+    pub home_text_w: i32
+    pub margin: i32
+}
+
+pub fn Layout.chip_at(this: Layout, x: i32, y: i32) -> Option<(u64, ChipAction)> {
+    rs.position(this.chips, { chip => chip.rect.contains(x, y) }).map({ move index => (index, this.chips[index].action.clone()) })
+}
+
+pub fn Layout.home_at(this: Layout, x: i32, y: i32) -> bool {
+    this.home.contains(x, y)
+}
+
+pub fn Layout.hover_at(this: Layout, dashboard_visible: bool, x: i32, y: i32) -> Option<Hover> {
+    if this.home_at(x, y) {
+        return .Some(Hover.Home)
+    }
+    if dashboard_visible {
+        if this.chip_at(x, y) is .Some((index, _)) {
+            return .Some(Hover.Chip(index))
+        }
+    }
+    .None
+}
+
+pub fn Layout.chip_region(this: Layout, index: u64) -> Option<Rect> {
+    rs.at(this.chips, index).map({ move chip => chip.rect.expand(this.margin) })
+}
+
+pub fn Layout.band(this: Layout) -> Option<Rect> {
+    if this.chips.is_empty() {
+        return .None
+    }
+    let band = this.chips[0].rect.expand(this.margin)
+    for chip in this.chips {
+        band = band.union(chip.rect.expand(this.margin))
+    }
+    .Some(band)
+}
+
+

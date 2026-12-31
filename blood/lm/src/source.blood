@@ -43,3 +43,23 @@ priv fn read_slice(source: [u8], start: u64, mut buf_: [u8]) -> Result<(), Sourc
     rs.copy(mut buf_, slice)
     .Ok(())
 }
+
+/// The beginning of a longer file. Reading past what is there fails with `Io`, so that the caller
+/// can come back with more of it.
+pub struct Head {
+    pub bytes: Vec<u8>
+    pub len: u64
+}
+
+impl TensorSource for Head {
+    fn len(this: Head) -> u64 {
+        this.len
+    }
+    fn read_at(this: Head, offset: u64, mut buf_: [u8]) -> Result<(), SourceError> {
+        let end = (try offset.checked_add(buf_.len())).ok().ok_or(SourceError.OutOfBounds)?
+        if end > this.bytes.len() && end <= this.len {
+            return .Err(SourceError.Io)
+        }
+        read_slice(this.bytes, offset, mut buf_)
+    }
+}

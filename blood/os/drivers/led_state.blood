@@ -1,0 +1,32 @@
+namespace os.drivers.led_state
+
+pub const LEDS: hw.Lock<os.drivers.leds.Leds> = hw.Lock<os.drivers.leds.Leds> { slot: 27, key: std.hot.box_key<os.drivers.leds.Leds>() }
+
+pub fn caps() -> bool needs { hw.Hw } {
+    LEDS.with({ mut g => g.caps() })
+}
+
+pub fn num() -> bool needs { hw.Hw } {
+    LEDS.with({ mut g => g.num() })
+}
+
+pub fn toggle_caps() needs { hw.Hw } {
+    let _ = LEDS.with({ mut g => g.toggle_caps() })
+}
+
+pub fn toggle_num() needs { hw.Hw } {
+    let _ = LEDS.with({ mut g => g.toggle_num() })
+}
+
+pub fn toggle_scroll() needs { hw.Hw } {
+    let _ = LEDS.with({ mut g => g.toggle_scroll() })
+}
+
+pub fn ps2_byte() -> u8 needs { hw.Hw } {
+    LEDS.with({ mut g => g.ps2_byte() })
+}
+
+pub fn usb_byte() -> u8 needs { hw.Hw } {
+    LEDS.with({ mut g => g.usb_byte() })
+}
+

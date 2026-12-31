@@ -1,0 +1,281 @@
+namespace os.drivers.ata
+
+pub struct AtaDrive {
+    pub id: u8
+    pub base_port: u16
+    pub is_slave: bool
+    pub model: str
+    pub sectors_total: u32
+    pub lba48: bool
+}
+
+priv const PIO_READY_SPINS: u32 = 5_000_000
+
+priv const PIO_DATA_TIMEOUT_MS: u64 = 2_000
+
+priv const PIO_IDLE_TIMEOUT_MS: u64 = 5_000
+
+priv const MAX_PIO_SECTORS: u32 = 255
+
+priv const CMD_READ_SECTORS: u8 = 0x20
+
+priv const CMD_WRITE_SECTORS: u8 = 0x30
+
+priv const CMD_READ_SECTORS_EXT: u8 = 0x24
+
+priv const CMD_WRITE_SECTORS_EXT: u8 = 0x34
+
+priv const CMD_FLUSH_CACHE: u8 = 0xE7
+
+priv const CMD_IDENTIFY: u8 = 0xEC
+
+priv const STATUS_BSY: u8 = 0x80
+
+priv const STATUS_DRQ: u8 = 0x08
+
+priv const STATUS_ERR: u8 = 0x01
+
+priv const STATUS_DF: u8 = 0x20
+
+pub fn AtaDrive.id(this: AtaDrive) -> u8 {
+    this.id
+}
+
+pub fn AtaDrive.model(this: AtaDrive) -> str {
+    this.model.clone()
+}
+
+pub fn AtaDrive.sectors(this: AtaDrive) -> u32 {
+    this.sectors_total
+}
+
+pub fn AtaDrive.read_sector(this: AtaDrive, lba: u32, mut buffer: [u8]) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    this.read_sectors(lba, 1, mut buffer)
+}
+
+pub fn AtaDrive.write_sector(this: AtaDrive, lba: u32, buffer: [u8]) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    this.write_sectors(lba, 1, buffer)
+}
+
+pub fn AtaDrive.read_sectors(this: AtaDrive, start_lba: u32, count: u32, mut buf_: [u8]) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    if count == 0 {
+        return .Ok(())
+    }
+    let .Some(bytes) = os.drivers.block_range.sector_buffer_bytes(count, os.drivers.block.SECTOR_SIZE) else {
+        return .Err(os.fs.error.FsError.BufferTooSmall)
+    }
+    if buf_.len() < bytes {
+        return .Err(os.fs.error.FsError.BufferTooSmall)
+    }
+    if !os.drivers.block_range.valid_lba_range(start_lba, count, this.sectors_total) {
+        return .Err(os.fs.error.FsError.ReadError)
+    }
+    let done: u32 = 0u32
+    while done < count {
+        let run = std.num.min((count - done), MAX_PIO_SECTORS)
+        this.issue(false, (start_lba + done).to_u64(), run.to_u8())
+        for sector in 0..run {
+            this.wait_data_ready()?
+            let offset = (done + sector).to_u64() * os.drivers.block.SECTOR_SIZE
+            for word_index in 0..256 {
+                let word = hw.Hw.inw(this.base_port)
+                buf_[offset + word_index * 2] = word.to_u8()
+                buf_[offset + word_index * 2 + 1] = (word >> 8).to_u8()
+            }
+        }
+        done += run
+    }
+    this.wait_engine_idle()
+}
+
+pub fn AtaDrive.write_sectors(this: AtaDrive, start_lba: u32, count: u32, buf_: [u8]) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    if count == 0 {
+        return .Ok(())
+    }
+    let .Some(bytes) = os.drivers.block_range.sector_buffer_bytes(count, os.drivers.block.SECTOR_SIZE) else {
+        return .Err(os.fs.error.FsError.BufferTooSmall)
+    }
+    if buf_.len() < bytes {
+        return .Err(os.fs.error.FsError.BufferTooSmall)
+    }
+    if !os.drivers.block_range.valid_lba_range(start_lba, count, this.sectors_total) {
+        return .Err(os.fs.error.FsError.WriteError)
+    }
+    let done: u32 = 0u32
+    while done < count {
+        let run = std.num.min((count - done), MAX_PIO_SECTORS)
+        this.issue(true, (start_lba + done).to_u64(), run.to_u8())
+        for sector in 0..run {
+            this.wait_data_ready()?
+            let offset = (done + sector).to_u64() * os.drivers.block.SECTOR_SIZE
+            for word_index in 0..256 {
+                hw.Hw.outw(this.base_port, std.bytes.load_u16_le(buf_, offset + word_index * 2))
+            }
+        }
+        done += run
+    }
+    this.wait_engine_idle()?
+    {
+        hw.Hw.outb(this.base_port + 7, CMD_FLUSH_CACHE)
+    }
+    this.wait_engine_idle()
+}
+
+pub fn AtaDrive.issue(this: AtaDrive, write: bool, lba: u64, count: u8) needs { hw.Hw } {
+    {
+        let select = 0xE0 | rs.bool_u8(this.is_slave) << 4
+        if this.lba48 {
+            let command: u8 = if write {
+                CMD_WRITE_SECTORS_EXT
+            } else {
+                CMD_READ_SECTORS_EXT
+            }
+            hw.Hw.outb(this.base_port + 6, select)
+            for _ in 0..4 {
+                let _ = hw.Hw.inb(this.base_port + 7)
+            }
+            hw.Hw.outb(this.base_port + 2, 0)
+            hw.Hw.outb(this.base_port + 3, (lba >> 24).to_u8())
+            hw.Hw.outb(this.base_port + 4, (lba >> 32).to_u8())
+            hw.Hw.outb(this.base_port + 5, (lba >> 40).to_u8())
+            hw.Hw.outb(this.base_port + 2, count)
+            hw.Hw.outb(this.base_port + 3, lba.to_u8())
+            hw.Hw.outb(this.base_port + 4, (lba >> 8).to_u8())
+            hw.Hw.outb(this.base_port + 5, (lba >> 16).to_u8())
+            hw.Hw.outb(this.base_port + 7, command)
+        } else {
+            let command: u8 = if write {
+                CMD_WRITE_SECTORS
+            } else {
+                CMD_READ_SECTORS
+            }
+            let drive_sel = select | (lba >> 24 & 0x0F).to_u8()
+            hw.Hw.outb(this.base_port + 6, drive_sel)
+            for _ in 0..4 {
+                let _ = hw.Hw.inb(this.base_port + 7)
+            }
+            hw.Hw.outb(this.base_port + 2, count)
+            hw.Hw.outb(this.base_port + 3, lba.to_u8())
+            hw.Hw.outb(this.base_port + 4, (lba >> 8).to_u8())
+            hw.Hw.outb(this.base_port + 5, (lba >> 16).to_u8())
+            hw.Hw.outb(this.base_port + 7, command)
+        }
+    }
+}
+
+pub fn AtaDrive.wait_data_ready(this: AtaDrive) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    match this.wait_pio(true, PIO_DATA_TIMEOUT_MS)? {
+        true => .Ok(())
+        false => .Err(os.fs.error.FsError.ReadError)
+    }
+}
+
+pub fn AtaDrive.wait_engine_idle(this: AtaDrive) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    match this.wait_pio(false, PIO_IDLE_TIMEOUT_MS)? {
+        true => .Ok(())
+        false => .Err(os.fs.error.FsError.WriteError)
+    }
+}
+
+pub fn AtaDrive.wait_pio(this: AtaDrive, require_drq: bool, timeout_ms: u64) -> Result<bool, os.fs.error.FsError> needs { hw.Hw } {
+    let ticking = os.utils.timer.is_ticking()
+    let deadline = os.utils.timer.deadline_ms(timeout_ms)
+    let spins: u32 = 0u32
+    loop {
+        let status: u8 = hw.Hw.inb(this.base_port + 7)
+        if status & STATUS_BSY == 0 {
+            if require_drq && status & STATUS_DRQ != 0 {
+                return .Ok(true)
+            }
+            if status & (STATUS_ERR | STATUS_DF) != 0 {
+                return .Ok(false)
+            }
+            if !require_drq {
+                return .Ok(true)
+            }
+        }
+        if ticking {
+            if os.utils.timer.timeout_elapsed(deadline) {
+                return .Err(os.fs.error.FsError.Timeout)
+            }
+        } else {
+            spins = spins.saturating_add(1)
+            if spins >= PIO_READY_SPINS {
+                return .Err(os.fs.error.FsError.Timeout)
+            }
+        }
+        hw.Hw.pause()
+    }
+}
+
+
+pub fn detect_drives() -> Vec<os.drivers.block.BlockDevice> needs { hw.Hw } {
+    let drives: Vec<os.drivers.block.BlockDevice> = Vec.new()
+    // Numbered in the order found: the disks of the other controllers go on from the count, so a
+    // number tied to the port could be given out twice.
+    let targets: [(u16, bool); 4] = [(0x1F0, false), (0x1F0, true), (0x170, false), (0x170, true)]
+    for (base_port, is_slave) in targets {
+        let id = drives.len().to_u8()
+        if identify_drive(base_port, is_slave, id) is .Some(drive) {
+            drives.push(os.drivers.block.BlockDevice.new(id, drive.model.clone(), .Ata(move drive)))
+        }
+    }
+    drives
+}
+
+priv fn identify_drive(base_port: u16, is_slave: bool, id: u8) -> Option<AtaDrive> needs { hw.Hw } {
+    {
+        hw.Hw.outb(base_port + 6, if is_slave {
+            0xB0
+        } else {
+            0xA0
+        })
+        for _ in 0..4 {
+            let _ = hw.Hw.inb(base_port + 7)
+        }
+        hw.Hw.outb(base_port + 2, 0)
+        hw.Hw.outb(base_port + 3, 0)
+        hw.Hw.outb(base_port + 4, 0)
+        hw.Hw.outb(base_port + 5, 0)
+        hw.Hw.outb(base_port + 7, CMD_IDENTIFY)
+        let status = hw.Hw.inb(base_port + 7)
+        if status == 0 || status == 0xFF {
+            return .None
+        }
+        let ready: bool = false
+        for _ in 0..100_000 {
+            let s = hw.Hw.inb(base_port + 7)
+            if s & 0x80 == 0 {
+                if hw.Hw.inb(base_port + 4) != 0 || hw.Hw.inb(base_port + 5) != 0 {
+                    return .None
+                }
+                if s & 0x08 != 0 {
+                    ready = true
+                    break
+                }
+            }
+            hw.Hw.pause()
+        }
+        if !ready {
+            return .None
+        }
+        let words: [u16; 256] = [0u16; 256]
+        for word in mut words {
+            word = hw.Hw.inw(base_port)
+        }
+        let info = os.drivers.ata_identify.parse(words)?
+        .Some(AtaDrive {
+            id,
+            base_port,
+            is_slave,
+            model: if info.model.is_empty() {
+                "Generic Drive"
+            } else {
+                info.model
+            },
+            sectors_total: info.sectors,
+            lba48: info.lba48,
+        })
+    }
+}
+

@@ -1,0 +1,77 @@
+namespace os.drivers.leds
+
+pub const PS2_SCROLL: u8 = 0x01
+
+pub const PS2_NUM: u8 = 0x02
+
+pub const PS2_CAPS: u8 = 0x04
+
+pub const USB_NUM: u8 = 0x01
+
+pub const USB_CAPS: u8 = 0x02
+
+pub const USB_SCROLL: u8 = 0x04
+
+@derive(Copy, Eq)
+pub struct Leds {
+    pub caps: bool
+    pub num: bool
+    pub scroll: bool
+}
+
+pub fn Leds.new() -> Leds {
+    Leds { caps: false, num: false, scroll: false }
+}
+
+pub fn Leds.caps(this: Leds) -> bool {
+    this.caps
+}
+
+pub fn Leds.num(this: Leds) -> bool {
+    this.num
+}
+
+pub fn Leds.toggle_caps(mut this: Leds) -> bool {
+    this.caps = !this.caps
+    this.caps
+}
+
+pub fn Leds.toggle_num(mut this: Leds) -> bool {
+    this.num = !this.num
+    this.num
+}
+
+pub fn Leds.toggle_scroll(mut this: Leds) -> bool {
+    this.scroll = !this.scroll
+    this.scroll
+}
+
+pub fn Leds.ps2_byte(this: Leds) -> u8 {
+    let byte: u8 = 0
+    if this.scroll {
+        byte |= PS2_SCROLL
+    }
+    if this.num {
+        byte |= PS2_NUM
+    }
+    if this.caps {
+        byte |= PS2_CAPS
+    }
+    byte
+}
+
+pub fn Leds.usb_byte(this: Leds) -> u8 {
+    let byte: u8 = 0
+    if this.num {
+        byte |= USB_NUM
+    }
+    if this.caps {
+        byte |= USB_CAPS
+    }
+    if this.scroll {
+        byte |= USB_SCROLL
+    }
+    byte
+}
+
+

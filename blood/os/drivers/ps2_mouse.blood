@@ -1,0 +1,213 @@
+namespace os.drivers.ps2_mouse
+
+priv const PACKET_BYTES: u64 = 3
+
+priv const PACKET_ALWAYS_ONE: u8 = 0x08
+
+priv const PACKET_BUTTONS: u8 = 0x07
+
+priv const PACKET_X_OVERFLOW: u8 = 0x40
+
+priv const PACKET_Y_OVERFLOW: u8 = 0x80
+
+priv const DEVICE_IDENTIFY: u8 = 0xF2
+
+priv const DEVICE_RESET: u8 = 0xFF
+
+priv const DEVICE_SET_DEFAULTS: u8 = 0xF6
+
+priv const DEVICE_ENABLE: u8 = 0xF4
+
+priv const DEVICE_ACK: u8 = 0xFA
+
+priv const DEVICE_RESEND: u8 = 0xFE
+
+priv const DEVICE_SELF_TEST: u8 = 0xAA
+
+priv const PROBE_TIMEOUT_MS: u64 = 80
+
+priv const RESET_TIMEOUT_MS: u64 = 500
+
+pub const PRESENT: hw.AtomicBool = hw.AtomicBool { slot: 31 }
+
+pub const ENABLED: hw.AtomicBool = hw.AtomicBool { slot: 32 }
+
+pub const STARTED: hw.AtomicBool = hw.AtomicBool { slot: 33 }
+
+pub const STATE: hw.Lock<MouseState> = hw.Lock<MouseState> { slot: 34, key: std.hot.box_key<MouseState>() }
+
+pub struct MouseState {
+    pub packet: [u8; 3]
+    pub length: u64
+    pub buttons: u8
+    pub pending: os.drivers.input.MouseBatch
+}
+
+pub fn MouseState.new() -> MouseState {
+    MouseState {
+        packet: [0u8; 3],
+        length: 0,
+        buttons: 0,
+        pending: os.drivers.input.MouseBatch.new(),
+    }
+}
+
+pub fn MouseState.feed(mut this: MouseState, byte: u8) needs { hw.Hw } {
+    if this.length == 0 && byte & PACKET_ALWAYS_ONE == 0 {
+        return
+    }
+    this.packet[this.length] = byte
+    this.length += 1
+    if this.length == PACKET_BYTES {
+        this.length = 0
+        this.decode()
+    }
+}
+
+pub fn MouseState.decode(mut this: MouseState) needs { hw.Hw } {
+    let flags = this.packet[0]
+    this.buttons = flags & PACKET_BUTTONS
+    if !STARTED.swap(true) {
+        os.utils.bootlog.log("MOUSE: PS/2 aux first report received\n")
+    }
+    if flags & (PACKET_X_OVERFLOW | PACKET_Y_OVERFLOW) != 0 {
+        this.pending.reports += 1
+        this.pending.saturated += 1
+    } else {
+        let dx = this.packet[1].to_i8().to_i32()
+        let dy = -this.packet[2].to_i8().to_i32()
+        this.pending.push_motion(dx, dy, 0)
+    }
+    this.pending.buttons |= this.buttons
+}
+
+pub fn MouseState.take(mut this: MouseState) -> os.drivers.input.MouseBatch needs { hw.Hw } {
+    let batch = std.mem.replace(mut this.pending, os.drivers.input.MouseBatch.new())
+    batch.buttons = this.buttons
+    batch
+}
+
+pub fn MouseState.reset(mut this: MouseState) {
+    this.packet = [0u8; 3]
+    this.length = 0
+    this.buttons = 0
+    this.pending = os.drivers.input.MouseBatch.new()
+}
+
+
+pub fn probe() -> bool needs { hw.Hw } {
+    if !os.drivers.ps2.write_command(os.drivers.ps2.CMD_ENABLE_AUX) {
+        return false
+    }
+    let deadline = os.utils.timer.deadline_ms(PROBE_TIMEOUT_MS)
+    if !os.drivers.ps2.write_aux(DEVICE_IDENTIFY) {
+        return false
+    }
+    let acknowledged: bool = false
+    let resend: i32 = 0
+    loop {
+        let .Some(byte) = os.drivers.ps2.read_device_byte(deadline, true) else {
+            break
+        }
+        match byte {
+            DEVICE_ACK => { acknowledged = true }
+            DEVICE_RESEND if resend == 0 => {
+                resend += 1
+                if !os.drivers.ps2.write_aux(DEVICE_IDENTIFY) {
+                    return false
+                }
+            }
+            DEVICE_RESEND => break
+            id if acknowledged => {
+                os.utils.bootlog.log("MOUSE: PS/2 aux identify 0x${rs.hex((id).to_u64(), 2)}\n")
+                PRESENT.store(true)
+                return true
+            }
+            _ => {}
+        }
+    }
+    if acknowledged {
+        os.utils.bootlog.log("MOUSE: PS/2 aux identify incomplete\n")
+        PRESENT.store(true)
+        return true
+    }
+    os.utils.bootlog.log("MOUSE: PS/2 aux not present\n")
+    false
+}
+
+pub fn initialize() needs { hw.Hw } {
+    if !PRESENT.load() {
+        return
+    }
+    if !reset() {
+        os.utils.bootlog.log("MOUSE: PS/2 aux reset failed, using defaults\n")
+        let _ = command(DEVICE_SET_DEFAULTS)
+    }
+    if command(DEVICE_ENABLE) {
+        ENABLED.store(true)
+        os.utils.bootlog.log("MOUSE: PS/2 aux reporting enabled\n")
+    } else {
+        os.utils.bootlog.log("MOUSE: PS/2 aux enable failed\n")
+    }
+}
+
+priv fn reset() -> bool needs { hw.Hw } {
+    if !os.drivers.ps2.write_aux(DEVICE_RESET) {
+        return false
+    }
+    let deadline = os.utils.timer.deadline_ms(RESET_TIMEOUT_MS)
+    let acknowledged: bool = false
+    loop {
+        let .Some(byte) = os.drivers.ps2.read_device_byte(deadline, true) else {
+            return false
+        }
+        match byte {
+            DEVICE_ACK => { acknowledged = true }
+            DEVICE_SELF_TEST if acknowledged => return true
+            0x00 if acknowledged => return true
+            DEVICE_RESEND => return false
+            _ => {}
+        }
+    }
+}
+
+priv fn command(value: u8) -> bool needs { hw.Hw } {
+    if !os.drivers.ps2.write_aux(value) {
+        return false
+    }
+    let deadline = os.utils.timer.deadline_ms(PROBE_TIMEOUT_MS)
+    loop {
+        let .Some(byte) = os.drivers.ps2.read_device_byte(deadline, true) else {
+            return false
+        }
+        match byte {
+            DEVICE_ACK => return true
+            DEVICE_RESEND => return false
+            _ => {}
+        }
+    }
+}
+
+pub fn enabled() -> bool needs { hw.Hw } {
+    ENABLED.load()
+}
+
+pub fn poll() -> os.drivers.input.MouseBatch needs { hw.Hw } {
+    if !ENABLED.load() {
+        return os.drivers.input.MouseBatch.new()
+    }
+    hw.quiet({ => os.drivers.ps2.drain()
+        let (state_lease, state) = STATE.lock()
+        defer STATE.unlock(move state_lease, move state)
+        while os.drivers.ps2.take_mouse_byte() is .Some(byte) {
+            state.feed(byte)
+        }
+        state.take() })
+}
+
+pub fn flush() needs { hw.Hw } {
+    hw.quiet({ => os.drivers.ps2.drain()
+        os.drivers.ps2.flush_mouse()
+        STATE.with({ mut g => g.reset() }) })
+}
+

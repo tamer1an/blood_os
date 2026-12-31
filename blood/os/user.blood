@@ -1,0 +1,115 @@
+/// Runs single programs to their end: the self-test at boot and the `run` command.
+namespace os.user
+
+/// A program that yields this often without ending is stopped.
+priv const STEP_LIMIT: u64 = 100_000
+
+pub struct Execution {
+    pub exit: Option<u64>
+    pub fault: Option<os.user.fault.Fault>
+    pub output: Vec<os.services.console.Line>
+    pub interrupts_restored: bool
+}
+
+pub fn Execution.ok(this: Execution) -> bool {
+    this.exit == .Some(os.user.abi.EXIT_OK) && this.interrupts_restored
+}
+
+pub struct SmokeResult {
+    pub ok: bool
+    pub exit: u64
+    pub wrote: u64
+    pub read: u64
+    pub faults: u64
+    pub lines: u64
+    pub entry: u64
+    pub base: u64
+    pub pages: u64
+    pub bytes: u64
+    pub relocations: u64
+    pub interrupts_restored: bool
+    pub fault_recovered: bool
+}
+
+/// What a run starts from: no input, no output, no counts.
+priv fn reset() needs { hw.Hw } {
+    os.user.syscall.reset_counters()
+    os.services.console.reset()
+    os.services.input.reset()
+}
+
+priv fn execute(move process: os.user.process.Process) -> Execution needs { hw.Hw } {
+    let files = os.user.file.FileTable.new()
+    let before = hw.interrupts_enabled()
+    let output: Vec<os.services.console.Line> = Vec.new()
+    let exit: Option<u64> = .None
+    let fault: Option<os.user.fault.Fault> = .None
+    for _ in 0..STEP_LIMIT {
+        let os.user.process.Step { event, lines } = process.step(mut files)
+        output.append_move(lines)
+        match event {
+            .Yielded => continue
+            .Exited(code) => { exit = .Some(code) }
+            .Faulted(f) => { fault = .Some(f) }
+            _ => {}
+        }
+        break
+    }
+    output.append_move(os.services.console.flush_lines())
+    os.user.table.discard(process, files)
+    Execution { exit, fault, output, interrupts_restored: hw.interrupts_enabled() == before }
+}
+
+priv fn load(bytes: [u8], move fs: os.fs.context.FsContext) -> Result<os.user.process.Process, str> needs { hw.Hw } {
+    os.user.process.Process.build(bytes, fs, os.user.cap.CapSet.all_(), rs.empty_str()).map_err({ move e => e.as_str() })
+}
+
+/// Runs the program built to test every system call, then one that must die of its own fault.
+pub fn run_smoke_test() -> Result<SmokeResult, str> needs { hw.Hw } {
+    reset()
+    os.services.input.push_bytes(b"smoke\x0a")
+    let process = load(os.user.space.Embedded.Smoke.bytes(), os.fs.context.FsContext.default())?
+    let result = SmokeResult {
+        ok: false,
+        exit: 0,
+        wrote: 0,
+        read: 0,
+        faults: 0,
+        lines: 0,
+        entry: process.space.image.entry,
+        base: process.space.image.base,
+        pages: process.pages(),
+        bytes: process.space.image.bytes,
+        relocations: process.space.image.relocations,
+        interrupts_restored: false,
+        fault_recovered: false,
+    }
+    let run = execute(process)
+    result.exit = run.exit ?? 0
+    result.wrote = os.user.syscall.WRITE_BYTES.load()
+    result.read = os.user.syscall.READ_BYTES.load()
+    result.faults = os.user.syscall.FAULT_COUNT.load()
+    result.lines = run.output.len()
+    result.interrupts_restored = run.interrupts_restored
+    if run.fault is .Some(f) {
+        return .Err("${os.user.fault.name(f.kind)} at RIP 0x${rs.hex(f.rip, 0)}")
+    }
+    reset()
+    let probe = execute(load(os.user.space.Embedded.Fault.bytes(), os.fs.context.FsContext.default())?)
+    result.fault_recovered = probe.interrupts_restored && rs.some_and(probe.fault, { f => f.kind == os.user.fault.KIND_INVALID_OPCODE })
+    result.ok = run.ok() && result.wrote > 0 && result.read >= 6 && result.faults >= 6 && result.fault_recovered
+    .Ok(result)
+}
+
+/// Runs the program at `path` until it ends.
+pub fn run_program(vfs: os.fs.vfs.VfsManager, path: str) -> Result<Execution, str> needs { hw.Hw } {
+    let context = vfs.current_context()
+    let bytes = os.user.image.load(vfs, context, path).map_err({ move e => e.as_str() })?
+    reset()
+    .Ok(execute(load(bytes, context)?))
+}
+
+/// Makes `bytes` the root program of a new session; `os.user.sched.step` runs it.
+pub fn start_session(bytes: [u8]) -> Result<(), str> needs { hw.Hw } {
+    os.user.sched.start(bytes).map_err({ move e => e.as_str() })
+}

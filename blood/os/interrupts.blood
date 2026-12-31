@@ -1,0 +1,35 @@
+/// Brings up interrupt handling on the boot CPU.
+namespace os.interrupts
+
+pub fn init(acpi_rsdp: u64) -> Result<(), str> needs { hw.Hw } {
+    os.utils.serial.init()
+    if !os.interrupts.gdt.init_cpu(0) {
+        return .Err("no memory for the CPU tables")
+    }
+    os.utils.bootlog.log("GDT: kernel code/data segments loaded, TSS with RSP0 + 3 IST stacks active\n")
+    os.user.syscall.init_cpu()
+    os.utils.bootlog.log("SYSCALL: fast entry armed (STAR/LSTAR/SFMASK, EFER.SCE)\n")
+    let ready = os.interrupts.apic.prepare()
+    let preempt = ready && os.interrupts.preempt.install()
+    if !os.interrupts.idt.init() {
+        return .Err("no memory for the interrupt table")
+    }
+    os.utils.bootlog.log("INT: IDT loaded, vectors: ${rs.join(os.interrupts.dispatch.registered(), ", ")}\n")
+    if preempt {
+        os.utils.bootlog.log("INT: timer preemption armed, quantum ${os.user.config.SCHED_QUANTUM_TICKS} tick(s)\n")
+    }
+    os.interrupts.pic.init()
+    os.interrupts.ioapic.set_rsdp(acpi_rsdp)
+    if ready && os.interrupts.apic.start() {
+        hw.Hw.sti()
+        if os.interrupts.apic.verify() {
+            os.utils.timer.set_ticking(true)
+            os.utils.bootlog.log("INT: interrupts enabled (IF=1), APIC timer ticking\n")
+        } else {
+            os.utils.bootlog.log("INT: APIC timer programmed but no ticks observed, TSC clock keeps time\n")
+        }
+    } else {
+        os.utils.bootlog.log("INT: interrupts stay disabled, APIC timer unavailable\n")
+    }
+    .Ok(())
+}

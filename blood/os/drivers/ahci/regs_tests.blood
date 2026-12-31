@@ -1,0 +1,47 @@
+namespace os.drivers.ahci.regs
+
+test "flush cache fis carries only the command" {
+    let fis = build_command_fis(ATA_CMD_FLUSH_CACHE_EXT, 0xE0, 0, 0, true)
+    assert fis[0] == FIS_H2D_REGISTER
+    assert fis[1] == FIS_COMMAND_FLAG
+    assert fis[2] == ATA_CMD_FLUSH_CACHE_EXT
+    assert fis[3] == 0
+    assert fis[4..7] == [0u8, 0, 0]
+    assert fis[7] == 0xE0
+    assert fis[8..14] == [0u8, 0, 0, 0, 0, 0]
+}
+
+test "split address keeps the high dword" {
+    assert split_address(0x1_2345_6789) == (0x2345_6789, 1)
+    assert split_address(0xFFFF_FFFF) == (0xFFFF_FFFF, 0)
+    assert split_address(0x1_0000_0000) == (0, 1)
+}
+
+test "lba28 keeps high nibble in the device register" {
+    let fis = build_command_fis(ATA_CMD_READ_DMA, 0xE0u8 | 0x0A, 0x0ABC_DEF0, 1, false)
+    assert fis[2] == ATA_CMD_READ_DMA
+    assert fis[4] == 0xF0
+    assert fis[5] == 0xDE
+    assert fis[6] == 0xBC
+    assert fis[7] == 0xEA
+    assert fis[8] == 0
+    assert fis[9] == 0
+    assert fis[10] == 0
+    assert fis[12] == 1
+    assert fis[13] == 0
+}
+
+test "lba48 splits the whole address" {
+    let fis = build_command_fis(ATA_CMD_READ_DMA_EXT, 0xE0, 0x0012_3456_7890, 0x0102, true)
+    assert fis[2] == ATA_CMD_READ_DMA_EXT
+    assert fis[4] == 0x90
+    assert fis[5] == 0x78
+    assert fis[6] == 0x56
+    assert fis[7] == 0xE0
+    assert fis[8] == 0x34
+    assert fis[9] == 0x12
+    assert fis[10] == 0x00
+    assert fis[12] == 0x02
+    assert fis[13] == 0x01
+}
+

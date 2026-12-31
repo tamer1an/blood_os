@@ -1,0 +1,45 @@
+namespace os.user.audit
+
+priv const WINDOW_MS: u64 = 1000
+
+pub struct FaultLog {
+    pub last_ms: Option<u64>
+    pub suppressed: u64
+}
+
+pub fn FaultLog.new() -> FaultLog {
+    FaultLog { last_ms: .None, suppressed: 0 }
+}
+
+pub fn FaultLog.record(mut this: FaultLog, now_ms: u64) -> Option<u64> {
+    if this.last_ms is .Some(last) {
+        if now_ms.saturating_sub(last) < WINDOW_MS {
+            this.suppressed = this.suppressed.saturating_add(1)
+            return .None
+        }
+    }
+    this.last_ms = .Some(now_ms)
+    .Some(std.mem.take(mut this.suppressed))
+}
+
+
+pub const FAULTS: hw.Lock<FaultLog> = hw.Lock<FaultLog> { slot: 249, key: std.hot.box_key<FaultLog>() }
+
+pub fn fault(pointer: u64, len: u64, write: bool, reason: str) needs { hw.Hw } {
+    let now = os.utils.timer.uptime_ms()
+    let recorded = rs.flatten(FAULTS.try_with({ mut log => log.record(now) }))
+    let .Some(suppressed) = recorded else {
+        return
+    }
+    let access: str = if write {
+        "write"
+    } else {
+        "read"
+    }
+    if suppressed == 0 {
+        os.utils.bootlog.log("USER: EFAULT ${access} ptr 0x${rs.hex(pointer, 0)} len ${len} (${reason})\n")
+    } else {
+        os.utils.bootlog.log("USER: EFAULT ${access} ptr 0x${rs.hex(pointer, 0)} len ${len} (${reason}), ${suppressed} suppressed\n")
+    }
+}
+

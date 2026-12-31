@@ -1,0 +1,431 @@
+/// Open files of the running program, by descriptor.
+namespace os.user.file
+
+priv const FIRST_FD: u64 = 3
+
+/// What a directory entry costs on top of its name.
+priv const DIR_ENTRY_BYTES: u64 = 64
+
+@derive(Copy, Eq)
+pub enum Access {
+    Read
+    Write
+    ReadWrite
+}
+
+pub fn Access.readable(this: Access) -> bool {
+    this is .Read | .ReadWrite
+}
+
+pub fn Access.writable(this: Access) -> bool {
+    this is .Write | .ReadWrite
+}
+
+@derive(Copy, Eq)
+pub enum Kind {
+    Closed
+    File
+    Stream
+    Dir
+}
+
+/// `offset` counts bytes in a file and entries in a directory. `readers` holds at most the one
+/// handle of a file opened for reading, `streams` at most the one of a stream.
+pub struct Entry {
+    pub kind: Kind
+    pub access: Access
+    pub target: os.fs.context.FileTarget
+    pub readers: Vec<os.fs.vfs.OpenFile>
+    pub streams: Vec<os.fs.vfs.OpenStream>
+    pub listing: Vec<os.fs.entry.FsEntry>
+    pub data: Vec<u8>
+    pub offset: u64
+    pub dirty: bool
+}
+
+priv fn Entry.new(kind: Kind, access: Access, move target: os.fs.context.FileTarget, dirty: bool) -> Entry {
+    Entry { kind, access, target, readers: Vec.new(), streams: Vec.new(), listing: Vec.new(), data: Vec.new(), offset: 0, dirty }
+}
+
+priv fn no_target() -> os.fs.context.FileTarget {
+    os.fs.context.FileTarget.new(os.fs.context.MountKey { drive: 0, start_lba: 0, number: 0 }, 0, rs.empty_str())
+}
+
+/// Saves what the program wrote and gives up the handle.
+priv fn Entry.finish(move this: Entry) -> Result<(), u64> needs { hw.Hw } {
+    match this.kind {
+        .File if this.dirty && this.access.writable() => vfs()?.write_target(this.target, this.data).map_err({ move e => fs_errno(e) })
+        .Stream => this.streams[0].finish().map_err({ move e => fs_errno(e) })
+        _ => .Ok(())
+    }
+}
+
+pub struct FileTable {
+    pub entries: Vec<Entry>
+}
+
+pub fn FileTable.new() -> FileTable {
+    FileTable { entries: Vec.new() }
+}
+
+/// Position of an open descriptor.
+priv fn FileTable.at(this: FileTable, fd: u64) -> Result<u64, u64> {
+    if fd < FIRST_FD || fd - FIRST_FD >= this.entries.len() || this.entries[fd - FIRST_FD].kind == .Closed {
+        return .Err(os.user.abi.EBADF)
+    }
+    .Ok(fd - FIRST_FD)
+}
+
+priv fn FileTable.insert(mut this: FileTable, move entry: Entry) -> Result<u64, u64> {
+    if rs.position(this.entries, { e => e.kind == .Closed }) is .Some(i) {
+        this.entries[i] = entry
+        return .Ok(i + FIRST_FD)
+    }
+    if this.entries.len() >= os.user.config.FD_LIMIT {
+        return .Err(os.user.abi.EMFILE)
+    }
+    this.entries.push(entry)
+    .Ok(this.entries.len() - 1 + FIRST_FD)
+}
+
+/// Kernel memory the open files hold.
+pub fn FileTable.used(this: FileTable) -> u64 {
+    let total: u64 = 0
+    for e in this.entries {
+        total += e.data.len()
+        for item in e.listing {
+            total += DIR_ENTRY_BYTES + item.name.len()
+        }
+    }
+    total
+}
+
+/// Finishes every open file; errors have nobody left to go to.
+pub fn FileTable.flush(mut this: FileTable) needs { hw.Hw } {
+    let entries = std.mem.take(mut this.entries)
+    while !entries.is_empty() {
+        let e = rs.remove(mut entries, 0)
+        let _ = e.finish()
+    }
+}
+
+pub const TABLE: hw.Locks<FileTable> = hw.Locks<FileTable> { slot: 475, len: 32, key: std.hot.box_key<FileTable>() }
+
+pub const FS: hw.Locks<os.fs.context.FsContext> = hw.Locks<os.fs.context.FsContext> { slot: 507, len: 32, key: std.hot.box_key<os.fs.context.FsContext>() }
+
+/// The running program's folder.
+pub fn context() -> os.fs.context.FsContext needs { hw.Hw } {
+    FS.at(os.cpu_.current()).get()
+}
+
+pub fn set_context(move next: os.fs.context.FsContext) needs { hw.Hw } {
+    FS.at(os.cpu_.current()).set(next)
+}
+
+pub fn vfs() -> Result<os.fs.vfs.VfsManager, u64> needs { hw.Hw } {
+    os.fs.vfs.shared().ok_or(os.user.abi.ENODEV)
+}
+
+pub fn fs_errno(error: os.fs.error.FsError) -> u64 {
+    match error {
+        .NotFound | .DirNotFound => os.user.abi.ENOENT
+        .ReadOnly | .ReadOnlyFs => os.user.abi.EROFS
+        .Encrypted => os.user.abi.EACCES
+        .Exists => os.user.abi.EEXIST
+        .IsDir => os.user.abi.EISDIR
+        .NotDir => os.user.abi.ENOTDIR
+        .DirNotEmpty => os.user.abi.ENOTEMPTY
+        .Busy => os.user.abi.EBUSY
+        .NotFat | .SectorSize | .InvalidName | .UnsupportedFeature => os.user.abi.EINVAL
+        .NoDrive | .DriveOffline | .DriveNotFound | .NoMount | .NoBootVolume | .UnsupportedFs => os.user.abi.ENODEV
+        .NoSpace => os.user.abi.ENOSPC
+        .BufferTooSmall => os.user.abi.EFBIG
+        .BadSignature | .ReadError | .WriteError | .PartitionNotFound | .Corrupt | .Timeout => os.user.abi.EIO
+    }
+}
+
+priv fn with_table<R>(f: |mut FileTable| -> R from { f }) -> R needs { hw.Hw } {
+    TABLE.at(os.cpu_.current()).with(f)
+}
+
+pub fn open(path: str, flags: u64) -> Result<u64, u64> needs { hw.Hw } {
+    if flags & ~os.user.abi.O_VALID != 0 || path.is_empty() || path.len() > os.user.config.PATH_LIMIT {
+        return .Err(os.user.abi.EINVAL)
+    }
+    let access: Access = match os.user.abi.access_mode(flags) {
+        os.user.abi.O_RDONLY => .Read
+        os.user.abi.O_WRONLY => .Write
+        os.user.abi.O_RDWR => .ReadWrite
+        _ => return .Err(os.user.abi.EINVAL)
+    }
+    let create = flags & os.user.abi.O_CREAT != 0
+    let truncate = flags & os.user.abi.O_TRUNC != 0
+    let streaming = flags & os.user.abi.O_STREAM != 0
+    if (create || truncate || streaming) && !access.writable() {
+        return .Err(os.user.abi.EINVAL)
+    }
+    let used = with_table({ mut t => t.used() })
+    let entry = open_entry(path, access, create, truncate, streaming, used)?
+    let table = TABLE.at(os.cpu_.current())
+    let (lease, t) = table.lock()
+    let fd = t.insert(entry)
+    table.unlock(lease, t)
+    fd
+}
+
+priv fn open_entry(path: str, access: Access, create: bool, truncate: bool, streaming: bool, used: u64) -> Result<Entry, u64> needs { hw.Hw } {
+    let vfs = vfs()?
+    let context = context()
+    if streaming {
+        let target = vfs.create_target_in(context, path).map_err({ move e => fs_errno(e) })?
+        let stream = vfs.create_stream(target).map_err({ move e => fs_errno(e) })?
+        let entry = Entry.new(.Stream, access, target, true)
+        entry.streams.push(stream)
+        return .Ok(entry)
+    }
+    if access.readable() {
+        match vfs.list_dir_in(context, path) {
+            .Ok((_, listing)) => {
+                if access.writable() {
+                    return .Err(os.user.abi.EISDIR)
+                }
+                let cost: u64 = 0
+                for item in listing {
+                    cost += DIR_ENTRY_BYTES + item.name.len()
+                }
+                if listing.len() > os.user.config.DIR_ENTRY_LIMIT || used + cost > os.user.config.FILE_TABLE_LIMIT {
+                    return .Err(os.user.abi.EFBIG)
+                }
+                let entry = Entry.new(.Dir, access, no_target(), false)
+                entry.listing = listing
+                return .Ok(entry)
+            }
+            .Err(.NotFound) | .Err(.DirNotFound) => {}
+            .Err(error) => return .Err(fs_errno(error))
+        }
+    }
+    if access == .Read {
+        let (target, reader) = vfs.open_handle_in(context, path).map_err({ move e => fs_errno(e) })?
+        let entry = Entry.new(.File, access, target, false)
+        entry.readers.push(reader)
+        return .Ok(entry)
+    }
+    let limit: u64 = if truncate { 0 } else { std.num.min(os.user.config.FILE_SIZE_LIMIT, os.user.config.OPEN_BUFFER_BUDGET.saturating_sub(used)) }
+    let found: Result<(os.fs.context.FileTarget, Vec<u8>), os.fs.error.FsError> = if truncate {
+        match vfs.open_handle_in(context, path) {
+            .Ok((target, _)) => .Ok((target, Vec.new()))
+            .Err(e) => .Err(e)
+        }
+    } else {
+        vfs.read_file_in(context, path, limit)
+    }
+    match found {
+        .Ok((target, data)) => {
+            let entry = Entry.new(.File, access, target, truncate)
+            entry.data = data
+            .Ok(entry)
+        }
+        .Err(.NotFound) if create => {
+            let target = vfs.create_target_in(context, path).map_err({ move e => fs_errno(e) })?
+            .Ok(Entry.new(.File, access, target, true))
+        }
+        .Err(error) => .Err(fs_errno(error))
+    }
+}
+
+pub fn close(fd: u64) -> Result<(), u64> needs { hw.Hw } {
+    with_table({ mut t => take(mut t, fd) })?.finish()
+}
+
+priv fn take(mut t: FileTable, fd: u64) -> Result<Entry, u64> needs { hw.Hw } {
+    let i = t.at(fd)?
+    .Ok(std.mem.replace(mut t.entries[i], Entry.new(.Closed, .Read, no_target(), false)))
+}
+
+pub fn seek(fd: u64, offset: i64, whence: u64) -> Result<u64, u64> needs { hw.Hw } {
+    with_table({ mut t => seek_in(mut t, fd, offset, whence) })
+}
+
+priv fn seek_in(mut t: FileTable, fd: u64, offset: i64, whence: u64) -> Result<u64, u64> {
+    let i = t.at(fd)?
+    match t.entries[i].kind {
+        .Dir => return .Err(os.user.abi.EISDIR)
+        .File => {}
+        _ => return .Err(os.user.abi.EINVAL)
+    }
+    let length = if t.entries[i].access == .Read { t.entries[i].readers[0].size() } else { t.entries[i].data.len() }
+    let base: i64 = match whence {
+        0 => 0
+        1 => t.entries[i].offset.to_i64()
+        2 => length.to_i64()
+        _ => return .Err(os.user.abi.EINVAL)
+    }
+    let next = (try base.checked_add(offset)).ok().ok_or(os.user.abi.EINVAL)?
+    if next < 0 {
+        return .Err(os.user.abi.EINVAL)
+    }
+    t.entries[i].offset = next.to_u64()
+    .Ok(next.to_u64())
+}
+
+priv fn reader_at(t: FileTable, fd: u64) -> Result<u64, u64> {
+    let i = t.at(fd)?
+    if t.entries[i].access != .Read {
+        return .Err(os.user.abi.EBADF)
+    }
+    if t.entries[i].kind != .File {
+        return .Err(os.user.abi.EISDIR)
+    }
+    .Ok(i)
+}
+
+pub fn read_at(fd: u64, offset: u64, mut out: [u8]) -> Result<u64, u64> needs { hw.Hw } {
+    let vfs = vfs()?
+    with_table({ mut t => read_at_in(vfs, mut t, fd, offset, mut out) })
+}
+
+priv fn read_at_in(vfs: os.fs.vfs.VfsManager, mut t: FileTable, fd: u64, offset: u64, mut out: [u8]) -> Result<u64, u64> needs { hw.Hw } {
+    let i = reader_at(t, fd)?
+    vfs.read_handle_at(mut t.entries[i].readers[0], offset, mut out).map_err({ move e => fs_errno(e) })
+}
+
+pub fn read_size(fd: u64) -> Result<u64, u64> needs { hw.Hw } {
+    with_table({ mut t => size_in(t, fd) })
+}
+
+priv fn size_in(t: FileTable, fd: u64) -> Result<u64, u64> {
+    .Ok(t.entries[reader_at(t, fd)?].readers[0].size())
+}
+
+pub fn read(fd: u64, mut out: [u8]) -> Result<u64, u64> needs { hw.Hw } {
+    if out.is_empty() {
+        return .Ok(0)
+    }
+    with_table({ mut t => read_in(mut t, fd, mut out) })
+}
+
+priv fn read_in(mut t: FileTable, fd: u64, mut out: [u8]) -> Result<u64, u64> needs { hw.Hw } {
+    let i = t.at(fd)?
+    if !t.entries[i].access.readable() {
+        return .Err(os.user.abi.EBADF)
+    }
+    match t.entries[i].kind {
+        .Stream => return .Err(os.user.abi.EINVAL)
+        .Dir => return .Err(os.user.abi.EISDIR)
+        _ => {}
+    }
+    let offset = t.entries[i].offset
+    let count: u64 = if t.entries[i].access == .Read {
+        let limit = std.num.min(out.len(), os.user.config.IO_CHUNK)
+        vfs()?.read_handle_at(mut t.entries[i].readers[0], offset, mut out[..limit]).map_err({ move e => fs_errno(e) })?
+    } else {
+        os.user.file_buffer.read_buffered(t.entries[i].data, mut offset, mut out, os.user.config.IO_CHUNK)
+    }
+    t.entries[i].offset += count
+    .Ok(count)
+}
+
+pub fn readdir(fd: u64, mut out: [u8]) -> Result<u64, u64> needs { hw.Hw } {
+    with_table({ mut t => readdir_in(mut t, fd, mut out) })
+}
+
+priv fn readdir_in(mut t: FileTable, fd: u64, mut out: [u8]) -> Result<u64, u64> needs { hw.Hw } {
+    let i = t.at(fd)?
+    if t.entries[i].kind != .Dir {
+        return .Err(os.user.abi.ENOTDIR)
+    }
+    let index = t.entries[i].offset
+    if index >= t.entries[i].listing.len() {
+        return .Ok(0)
+    }
+    let item = t.entries[i].listing[index]
+    let total = os.user.abi.DIRENT_HEADER + item.name.len()
+    if out.len() < total {
+        return .Err(os.user.abi.EINVAL)
+    }
+    rs.fill(mut out[..os.user.abi.DIRENT_HEADER], 0u8)
+    rs.copy(mut out[..4], rs.to_le_bytes_u32(item.name.len().to_u32()))
+    out[4] = if item.is_dir { os.user.abi.DIRENT_DIR } else { os.user.abi.DIRENT_FILE }
+    rs.copy(mut out[8..16], rs.to_le_bytes_u64(item.size))
+    rs.copy(mut out[os.user.abi.DIRENT_HEADER..total], item.name)
+    t.entries[i].offset = index + 1
+    .Ok(total)
+}
+
+pub fn write(fd: u64, data: [u8]) -> Result<u64, u64> needs { hw.Hw } {
+    with_table({ mut t => write_in(mut t, fd, data) })
+}
+
+priv fn write_in(mut t: FileTable, fd: u64, data: [u8]) -> Result<u64, u64> needs { hw.Hw } {
+    let i = t.at(fd)?
+    if !t.entries[i].access.writable() {
+        return .Err(os.user.abi.EBADF)
+    }
+    if t.entries[i].kind == .Stream {
+        return t.entries[i].streams[0].write(data).map_err({ move e => fs_errno(e) })
+    }
+    let offset = t.entries[i].offset
+    let end = offset.saturating_add(data.len())
+    if end > os.user.config.FILE_SIZE_LIMIT {
+        return .Err(os.user.abi.EFBIG)
+    }
+    let length = t.entries[i].data.len()
+    if end > length {
+        if t.used() + (end - length) > os.user.config.FILE_TABLE_LIMIT {
+            return .Err(os.user.abi.ENOSPC)
+        }
+        rs.resize(mut t.entries[i].data, end, 0u8)
+    }
+    rs.copy(mut t.entries[i].data[offset..end], data)
+    t.entries[i].offset = end
+    t.entries[i].dirty = true
+    .Ok(data.len())
+}
+
+pub fn reserve(fd: u64, size: u64) -> Result<(), u64> needs { hw.Hw } {
+    with_table({ mut t => reserve_in(mut t, fd, size) })
+}
+
+priv fn reserve_in(mut t: FileTable, fd: u64, size: u64) -> Result<(), u64> needs { hw.Hw } {
+    let i = t.at(fd)?
+    if t.entries[i].kind != .Stream {
+        return .Err(if t.entries[i].access.writable() { os.user.abi.EINVAL } else { os.user.abi.EBADF })
+    }
+    t.entries[i].streams[0].reserve(size).map_err({ move e => fs_errno(e) })
+}
+
+test "one program's buffered writes stop at the table limit" {
+    provide { hw.Hw } {
+        let t = FileTable.new()
+        let block: Vec<u8> = Vec.filled(1024 * 1024, 7u8)
+        for i in 0..3 {
+            let fd = rs.unwrap_ok(t.insert(Entry.new(.File, .Write, no_target(), false)))
+            assert fd == 3 + i
+        }
+        assert write_in(mut t, 3, block).is_ok()
+        assert write_in(mut t, 4, block).is_ok()
+        assert rs.unwrap_err(write_in(mut t, 5, block)) == os.user.abi.ENOSPC
+        assert t.used() == os.user.config.FILE_TABLE_LIMIT
+    }
+}
+
+test "a closed descriptor is refused and its number used again" {
+    provide { hw.Hw } {
+        let t = FileTable.new()
+        assert rs.unwrap_ok(t.insert(Entry.new(.File, .Write, no_target(), false))) == 3
+        assert rs.unwrap_ok(t.insert(Entry.new(.File, .Write, no_target(), false))) == 4
+        assert take(mut t, 3).is_ok()
+        assert take(mut t, 3).is_err()
+        assert t.at(0).is_err() && t.at(5).is_err() && t.at(std.u64.MAX).is_err()
+        assert rs.unwrap_ok(t.insert(Entry.new(.File, .Write, no_target(), false))) == 3
+    }
+}
+
+test "seeking cannot leave the file at the front or overflow at the back" {
+    let t = FileTable.new()
+    let _ = t.insert(Entry.new(.File, .Write, no_target(), false))
+    assert seek_in(mut t, 3, -1, 0).is_err()
+    assert rs.unwrap_ok(seek_in(mut t, 3, std.i64.MAX, 0)) == std.i64.MAX.to_u64()
+    assert seek_in(mut t, 3, 1, 1).is_err()
+    assert seek_in(mut t, 3, 0, 3).is_err()
+}

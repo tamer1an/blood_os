@@ -1,0 +1,66 @@
+namespace os.drivers.ata_identify
+
+pub const IDENTIFY_WORDS: u64 = 256
+
+priv const MODEL_WORD: u64 = 27
+
+priv const MODEL_WORDS: u64 = 20
+
+priv const LBA28_WORD: u64 = 60
+
+priv const SUPPORTED_WORD: u64 = 83
+
+priv const ENABLED_WORD: u64 = 86
+
+priv const LBA48_WORD: u64 = 100
+
+priv const LBA48_FLAG: u16 = 1u16 << 10
+
+priv const FALLBACK_SECTORS: u32 = 2048
+
+@derive(Eq, Show)
+pub struct IdentifyInfo {
+    pub model: str
+    pub sectors: u32
+    pub lba48: bool
+}
+
+pub fn parse(words: [u16]) -> Option<IdentifyInfo> {
+    if words.len() < IDENTIFY_WORDS {
+        return .None
+    }
+    let lba48_sectors = words[LBA48_WORD].to_u64() | words[LBA48_WORD + 1].to_u64() << 16 | words[LBA48_WORD + 2].to_u64() << 32 | words[LBA48_WORD + 3].to_u64() << 48
+    let lba48 = words[SUPPORTED_WORD] & LBA48_FLAG != 0 && words[ENABLED_WORD] & LBA48_FLAG != 0 && lba48_sectors > 0
+    let lba28_sectors = words[LBA28_WORD].to_u32() | words[LBA28_WORD + 1].to_u32() << 16
+    let raw: u32 = if lba48 {
+        std.num.min(lba48_sectors, std.u32.MAX.to_u64()).to_u32()
+    } else {
+        lba28_sectors
+    }
+    .Some(IdentifyInfo {
+        model: model(words),
+        sectors: if raw == 0 {
+            FALLBACK_SECTORS
+        } else {
+            raw
+        },
+        lba48,
+    })
+}
+
+pub fn model(words: [u16]) -> str {
+    if words.len() < MODEL_WORD + MODEL_WORDS {
+        return rs.empty_str()
+    }
+    let bytes: [u8; 40] = [0u8; 40]
+    let v1 = words[MODEL_WORD..MODEL_WORD + MODEL_WORDS]
+    for index in 0..v1.len() {
+        let word = v1[index]
+        bytes[index * 2] = (word >> 8).to_u8()
+        bytes[index * 2 + 1] = word.to_u8()
+    }
+    let text = std.text.from_utf8_lossy(bytes)
+    let cleaned: str = rs.collect_str([ch for ch in rs.str_chars(text) if !rs.char_is_control(ch)])
+    cleaned.trim().clone()
+}
+

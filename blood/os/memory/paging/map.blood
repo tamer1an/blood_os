@@ -1,0 +1,620 @@
+namespace os.memory.paging.map
+
+priv const NO_PAGE: u64 = std.u64.MAX
+
+priv const REASON_MAP: u8 = 1
+
+priv const REASON_SPLIT: u8 = 2
+
+priv const REASON_TABLE: u8 = 3
+
+priv const REASON_CACHE: u8 = 4
+
+priv const REASON_UNMAP: u8 = 5
+
+priv const REASON_EXEC: u8 = 6
+
+pub struct Mapper {
+    pub pml4: os.memory.paging.table.PageTable
+    pub user_roots: [Option<os.memory.paging.table.PageTable>; 32]
+    pub identity_end: u64
+    pub extra_pages: u64
+    pub nx: bool
+    pub exec_regions: Vec<os.memory.frame.PhysicalMemoryRegion>
+    pub mmio_count: u64
+    pub changed_start: u64
+    pub changed_end: u64
+    pub changed_reason: u8
+}
+
+pub fn Mapper.build(
+    phys_top: u64,
+    exec_regions: [os.memory.frame.PhysicalMemoryRegion],
+    mmio_regions: [os.memory.frame.PhysicalMemoryRegion],
+    nx: bool,
+) -> Option<Mapper> needs { hw.Hw } {
+    let pml4 = os.memory.paging.table.PageTable.allocate()?
+    let mapper = Mapper {
+        pml4,
+        user_roots: [.None; 32],
+        identity_end: 0,
+        extra_pages: 0,
+        nx,
+        exec_regions: exec_regions.to_vec(),
+        mmio_count: mmio_regions.len(),
+        changed_start: NO_PAGE,
+        changed_end: 0,
+        changed_reason: 0,
+    }
+    mapper.identity_end = os.memory.paging.layout.align_up(std.num.max(phys_top, os.memory.paging.layout.IDENTITY_MIN_BYTES), os.memory.paging.layout.LARGE_PAGE_SIZE)
+    mapper.map_contiguous(mapper.identity_end, mmio_regions)?
+    .Some(mapper)
+}
+
+pub fn Mapper.pml4(this: Mapper) -> os.memory.paging.table.PageTable {
+    this.pml4
+}
+
+pub fn Mapper.identity_end(this: Mapper) -> u64 {
+    this.identity_end
+}
+
+pub fn Mapper.extra_pages(this: Mapper) -> u64 {
+    this.extra_pages
+}
+
+pub fn Mapper.nx(this: Mapper) -> bool {
+    this.nx
+}
+
+pub fn Mapper.exec_count(this: Mapper) -> u64 {
+    this.exec_regions.len()
+}
+
+pub fn Mapper.mmio_count(this: Mapper) -> u64 {
+    this.mmio_count
+}
+
+pub fn Mapper.map_kernel_page(mut this: Mapper, va: u64, frame: u64, writable: bool, executable: bool) -> bool needs { hw.Hw } {
+    Mapper.map_supervisor_page(this.pml4, va, frame, writable, executable, this.nx).is_some()
+}
+
+pub fn Mapper.build_user_root(mut this: Mapper, cpu_: u64, ranges: [os.memory.paging.KptiRange], kpti_data: u64) -> Option<os.memory.paging.table.PageTable> needs { hw.Hw } {
+    if cpu_ >= this.user_roots.len() {
+        return .None
+    }
+    let user = os.memory.paging.table.PageTable.allocate()?
+    for range in ranges {
+        if range.len == 0 {
+            continue
+        }
+        let end = os.memory.paging.layout.align_up((try range.start.checked_add(range.len)).ok()?, os.memory.paging.layout.PAGE_SIZE)
+        let page = os.memory.paging.layout.align_down(range.start, os.memory.paging.layout.PAGE_SIZE)
+        while page < end {
+            Mapper.map_supervisor_page(user, page, page, range.writable, range.executable, this.nx)?
+            let next = page.saturating_add(os.memory.paging.layout.PAGE_SIZE)
+            if next <= page {
+                break
+            }
+            page = next
+        }
+    }
+    Mapper.map_supervisor_page(user, os.memory.paging.layout.KPTI_DATA_VA, kpti_data, true, false, this.nx)?
+    for index in 1..os.cpu_.MAX_CPUS {
+        let va = os.memory.paging.layout.KPTI_DATA_VA + index * os.memory.paging.layout.PAGE_SIZE
+        let frame = kpti_data + index * os.memory.paging.layout.PAGE_SIZE
+        Mapper.map_supervisor_page(user, va, frame, true, false, this.nx)?
+    }
+    this.user_roots[cpu_] = .Some(user)
+    .Some(user)
+}
+
+pub fn Mapper.take_changed_range(mut this: Mapper) -> Option<(u64, u64, u8)> {
+    if this.changed_start >= this.changed_end {
+        return .None
+    }
+    let range: (u64, u64, u8) = (this.changed_start, this.changed_end, this.changed_reason)
+    this.changed_start = NO_PAGE
+    this.changed_end = 0
+    this.changed_reason = 0
+    .Some(range)
+}
+
+pub fn Mapper.note_change(mut this: Mapper, page: u64, reason: u8) {
+    let end = page.saturating_add(os.memory.paging.layout.LARGE_PAGE_SIZE)
+    if this.changed_start >= this.changed_end {
+        this.changed_start = page
+        this.changed_end = end
+    } else {
+        this.changed_start = std.num.min(this.changed_start, page)
+        this.changed_end = std.num.max(this.changed_end, end)
+    }
+    this.changed_reason = reason
+}
+
+pub fn Mapper.ensure_range(mut this: Mapper, addr: u64, len: u64) -> bool needs { hw.Hw } {
+    this.ensure(addr, len, os.memory.paging.layout.MemoryKind.Normal)
+}
+
+pub fn Mapper.ensure_device_range(mut this: Mapper, addr: u64, len: u64) -> bool needs { hw.Hw } {
+    this.ensure(addr, len, os.memory.paging.layout.MemoryKind.Device)
+}
+
+pub fn Mapper.ensure_write_combining_range(mut this: Mapper, addr: u64, len: u64) -> bool needs { hw.Hw } {
+    this.ensure(addr, len, os.memory.paging.layout.MemoryKind.WriteCombining)
+}
+
+pub fn Mapper.make_executable(mut this: Mapper, va: u64) -> bool needs { hw.Hw } {
+    let page = os.memory.paging.layout.align_down(va, os.memory.paging.layout.PAGE_SIZE)
+    let .Some(pdpt) = Mapper.present_child(this.pml4, os.memory.paging.layout.pml4_index(page)) else {
+        return false
+    }
+    let .Some(pd) = Mapper.present_child(pdpt, os.memory.paging.layout.pdpt_index(page)) else {
+        return false
+    }
+    let index = os.memory.paging.layout.pd_index(page)
+    let entry = pd.entry(index)
+    if entry & os.memory.paging.layout.PRESENT == 0 {
+        return false
+    }
+    if entry & os.memory.paging.layout.LARGE != 0 && entry & os.memory.paging.layout.NX == 0 {
+        return true
+    }
+    let pt: os.memory.paging.table.PageTable = if entry & os.memory.paging.layout.LARGE == 0 {
+        os.memory.paging.table.PageTable.from_phys(entry & os.memory.paging.layout.ADDR_MASK)
+    } else {
+        let .Some(pt) = os.memory.paging.table.PageTable.allocate() else {
+            return false
+        }
+        let base = entry & os.memory.paging.layout.ADDR_MASK
+        let shared = entry & ~(os.memory.paging.layout.ADDR_MASK | os.memory.paging.layout.LARGE | os.memory.paging.layout.NX)
+        // Only the requested page becomes executable; its 511 neighbours stay as they were.
+        for sub in 0..os.memory.paging.layout.PAGE_ENTRIES {
+            pt.set_entry(sub, base + sub * os.memory.paging.layout.PAGE_SIZE | shared | entry & os.memory.paging.layout.NX)
+        }
+        pd.set_entry(index, pt.phys() | shared)
+        pt
+    }
+    let target = os.memory.paging.layout.pt_index(page)
+    let value = pt.entry(target)
+    if value & os.memory.paging.layout.PRESENT == 0 {
+        return false
+    }
+    if value & os.memory.paging.layout.NX == 0 && entry & os.memory.paging.layout.NX == 0 {
+        return true
+    }
+    pt.set_entry(target, value & ~os.memory.paging.layout.NX)
+    this.note_change(os.memory.paging.layout.align_down(page, os.memory.paging.layout.LARGE_PAGE_SIZE), REASON_EXEC)
+    true
+}
+
+/// Applies `range`'s rights page by page, splitting large pages on the way.
+pub fn Mapper.protect(mut this: Mapper, range: os.memory.paging.KptiRange) -> bool needs { hw.Hw } {
+    let page = os.memory.paging.layout.align_down(range.start, os.memory.paging.layout.PAGE_SIZE)
+    let end = os.memory.paging.layout.align_up(range.start.saturating_add(range.len), os.memory.paging.layout.PAGE_SIZE)
+    while page < end {
+        let .Some(pdpt) = Mapper.present_child(this.pml4, os.memory.paging.layout.pml4_index(page)) else {
+            return false
+        }
+        let .Some(pd) = Mapper.present_child(pdpt, os.memory.paging.layout.pdpt_index(page)) else {
+            return false
+        }
+        let index = os.memory.paging.layout.pd_index(page)
+        if pd.entry(index) & os.memory.paging.layout.LARGE != 0
+            && !this.split_large_page(pd, index, os.memory.paging.layout.align_down(page, os.memory.paging.layout.LARGE_PAGE_SIZE), os.memory.paging.layout.MemoryKind.Normal) {
+            return false
+        }
+        let .Some(pt) = Mapper.present_child(pd, index) else {
+            return false
+        }
+        let value = page | os.memory.paging.layout.PRESENT
+        if range.writable {
+            value |= os.memory.paging.layout.WRITABLE
+        }
+        if this.nx && !range.executable {
+            value |= os.memory.paging.layout.NX
+        }
+        pt.set_entry(os.memory.paging.layout.pt_index(page), value)
+        this.note_change(page, REASON_EXEC)
+        page += os.memory.paging.layout.PAGE_SIZE
+    }
+    true
+}
+
+pub fn Mapper.set_user_entry(mut this: Mapper, cpu_: u64, entry: u64) -> u64 needs { hw.Hw } {
+    let .Some(user) = rs.flatten(rs.at(this.user_roots, cpu_)) else {
+        return 0
+    }
+    let index = os.memory.paging.layout.pml4_index(os.memory.paging.layout.USER_VA_BASE)
+    let previous = user.entry(index)
+    if previous != entry {
+        user.set_entry(index, entry)
+    }
+    previous
+}
+
+pub fn Mapper.set_kernel_user_entry(mut this: Mapper, entry: u64) -> u64 needs { hw.Hw } {
+    let index = os.memory.paging.layout.pml4_index(os.memory.paging.layout.USER_VA_BASE)
+    let previous = this.pml4.entry(index)
+    if previous != entry {
+        this.pml4.set_entry(index, entry)
+    }
+    previous
+}
+
+pub fn Mapper.user_pdpt(pdpt: u64) -> Option<os.memory.paging.table.PageTable> {
+    if pdpt == 0 {
+        .None
+    } else {
+        .Some(os.memory.paging.table.PageTable.from_phys(pdpt))
+    }
+}
+
+pub fn Mapper.map_user_page(mut this: Mapper, pdpt: u64, va: u64, frame: u64, writable: bool, executable: bool) -> bool needs { hw.Hw } {
+    let page = os.memory.paging.layout.align_down(va, os.memory.paging.layout.PAGE_SIZE)
+    let .Some(pdpt) = Mapper.user_pdpt(pdpt) else {
+        return false
+    }
+    let .Some(pd) = Mapper.ensure_user_child(pdpt, os.memory.paging.layout.pdpt_index(page)) else {
+        return false
+    }
+    let .Some(pt) = Mapper.ensure_user_child(pd, os.memory.paging.layout.pd_index(page)) else {
+        return false
+    }
+    let index = os.memory.paging.layout.pt_index(page)
+    let .Some(value) = os.memory.paging.layout.user_page_entry(pt.entry(index), frame, writable, executable, this.nx) else {
+        return false
+    }
+    pt.set_entry(index, value)
+    this.note_change(page, REASON_MAP)
+    true
+}
+
+pub fn Mapper.translate_user(this: Mapper, pdpt: u64, va: u64, write: bool) -> Option<u64> needs { hw.Hw } {
+    let pdpt = Mapper.user_pdpt(pdpt)?
+    let pdpt_entry = pdpt.entry(os.memory.paging.layout.pdpt_index(va))
+    let pd = os.memory.paging.table.PageTable.from_phys(os.memory.paging.layout.user_table_physical(pdpt_entry, this.identity_end)?)
+    let pd_entry = pd.entry(os.memory.paging.layout.pd_index(va))
+    if pd_entry & os.memory.paging.layout.LARGE != 0 {
+        return os.memory.paging.layout.user_large_page_physical(pd_entry, va, write, this.identity_end)
+    }
+    let pt = os.memory.paging.table.PageTable.from_phys(os.memory.paging.layout.user_table_physical(pd_entry, this.identity_end)?)
+    os.memory.paging.layout.user_page_physical(pt.entry(os.memory.paging.layout.pt_index(va)), va, write, this.identity_end)
+}
+
+pub fn Mapper.map_user_large_page(mut this: Mapper, pdpt: u64, va: u64, block: u64, writable: bool, executable: bool) -> bool needs { hw.Hw } {
+    let page = os.memory.paging.layout.align_down(va, os.memory.paging.layout.LARGE_PAGE_SIZE)
+    let .Some(pdpt) = Mapper.user_pdpt(pdpt) else {
+        return false
+    }
+    let .Some(pd) = Mapper.ensure_user_child(pdpt, os.memory.paging.layout.pdpt_index(page)) else {
+        return false
+    }
+    let index = os.memory.paging.layout.pd_index(page)
+    let .Some(value) = os.memory.paging.layout.user_large_page_entry(pd.entry(index), block, writable, executable, this.nx) else {
+        return false
+    }
+    pd.set_entry(index, value)
+    this.note_change(page, REASON_MAP)
+    true
+}
+
+pub fn Mapper.unmap_user_large_page(mut this: Mapper, pdpt: u64, va: u64) -> Option<u64> needs { hw.Hw } {
+    let page = os.memory.paging.layout.align_down(va, os.memory.paging.layout.LARGE_PAGE_SIZE)
+    let pdpt = Mapper.user_pdpt(pdpt)?
+    let pdpt_entry = pdpt.entry(os.memory.paging.layout.pdpt_index(page))
+    if pdpt_entry & os.memory.paging.layout.PRESENT == 0 || pdpt_entry & os.memory.paging.layout.LARGE != 0 {
+        return .None
+    }
+    let pd = os.memory.paging.table.PageTable.from_phys(pdpt_entry & os.memory.paging.layout.ADDR_MASK)
+    let index = os.memory.paging.layout.pd_index(page)
+    let entry = pd.entry(index)
+    if entry & os.memory.paging.layout.PRESENT == 0 || entry & os.memory.paging.layout.LARGE == 0 {
+        return .None
+    }
+    pd.set_entry(index, 0)
+    this.note_change(page, REASON_UNMAP)
+    Mapper.trim_empty_pd(pdpt, page)
+    .Some(entry & os.memory.paging.layout.LARGE_ADDR_MASK)
+}
+
+pub fn Mapper.unmap_user_page(mut this: Mapper, pdpt: u64, va: u64) -> Option<u64> needs { hw.Hw } {
+    let page = os.memory.paging.layout.align_down(va, os.memory.paging.layout.PAGE_SIZE)
+    let pdpt = Mapper.user_pdpt(pdpt)?
+    let pdpt_entry = pdpt.entry(os.memory.paging.layout.pdpt_index(page))
+    if pdpt_entry & os.memory.paging.layout.PRESENT == 0 || pdpt_entry & os.memory.paging.layout.LARGE != 0 {
+        return .None
+    }
+    let pd = os.memory.paging.table.PageTable.from_phys(pdpt_entry & os.memory.paging.layout.ADDR_MASK)
+    let pd_entry = pd.entry(os.memory.paging.layout.pd_index(page))
+    if pd_entry & os.memory.paging.layout.PRESENT == 0 || pd_entry & os.memory.paging.layout.LARGE != 0 {
+        return .None
+    }
+    let pt = os.memory.paging.table.PageTable.from_phys(pd_entry & os.memory.paging.layout.ADDR_MASK)
+    let index = os.memory.paging.layout.pt_index(page)
+    let page_entry = pt.entry(index)
+    if page_entry & os.memory.paging.layout.PRESENT == 0 {
+        return .None
+    }
+    pt.set_entry(index, 0)
+    this.note_change(page, REASON_UNMAP)
+    this.trim_user_tables(pdpt, page)
+    .Some(page_entry & os.memory.paging.layout.ADDR_MASK)
+}
+
+pub fn Mapper.trim_user_tables(mut this: Mapper, pdpt: os.memory.paging.table.PageTable, page: u64) needs { hw.Hw } {
+    let pdpt_entry = pdpt.entry(os.memory.paging.layout.pdpt_index(page))
+    if pdpt_entry & os.memory.paging.layout.PRESENT == 0 || pdpt_entry & os.memory.paging.layout.LARGE != 0 {
+        return
+    }
+    let pd = os.memory.paging.table.PageTable.from_phys(pdpt_entry & os.memory.paging.layout.ADDR_MASK)
+    let pd_entry = pd.entry(os.memory.paging.layout.pd_index(page))
+    if pd_entry & os.memory.paging.layout.PRESENT == 0 || pd_entry & os.memory.paging.layout.LARGE != 0 {
+        return
+    }
+    let pt = os.memory.paging.table.PageTable.from_phys(pd_entry & os.memory.paging.layout.ADDR_MASK)
+    if !Mapper.table_empty(pt) {
+        return
+    }
+    pd.set_entry(os.memory.paging.layout.pd_index(page), 0)
+    Mapper.release_table(pt)
+    Mapper.trim_empty_pd(pdpt, page)
+}
+
+pub fn Mapper.trim_empty_pd(pdpt: os.memory.paging.table.PageTable, page: u64) needs { hw.Hw } {
+    let pdpt_entry = pdpt.entry(os.memory.paging.layout.pdpt_index(page))
+    if pdpt_entry & os.memory.paging.layout.PRESENT == 0 || pdpt_entry & os.memory.paging.layout.LARGE != 0 {
+        return
+    }
+    let pd = os.memory.paging.table.PageTable.from_phys(pdpt_entry & os.memory.paging.layout.ADDR_MASK)
+    if !Mapper.table_empty(pd) {
+        return
+    }
+    pdpt.set_entry(os.memory.paging.layout.pdpt_index(page), 0)
+    Mapper.release_table(pd)
+}
+
+pub fn Mapper.table_empty(table: os.memory.paging.table.PageTable) -> bool needs { hw.Hw } {
+    rs.all([x1 for x1 in 0..os.memory.paging.layout.PAGE_ENTRIES], { index => table.entry(index) & os.memory.paging.layout.PRESENT == 0 })
+}
+
+pub fn Mapper.release_table(table: os.memory.paging.table.PageTable) needs { hw.Hw } {
+    let _ = os.memory.FRAME_ALLOCATOR.with({ mut g => g.deallocate_frame(table.phys()) })
+}
+
+pub fn Mapper.ensure(mut this: Mapper, addr: u64, len: u64, kind: os.memory.paging.layout.MemoryKind) -> bool needs { hw.Hw } {
+    if len == 0 {
+        return true
+    }
+    let .Some(end) = (try addr.checked_add(len)).ok() else {
+        return false
+    }
+    let page = os.memory.paging.layout.align_down(addr, os.memory.paging.layout.LARGE_PAGE_SIZE)
+    while page < end {
+        if !this.ensure_page(page, kind) {
+            return false
+        }
+        let next = page.saturating_add(os.memory.paging.layout.LARGE_PAGE_SIZE)
+        if next <= page {
+            break
+        }
+        page = next
+    }
+    true
+}
+
+pub fn Mapper.map_contiguous(mut this: Mapper, top: u64, mmio_regions: [os.memory.frame.PhysicalMemoryRegion]) -> Option<()> needs { hw.Hw } {
+    let pml4_base: u64 = 0u64
+    while pml4_base < top {
+        let pdpt = Mapper.ensure_child(this.pml4, os.memory.paging.layout.pml4_index(pml4_base))?
+        let pdpt_end = std.num.min(pml4_base.saturating_add(os.memory.paging.layout.PML4_SPAN), top)
+        let pdpt_base = pml4_base
+        while pdpt_base < pdpt_end {
+            let pd = Mapper.ensure_child(pdpt, os.memory.paging.layout.pdpt_index(pdpt_base))?
+            let pd_end = std.num.min(pdpt_base.saturating_add(os.memory.paging.layout.PDPT_SPAN), top)
+            let page = pdpt_base
+            while page < pd_end {
+                let index = os.memory.paging.layout.pd_index(page)
+                if !pd.is_present(index) {
+                    let kind: os.memory.paging.layout.MemoryKind = if overlaps(mmio_regions, page, os.memory.paging.layout.LARGE_PAGE_SIZE) {
+                        os.memory.paging.layout.MemoryKind.Device
+                    } else {
+                        os.memory.paging.layout.MemoryKind.Normal
+                    }
+                    pd.set_entry(index, page | this.page_flags(page, kind) | os.memory.paging.layout.LARGE)
+                    this.note_change(page, REASON_MAP)
+                }
+                let next = page.saturating_add(os.memory.paging.layout.LARGE_PAGE_SIZE)
+                if next <= page {
+                    break
+                }
+                page = next
+            }
+            let next = pdpt_base.saturating_add(os.memory.paging.layout.PDPT_SPAN)
+            if next <= pdpt_base {
+                break
+            }
+            pdpt_base = next
+        }
+        let next = pml4_base.saturating_add(os.memory.paging.layout.PML4_SPAN)
+        if next <= pml4_base {
+            break
+        }
+        pml4_base = next
+    }
+    .Some(())
+}
+
+pub fn Mapper.ensure_page(mut this: Mapper, page: u64, kind: os.memory.paging.layout.MemoryKind) -> bool needs { hw.Hw } {
+    let .Some(pdpt) = Mapper.ensure_child(this.pml4, os.memory.paging.layout.pml4_index(page)) else {
+        return false
+    }
+    let .Some(pd) = Mapper.ensure_child(pdpt, os.memory.paging.layout.pdpt_index(page)) else {
+        return false
+    }
+    let index = os.memory.paging.layout.pd_index(page)
+    let entry = pd.entry(index)
+    if entry & os.memory.paging.layout.PRESENT == 0 {
+        pd.set_entry(index, page | this.page_flags(page, kind) | os.memory.paging.layout.LARGE)
+        this.extra_pages += 1
+        this.note_change(page, REASON_MAP)
+        return true
+    }
+    if !kind.is_io() {
+        return true
+    }
+    if entry & os.memory.paging.layout.LARGE != 0 {
+        if os.memory.paging.layout.entry_matches(entry, kind) {
+            return true
+        }
+        if kind == os.memory.paging.layout.MemoryKind.WriteCombining && os.memory.paging.layout.entry_is_device(entry) {
+            pd.set_entry(index, page | this.page_flags(page, kind) | os.memory.paging.layout.LARGE)
+            this.note_change(page, REASON_CACHE)
+            return true
+        }
+        this.split_large_page(pd, index, page, kind)
+    } else {
+        this.mark_page_table(pd, index, page, kind)
+    }
+}
+
+pub fn Mapper.split_large_page(
+    mut this: Mapper,
+    pd: os.memory.paging.table.PageTable,
+    index: u64,
+    page: u64,
+    kind: os.memory.paging.layout.MemoryKind,
+) -> bool needs { hw.Hw } {
+    let .Some(pt) = os.memory.paging.table.PageTable.allocate() else {
+        return false
+    }
+    for sub in 0..os.memory.paging.layout.PAGE_ENTRIES {
+        let addr = page + sub * os.memory.paging.layout.PAGE_SIZE
+        pt.set_entry(sub, addr | this.page_flags(addr, kind))
+    }
+    pd.set_entry(index, pt.phys() | os.memory.paging.layout.PRESENT | os.memory.paging.layout.WRITABLE)
+    this.note_change(page, REASON_SPLIT)
+    true
+}
+
+pub fn Mapper.mark_page_table(
+    mut this: Mapper,
+    pd: os.memory.paging.table.PageTable,
+    index: u64,
+    page: u64,
+    kind: os.memory.paging.layout.MemoryKind,
+) -> bool needs { hw.Hw } {
+    let .Some(pt) = pd.child(index) else {
+        return false
+    }
+    let changed: bool = false
+    for sub in 0..os.memory.paging.layout.PAGE_ENTRIES {
+        let addr = page + sub * os.memory.paging.layout.PAGE_SIZE
+        let value = addr | this.page_flags(addr, kind)
+        if pt.entry(sub) != value {
+            pt.set_entry(sub, value)
+            changed = true
+        }
+    }
+    if changed {
+        this.note_change(page, REASON_TABLE)
+    }
+    true
+}
+
+pub fn Mapper.page_flags(this: Mapper, addr: u64, kind: os.memory.paging.layout.MemoryKind) -> u64 {
+    let value = os.memory.paging.layout.PRESENT | os.memory.paging.layout.WRITABLE | kind.cache_flags()
+    if this.nx && (kind.is_io() || !this.executable(addr)) {
+        value |= os.memory.paging.layout.NX
+    }
+    value
+}
+
+pub fn Mapper.executable(this: Mapper, addr: u64) -> bool {
+    let page_end = addr.saturating_add(os.memory.paging.layout.LARGE_PAGE_SIZE)
+    rs.any(this.exec_regions, { region_ =>
+        let region_end = region_.start.saturating_add(region_.pages.saturating_mul(os.memory.paging.layout.PAGE_SIZE))
+        addr < region_end && region_.start < page_end
+    })
+}
+
+pub fn Mapper.ensure_child(parent: os.memory.paging.table.PageTable, index: u64) -> Option<os.memory.paging.table.PageTable> needs { hw.Hw } {
+    match parent.child(index) {
+        .Some(table) => .Some(table)
+        .None => {
+            let table = os.memory.paging.table.PageTable.allocate()?
+            parent.link(index, table)
+            .Some(table)
+        }
+    }
+}
+
+pub fn Mapper.ensure_user_child(parent: os.memory.paging.table.PageTable, index: u64) -> Option<os.memory.paging.table.PageTable> needs { hw.Hw } {
+    let entry = parent.entry(index)
+    if entry & os.memory.paging.layout.PRESENT == 0 {
+        let table = os.memory.paging.table.PageTable.allocate()?
+        parent.link_user(index, table)
+        return .Some(table)
+    }
+    if entry & os.memory.paging.layout.LARGE != 0 {
+        return .None
+    }
+    if entry & os.memory.paging.layout.USER == 0 {
+        parent.set_entry(index, entry | os.memory.paging.layout.USER)
+    }
+    .Some(os.memory.paging.table.PageTable.from_phys(entry & os.memory.paging.layout.ADDR_MASK))
+}
+
+pub fn Mapper.present_child(parent: os.memory.paging.table.PageTable, index: u64) -> Option<os.memory.paging.table.PageTable> needs { hw.Hw } {
+    let entry = parent.entry(index)
+    if entry & os.memory.paging.layout.PRESENT == 0 || entry & os.memory.paging.layout.LARGE != 0 {
+        return .None
+    }
+    .Some(os.memory.paging.table.PageTable.from_phys(entry & os.memory.paging.layout.ADDR_MASK))
+}
+
+pub fn Mapper.ensure_table_child(parent: os.memory.paging.table.PageTable, index: u64) -> Option<os.memory.paging.table.PageTable> needs { hw.Hw } {
+    let entry = parent.entry(index)
+    if entry & os.memory.paging.layout.PRESENT == 0 {
+        let table = os.memory.paging.table.PageTable.allocate()?
+        parent.link(index, table)
+        return .Some(table)
+    }
+    if entry & os.memory.paging.layout.LARGE != 0 {
+        return .None
+    }
+    .Some(os.memory.paging.table.PageTable.from_phys(entry & os.memory.paging.layout.ADDR_MASK))
+}
+
+pub fn Mapper.map_supervisor_page(
+    root: os.memory.paging.table.PageTable,
+    va: u64,
+    frame: u64,
+    writable: bool,
+    executable: bool,
+    nx: bool,
+) -> Option<()> needs { hw.Hw } {
+    let page = os.memory.paging.layout.align_down(va, os.memory.paging.layout.PAGE_SIZE)
+    let pdpt = Mapper.ensure_table_child(root, os.memory.paging.layout.pml4_index(page))?
+    let pd = Mapper.ensure_table_child(pdpt, os.memory.paging.layout.pdpt_index(page))?
+    let pt = Mapper.ensure_table_child(pd, os.memory.paging.layout.pd_index(page))?
+    let value = frame & os.memory.paging.layout.ADDR_MASK | os.memory.paging.layout.PRESENT
+    if writable {
+        value |= os.memory.paging.layout.WRITABLE
+    }
+    if nx && !executable {
+        value |= os.memory.paging.layout.NX
+    }
+    pt.set_entry(os.memory.paging.layout.pt_index(page), value)
+    .Some(())
+}
+
+
+priv fn overlaps(regions: [os.memory.frame.PhysicalMemoryRegion], addr: u64, len: u64) -> bool {
+    let end = addr.saturating_add(len)
+    rs.any(regions, { region_ =>
+        let region_end = region_.start.saturating_add(region_.pages.saturating_mul(os.memory.paging.layout.PAGE_SIZE))
+        region_.start < end && addr < region_end
+    })
+}
+

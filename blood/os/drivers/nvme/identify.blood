@@ -1,0 +1,38 @@
+namespace os.drivers.nvme.identify
+
+priv const MODEL_OFFSET: u64 = 24
+
+priv const MODEL_BYTES: u64 = 40
+
+priv const MDTS_OFFSET: u64 = 77
+
+priv const MDTS_MAX_SHIFT: u8 = 20
+
+pub struct ControllerInfo {
+    pub model: str
+    pub max_sectors: Option<u32>
+}
+
+pub fn controller(data: [u8]) -> ControllerInfo {
+    let mdts: u8 = rs.at(data, MDTS_OFFSET).unwrap_or(0)
+    ControllerInfo {
+        model: os.drivers.nvme.regs.parse_ascii_field(data, MODEL_OFFSET, MODEL_BYTES),
+        max_sectors: transfer_limit(mdts),
+    }
+}
+
+pub fn namespace_sectors(data: [u8]) -> u64 {
+    let raw: [u8; 8] = [0u8; 8]
+    let available = std.num.min(data.len(), raw.len())
+    rs.copy(mut raw[..available], data[..available])
+    rs.u64_le(raw)
+}
+
+priv fn transfer_limit(mdts: u8) -> Option<u32> {
+    if mdts == 0 {
+        return .None
+    }
+    let pages = 1u32 << std.num.min(mdts, MDTS_MAX_SHIFT).to_u32()
+    .Some(pages * (os.drivers.nvme.dma.PAGE_BYTES / os.drivers.block.SECTOR_SIZE).to_u32())
+}
+

@@ -1,0 +1,39 @@
+/// Limits on what a user program may ask for.
+namespace os.user.config
+
+pub const PROGRAM_PATH: str = "SMOKE.ELF"
+
+pub const APPS_DIR: str = "APPS"
+
+pub const PROGRAM_SIZE_LIMIT: u64 = 2 * 1024 * 1024
+
+pub const PROGRAM_PAGE_LIMIT: u64 = 8192
+
+pub const OPEN_BUFFER_BUDGET: u64 = 512 * 1024
+
+/// Kernel memory one program's open files and directory listings may hold together.
+pub const FILE_TABLE_LIMIT: u64 = 2 * 1024 * 1024
+
+pub const HEAP_MAX_BYTES: u64 = 32u64 * 1024 * 1024 * 1024
+
+pub const MMAP_MAX_BYTES: u64 = 256u64 * 1024 * 1024 * 1024
+
+pub const MMAP_LARGE_MIN: u64 = 2 * 1024 * 1024
+
+pub const MMAP_REGION_LIMIT: u64 = 64
+
+pub const PROCESS_LIMIT: u64 = 16
+
+pub const SCHED_QUANTUM_TICKS: u64 = 2
+
+pub const FD_LIMIT: u64 = 16
+
+pub const PATH_LIMIT: u64 = 1024
+
+pub const FILE_SIZE_LIMIT: u64 = 1024 * 1024
+
+pub const IO_CHUNK: u64 = 16 * 1024
+
+pub const DIR_ENTRY_LIMIT: u64 = 4096
+
+pub const DIRENT_MAX: u64 = 1024

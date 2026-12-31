@@ -1,0 +1,100 @@
+namespace os.terminal.storage_view
+
+pub fn drive_line(id: u8, model: str, size_mb: u32, active: bool) -> (str, common.style.Style) needs { hw.Hw } {
+    let line = "  ["
+    line.push_scalar(('A' + id % 26).to_u32())
+    line.push("] ")
+    line.push(model)
+    line.push(" (")
+    line.push(os.utils.math.format_size(size_mb.to_u64() * 1024 * 1024))
+    line.push_scalar(')')
+    if active {
+        line.push(os.utils.i18n.tr(common.i18n.Msg.ActiveMark))
+    }
+    (line, if active {
+        common.style.Style.Success
+    } else {
+        common.style.Style.Muted
+    })
+}
+
+pub fn partition_lines(parts: [os.fs.partition.PartitionInfo], labels: [Option<str>], mounted: Option<u32>) -> Vec<(str, common.style.Style)> needs { hw.Hw } {
+    [{
+            let label: Option<str> = rs.at(labels, (i1)).and_then({ move label => label.clone() })
+            partition_line(parts[i1], mounted == .Some(parts[i1].number), label)
+        } for i1 in 0..parts.len()]
+}
+
+pub fn partition_line(part: os.fs.partition.PartitionInfo, mounted: bool, label: Option<str>) -> (str, common.style.Style) needs { hw.Hw } {
+    let line = "      "
+    if part.number == 0 {
+        line.push(os.utils.i18n.tr(common.i18n.Msg.PartWholeDisk))
+    } else {
+        line.push_scalar('#')
+        let num_buf: [u8; 10] = [0u8; 10]
+        line.push(common.format.format_u32(part.number))
+    }
+    line.push("  ")
+    line.push(kind_label(part.kind))
+    line.push("  ")
+    line.push(os.utils.math.format_size(part.size_mb().to_u64() * 1024 * 1024))
+    line.push("  ")
+    line.push(fs_label(part.fs))
+    if label is .Some(name) {
+        line.push("  \"")
+        line.push(name)
+        line.push_scalar('"')
+    }
+    if mounted {
+        line.push(os.utils.i18n.tr(common.i18n.Msg.MountedShortMark))
+    }
+    let style: common.style.Style = if mounted {
+        common.style.Style.Success
+    } else {
+        match part.fs {
+            os.fs.detect.FsKind.BitLocker => common.style.Style.Accent
+            os.fs.detect.FsKind.Unknown => common.style.Style.Hint
+            _ => common.style.Style.Muted
+        }
+    }
+    (line, style)
+}
+
+pub fn no_table_line() -> (str, common.style.Style) needs { hw.Hw } {
+    let line = "      "
+    line.push(os.utils.i18n.tr(common.i18n.Msg.NoPartTable))
+    (line, common.style.Style.Hint)
+}
+
+pub fn stalled_line() -> (str, common.style.Style) needs { hw.Hw } {
+    let line = "      "
+    line.push(os.utils.i18n.tr(common.i18n.Msg.PartNotResponding))
+    (line, common.style.Style.Hint)
+}
+
+pub fn retry_line() -> (str, common.style.Style) needs { hw.Hw } {
+    let line = "      "
+    line.push(os.utils.i18n.tr(common.i18n.Msg.RetryDriveHint))
+    (line, common.style.Style.Hint)
+}
+
+pub fn kind_label(kind: os.fs.partition.PartitionKind) -> str needs { hw.Hw } {
+    match kind {
+        os.fs.partition.PartitionKind.Esp => os.utils.i18n.tr(common.i18n.Msg.PartEsp)
+        os.fs.partition.PartitionKind.BasicData | os.fs.partition.PartitionKind.Fat => os.utils.i18n.tr(common.i18n.Msg.PartBasic)
+        os.fs.partition.PartitionKind.Recovery => os.utils.i18n.tr(common.i18n.Msg.PartRecovery)
+        os.fs.partition.PartitionKind.Msr => os.utils.i18n.tr(common.i18n.Msg.PartMsr)
+        os.fs.partition.PartitionKind.Other => os.utils.i18n.tr(common.i18n.Msg.PartOther)
+    }
+}
+
+pub fn fs_label(fs: os.fs.detect.FsKind) -> str needs { hw.Hw } {
+    match fs {
+        os.fs.detect.FsKind.Fat => "FAT"
+        os.fs.detect.FsKind.Ntfs => "NTFS"
+        os.fs.detect.FsKind.ExFat => "exFAT"
+        os.fs.detect.FsKind.BitLocker => os.utils.i18n.tr(common.i18n.Msg.PartBitLocker)
+        os.fs.detect.FsKind.Unknown => os.utils.i18n.tr(common.i18n.Msg.PartUnknownFs)
+    }
+}
+

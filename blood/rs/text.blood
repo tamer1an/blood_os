@@ -541,3 +541,34 @@ pub fn str_to_lowercase(s: str) -> str {
     }
     out
 }
+
+/// Whether `at` is between two characters of `s`, or at either end.
+pub fn str_is_char_boundary(s: str, at: u64) -> bool {
+    let bytes: [u8] = s
+    at <= bytes.len() && (at == bytes.len() || bytes[at] & 0xC0 != 0x80)
+}
+
+/// `at` must be a character boundary.
+pub fn str_insert(mut s: str, at: u64, piece: str) {
+    s = "${s[..at]}${piece}${s[at..]}"
+}
+
+pub fn str_remove_range(mut s: str, from: u64, to: u64) {
+    s = "${s[..from]}${s[to..]}"
+}
+
+/// Cuts `s` at `at` and returns what came after.
+pub fn str_split_off(mut s: str, at: u64) -> str {
+    let tail = s[at..].clone()
+    s = s[..at].clone()
+    tail
+}
+
+/// Two hexadecimal digits for each byte.
+pub fn hex_bytes(v: [u8]) -> str {
+    let out = empty_str()
+    for b in v {
+        out.push(hex(b.to_u64(), 2))
+    }
+    out
+}

@@ -1,0 +1,83 @@
+namespace os.install.target
+
+priv const INSTALL_PROBE_MS: u64 = 2_000
+
+priv const INSTALL_ACCESS_LIMIT: u32 = 512
+
+@derive(Copy)
+pub struct Candidate {
+    pub drive_index: u64
+    pub drive_id: u8
+    pub partition: os.fs.partition.PartitionInfo
+}
+
+priv fn best_partition(drive: os.drivers.block.BlockDevice) -> Option<os.fs.partition.PartitionInfo> needs { hw.Hw } {
+    let budget = drive.limited(INSTALL_PROBE_MS, INSTALL_ACCESS_LIMIT)
+    let v1 = os.fs.partition.scan_partitions(budget)
+    rs.min_by_key([x1 for x1 in v1 if (x1).is_fat() && (x1).start_lba > 0], { part => rank(part.kind) })
+}
+
+/// The smaller, the better a place for the system.
+priv fn rank(kind: os.fs.partition.PartitionKind) -> u8 {
+    match kind {
+            os.fs.partition.PartitionKind.Esp => 0
+            os.fs.partition.PartitionKind.Fat => 1
+            os.fs.partition.PartitionKind.BasicData => 2
+            os.fs.partition.PartitionKind.Recovery | os.fs.partition.PartitionKind.Msr | os.fs.partition.PartitionKind.Other => 3
+    }
+}
+
+pub fn candidates(vfs: os.fs.vfs.VfsManager) -> Vec<Candidate> needs { hw.Hw } {
+    let out: Vec<Candidate> = Vec.new()
+    let v1 = vfs.drives()
+    for index in 0..v1.len() {
+        let drive = v1[index]
+        if !drive.is_online() {
+            continue
+        }
+        if best_partition(drive) is .Some(partition) {
+            out.push(Candidate { drive_index: index, drive_id: drive.id, partition })
+        }
+    }
+    out
+}
+
+pub fn find(vfs: os.fs.vfs.VfsManager, drive_id: u8) -> Option<Candidate> needs { hw.Hw } {
+    let drives = vfs.drives()
+    let index = rs.position(drives, { drive => drive.id == drive_id })?
+    let drive = rs.at(drives, index)?
+    if !drive.is_online() {
+        return .None
+    }
+    let partition = best_partition(drive)?
+    .Some(Candidate { drive_index: index, drive_id, partition })
+}
+
+priv fn has_whole_disk_fat(drive: os.drivers.block.BlockDevice) -> bool needs { hw.Hw } {
+    let budget = drive.limited(INSTALL_PROBE_MS, INSTALL_ACCESS_LIMIT)
+    let v1 = os.fs.partition.scan_partitions(budget)
+    rs.any(v1, { part => part.start_lba == 0 && part.is_fat() })
+}
+
+pub fn whole_disk(vfs: os.fs.vfs.VfsManager, drive_id: u8) -> bool needs { hw.Hw } {
+    let drives = vfs.drives()
+    let .Some(index) = rs.position(drives, { drive => drive.id == drive_id }) else {
+        return false
+    }
+    let .Some(drive) = rs.at(drives, index) else {
+        return false
+    }
+    drive.is_online() && has_whole_disk_fat(drive)
+}
+
+pub fn whole_disk_ids(vfs: os.fs.vfs.VfsManager) -> Vec<u8> needs { hw.Hw } {
+    let out: Vec<u8> = Vec.new()
+    let v1 = vfs.drives()
+    for drive in v1 {
+        if drive.is_online() && has_whole_disk_fat(drive) {
+            out.push(drive.id)
+        }
+    }
+    out
+}
+

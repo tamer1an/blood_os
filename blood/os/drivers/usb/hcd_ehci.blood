@@ -1,0 +1,1389 @@
+namespace os.drivers.usb.hcd_ehci
+
+priv const PAGE_BYTES: u64 = 4096
+
+priv const PAGE_FRAME_LIST: u64 = 0
+
+priv const PAGE_SCHEDULE: u64 = 1
+
+priv const PAGE_DATA: u64 = 2
+
+priv const PAGE_INTR: u64 = 3
+
+priv const PAGE_ANCHOR: u64 = 4
+
+priv const PAGE_COUNT: u64 = 5
+
+priv const INTR_SLOT_STRIDE: u64 = 512
+
+priv const INTR_SLOTS: u64 = PAGE_BYTES / INTR_SLOT_STRIDE
+
+priv const INTR_QTD_OFFSET: u64 = 128
+
+priv const INTR_BUF_OFFSET: u64 = 256
+
+priv const INTR_BUF_SIZE: u64 = INTR_SLOT_STRIDE - INTR_BUF_OFFSET
+
+priv const INTR_CANARY_OFFSET: u64 = 240
+
+priv const INTR_CANARY: u32 = 0x4d4f_5321
+
+priv const QH_OFFSET: u64 = 0
+
+priv const QTD_SETUP_OFFSET: u64 = 128
+
+priv const QTD_DATA_OFFSET: u64 = 256
+
+priv const QTD_STATUS_OFFSET: u64 = 384
+
+priv const SETUP_BUF_OFFSET: u64 = 192
+
+priv const DESCRIPTOR_BUF_OFFSET: u64 = 256
+
+priv const DESCRIPTOR_BUF_SIZE: u64 = PAGE_BYTES - DESCRIPTOR_BUF_OFFSET
+
+priv const QH_NEXT: u64 = 0
+
+priv const QH_EP_CHAR: u64 = 4
+
+priv const QH_EP_CAP: u64 = 8
+
+priv const QH_CURRENT_QTD: u64 = 12
+
+priv const QH_NEXT_QTD: u64 = 16
+
+priv const QH_ALT_NEXT_QTD: u64 = 20
+
+priv const QH_OVERLAY_TOKEN: u64 = 24
+
+priv const QH_OVERLAY_BUF0: u64 = 28
+
+priv const QH_OVERLAY_WORDS: u64 = 5
+
+priv const QTD_NEXT: u64 = 0
+
+priv const QTD_TOKEN: u64 = 8
+
+priv const QTD_BUF0: u64 = 12
+
+priv const QTD_BUF_WORDS: u64 = 5
+
+priv const QTD_TERMINATE: u32 = 1
+
+priv const QTD_XACT_ERR: u32 = 1u32 << 3
+
+priv const QTD_BABBLE: u32 = 1u32 << 4
+
+priv const QTD_BUF_ERR: u32 = 1u32 << 5
+
+priv const QTD_HALT: u32 = 1u32 << 6
+
+priv const QTD_ACTIVE: u32 = 1u32 << 7
+
+priv const QTD_MISSED: u32 = 0x3u32 << 2
+
+priv const QTD_SPLIT_STATE: u32 = 1u32 << 1
+
+priv const QTD_PING_STATE: u32 = 1u32 << 0
+
+priv const QTD_PID_OUT: u32 = 0u32 << 8
+
+priv const QTD_PID_IN: u32 = 1u32 << 8
+
+priv const QTD_PID_SETUP: u32 = 2u32 << 8
+
+priv const QTD_CERR: u32 = 3u32 << 10
+
+priv const QTD_IOC: u32 = 1u32 << 15
+
+priv const QTD_TOGGLE: u32 = 1u32 << 31
+
+priv const QTD_BYTES_SHIFT: u32 = 16
+
+priv const QH_DEV_ADDR_MASK: u32 = 0x7f
+
+priv const QH_HEAD: u32 = 1u32 << 15
+
+priv const QH_EPS_FULL: u32 = 0u32 << 12
+
+priv const QH_EPS_LOW: u32 = 1u32 << 12
+
+priv const QH_EPS_HIGH: u32 = 2u32 << 12
+
+priv const QH_MP_LEN_SHIFT: u32 = 16
+
+priv const QH_CTRL_FLAG: u32 = 1u32 << 27
+
+priv const QH_RL_CONTROL: u32 = 4u32 << 28
+
+priv const QH_RL_BULK: u32 = 4u32 << 28
+
+priv const QH_MULT_ONE: u32 = 1u32 << 30
+
+priv const QH_TYPE_QH: u32 = 0x2
+
+priv const QH_TERMINATE: u32 = 1
+
+priv const QH_DTC: u32 = 1u32 << 14
+
+priv const QH_EP_NUMBER_SHIFT: u32 = 8
+
+priv const QH_SMASK_ONE: u32 = 0x01
+
+priv const QH_EP_CAP_HUB_ADDR_SHIFT: u32 = 16
+
+priv const QH_EP_CAP_HUB_PORT_SHIFT: u32 = 23
+
+priv const HANDOFF_TIMEOUT_MS: u64 = 2000
+
+priv const HALT_TIMEOUT_MS: u64 = 500
+
+priv const RUN_TIMEOUT_MS: u64 = 100
+
+priv const RUN_SETTLE_MS: u64 = 5
+
+priv const ASYNC_TIMEOUT_MS: u64 = 100
+
+priv const ASYNC_IDLE_MS: u64 = 200
+
+priv const TRANSFER_TIMEOUT_MS: u64 = 1000
+
+priv const BULK_TIMEOUT_MS: u64 = 2000
+
+priv const PORT_RESET_HOLD_MS: u64 = 50
+
+priv const PORT_SETTLE_MS: u64 = 20
+
+priv const PORT_POWER_MS: u64 = 100
+
+priv const PORT_ATTACH_POLL_MS: u64 = 100
+
+priv const PORT_ATTACH_POLLS: u32 = 10
+
+priv const PORT_RETRY_DELAY_MS: u64 = 150
+
+pub struct EhciHost {
+    pub regs: os.drivers.usb.regs.EhciRegs
+    pub location: (u8, u8, u8)
+    pub mem: os.drivers.usb.dma.DmaMemory
+    pub addresses: os.drivers.usb.pool.AddressPool
+    pub devices: Vec<os.drivers.usb.device.UsbDevice>
+    pub pipes: Vec<os.drivers.usb.device.Pipe>
+    pub claimed: u16
+    pub attach_reported: u16
+    pub handovers: u64
+    pub diagnosed: bool
+    pub interrupt_polls: [u32; 8]
+    pub interrupt_errors: [bool; 8]
+    pub interrupt_microframe: [u8; 8]
+    pub budget: os.drivers.usb.Budget
+}
+
+priv fn clear_qh_overlay(qh: u64) needs { hw.Hw } {
+    os.drivers.usb.dma.write_dword_at(qh + QH_OVERLAY_TOKEN, 0)
+    for word in 0..QH_OVERLAY_WORDS {
+        os.drivers.usb.dma.write_dword_at(qh + QH_OVERLAY_BUF0 + word * 4, 0)
+    }
+}
+
+priv fn qh_ep_char(pipe: os.drivers.usb.device.Pipe) -> u32 {
+    let eps: u32 = match pipe.target.speed {
+        os.drivers.usb.device.DeviceSpeed.Low => QH_EPS_LOW
+        os.drivers.usb.device.DeviceSpeed.Full => QH_EPS_FULL
+        os.drivers.usb.device.DeviceSpeed.High | os.drivers.usb.device.DeviceSpeed.Super => QH_EPS_HIGH
+    }
+    pipe.target.address.to_u32() & QH_DEV_ADDR_MASK | pipe.endpoint.to_u32() << QH_EP_NUMBER_SHIFT | eps | pipe.max_packet.to_u32() << QH_MP_LEN_SHIFT
+}
+
+priv fn split_masks(microframe: u64) -> (u32, u32) {
+    let mf = microframe % 8
+    let complete: u32 = 0u32
+    for step in 2..=4 {
+        complete |= 1u32 << ((mf + step) % 8).to_u32()
+    }
+    (1u32 << mf.to_u32(), complete)
+}
+
+priv fn qh_ep_cap(pipe: os.drivers.usb.device.Pipe, microframe: u64) -> u32 {
+    let epcap = QH_MULT_ONE
+    match split_target(pipe) {
+        .Some(tt) => {
+            let (s_mask, c_mask) = split_masks(microframe)
+            epcap |= s_mask | c_mask << 8
+            epcap |= tt.hub_address.to_u32() << QH_EP_CAP_HUB_ADDR_SHIFT
+            epcap |= tt.port.to_u32() << QH_EP_CAP_HUB_PORT_SHIFT
+        }
+        .None => {
+            epcap |= QH_SMASK_ONE
+        }
+    }
+    epcap
+}
+
+priv fn split_target(pipe: os.drivers.usb.device.Pipe) -> Option<os.drivers.usb.device.TtRoute> {
+    match pipe.target.route {
+        .Some(route) if route.needs_split(pipe.target.speed) => route.tt
+        _ => .None
+    }
+}
+
+/// Lends the controller to code that works with any kind.
+priv fn as_host<R>(mut this: EhciHost, f: |mut os.drivers.usb.host.UsbHost| -> R from { f }) -> R needs { hw.Hw } {
+    let host = os.drivers.usb.host.UsbHost.Ehci(move this)
+    let r = f(mut host)
+    this = match move host {
+        .Ehci(back) => back
+        _ => rs.panic("the USB host changed its kind")
+    }
+    r
+}
+
+pub fn EhciHost.name(this: EhciHost) -> str {
+    "EHCI"
+}
+
+pub fn EhciHost.location(this: EhciHost) -> (u8, u8, u8) {
+    this.location
+}
+
+pub fn EhciHost.devices(this: EhciHost) -> [os.drivers.usb.device.UsbDevice] {
+    this.devices
+}
+
+pub fn EhciHost.control_read(
+    mut this: EhciHost,
+    target: os.drivers.usb.device.UsbTarget,
+    setup: os.drivers.usb.protocol.SetupPacket,
+    mut out: [u8],
+) -> Result<(), os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    this.transfer_read(target, setup, mut out)
+}
+
+pub fn EhciHost.control_write(
+    mut this: EhciHost,
+    target: os.drivers.usb.device.UsbTarget,
+    setup: os.drivers.usb.protocol.SetupPacket,
+) -> Result<(), os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    this.transfer_write(target, setup)
+}
+
+pub fn EhciHost.control_write_data(
+    mut this: EhciHost,
+    target: os.drivers.usb.device.UsbTarget,
+    setup: os.drivers.usb.protocol.SetupPacket,
+    data: [u8],
+) -> Result<(), os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    this.transfer_write_data(target, setup, data)
+}
+
+pub fn EhciHost.max_transfer(this: EhciHost) -> u64 {
+    DESCRIPTOR_BUF_SIZE
+}
+
+pub fn EhciHost.bulk_limit(this: EhciHost) -> u64 {
+    DESCRIPTOR_BUF_SIZE
+}
+
+pub fn EhciHost.allocate_address(mut this: EhciHost, placement: os.drivers.usb.device.DevicePlacement) -> Result<u8, os.drivers.usb.error.UsbError> {
+    let _ = placement
+    this.addresses.allocate().ok_or(os.drivers.usb.error.UsbError.NoAddress)
+}
+
+pub fn EhciHost.drop_address(mut this: EhciHost, address: u8) {
+    this.addresses.release(address)
+}
+
+pub fn EhciHost.register(mut this: EhciHost, device: os.drivers.usb.device.UsbDevice) needs { hw.Hw } {
+    os.drivers.usb.log_device(this.name(), this.location, device)
+    this.devices.push(device)
+}
+
+pub fn EhciHost.rescan_ports(mut this: EhciHost, progress: () -> ()) needs { hw.Hw } {
+    let ports = this.regs.read32(os.drivers.usb.regs.CAP_HC_S_PARAMS) & os.drivers.usb.regs.HC_S_PARAMS_PORTS_MASK
+    this.scan_ports(ports.to_u64(), false, progress)
+}
+
+pub fn EhciHost.set_budget(mut this: EhciHost, budget: os.drivers.usb.Budget) {
+    this.budget = budget
+}
+
+pub fn EhciHost.poll_ports(mut this: EhciHost, visit: (os.drivers.usb.host.PortEvent) -> ()) needs { hw.Hw } {
+    let ports = (this.regs.read32(os.drivers.usb.regs.CAP_HC_S_PARAMS) & os.drivers.usb.regs.HC_S_PARAMS_PORTS_MASK).to_u64()
+    for port in 0..ports {
+        let bit = 1u16 << port.to_u16()
+        let connected = this.regs.read_port_sc(port) & os.drivers.usb.regs.PORT_SC_CONNECT != 0
+        let claimed = this.claimed & bit != 0
+        if connected {
+            if !claimed && this.attach_reported & bit == 0 {
+                this.attach_reported |= bit
+                visit(os.drivers.usb.host.PortEvent.Attached { location: os.drivers.usb.host.PortLocation.root(port.to_u8() + 1) })
+            }
+        } else {
+            this.attach_reported &= ~bit
+            if claimed {
+                visit(os.drivers.usb.host.PortEvent.Removed { location: os.drivers.usb.host.PortLocation.root(port.to_u8() + 1) })
+            }
+        }
+        if claimed {
+            this.attach_reported &= ~bit
+        }
+    }
+    as_host(mut this, { mut host => os.drivers.usb.hub.poll(mut host, visit) })
+}
+
+pub fn EhciHost.root_port_connected(this: EhciHost, root_port: u8) -> bool needs { hw.Hw } {
+    let ports = (this.regs.read32(os.drivers.usb.regs.CAP_HC_S_PARAMS) & os.drivers.usb.regs.HC_S_PARAMS_PORTS_MASK).to_u64()
+    let port = root_port.to_u64().saturating_sub(1)
+    port < ports && this.regs.read_port_sc(port) & os.drivers.usb.regs.PORT_SC_CONNECT != 0
+}
+
+pub fn EhciHost.release_port(mut this: EhciHost, location: os.drivers.usb.host.PortLocation) -> Vec<os.drivers.usb.device.DeviceKey> needs { hw.Hw } {
+    if location.is_root() {
+        let ports = (this.regs.read32(os.drivers.usb.regs.CAP_HC_S_PARAMS) & os.drivers.usb.regs.HC_S_PARAMS_PORTS_MASK).to_u64()
+        let port = location.root_port.to_u64().saturating_sub(1)
+        if port < ports {
+            this.claimed &= ~(1u16 << port.to_u16())
+        }
+    }
+    let released: Vec<os.drivers.usb.device.UsbDevice> = [x1 for x1 in this.devices if {
+            (x1).root_port == location.root_port && location.path.is_prefix_of((x1).path())
+        }]
+    if released.is_empty() {
+        return Vec.new()
+    }
+    for device in released {
+        for pipe in mut this.pipes {
+            if pipe.target.address == device.address {
+                pipe.active = false
+            }
+        }
+        this.drop_address(device.address)
+    }
+    this.devices.retain({ device => !(device.root_port == location.root_port && location.path.is_prefix_of(device.path())) })
+    this.rebuild_interrupt_schedule()
+    [os.drivers.usb.device.DeviceKey.new(this.location, (x2)) for x2 in released]
+}
+
+pub fn EhciHost.companion_handovers(this: EhciHost) -> u64 {
+    this.handovers
+}
+
+pub fn EhciHost.open_interrupt(
+    mut this: EhciHost,
+    target: os.drivers.usb.device.UsbTarget,
+    endpoint: u8,
+    max_packet: u16,
+    interval: u8,
+) -> Option<u8> needs { hw.Hw } {
+    if max_packet.to_u64() > INTR_BUF_SIZE {
+        return .None
+    }
+    let pipe = os.drivers.usb.device.Pipe {
+        target,
+        endpoint: endpoint & 0x0f,
+        max_packet,
+        interval,
+        kind: os.drivers.usb.device.PipeKind.Interrupt,
+        toggle: false,
+        active: true,
+    }
+    let slot = os.drivers.usb.pool.open_slot(mut this.pipes, os.drivers.usb.device.MAX_PIPES, { entry => !entry.active }, pipe)?.to_u64()
+    if slot >= INTR_SLOTS {
+        this.pipes[slot].active = false
+        return .None
+    }
+    let pipe = this.pipes[slot]
+    this.setup_interrupt(slot, pipe)
+    .Some(slot.to_u8())
+}
+
+pub fn EhciHost.open_bulk(mut this: EhciHost, target: os.drivers.usb.device.UsbTarget, endpoint: u8, max_packet: u16) -> Option<u8> {
+    let pipe = os.drivers.usb.device.Pipe {
+        target,
+        endpoint: endpoint & 0x0f,
+        max_packet,
+        interval: 0,
+        kind: os.drivers.usb.device.PipeKind.Bulk,
+        toggle: false,
+        active: true,
+    }
+    os.drivers.usb.pool.open_slot(mut this.pipes, os.drivers.usb.device.MAX_PIPES, { entry => !entry.active }, pipe)
+}
+
+pub fn EhciHost.close_pipe(mut this: EhciHost, pipe: u8) needs { hw.Hw } {
+    if pipe.to_u64() >= this.pipes.len() {
+        return
+    }
+    if this.pipes[pipe.to_u64()].kind != os.drivers.usb.device.PipeKind.Interrupt {
+        this.pipes[pipe.to_u64()].active = false
+        return
+    }
+    this.pipes[pipe.to_u64()].active = false
+    this.rebuild_interrupt_schedule()
+}
+
+pub fn EhciHost.bulk_out(mut this: EhciHost, pipe: u8, data: [u8]) -> Result<u64, os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    if data.len() > DESCRIPTOR_BUF_SIZE {
+        return .Err(os.drivers.usb.error.UsbError.Buffer)
+    }
+    let buffer = this.mem.page(PAGE_DATA) + DESCRIPTOR_BUF_OFFSET
+    for offset in 0..data.len() {
+        let byte = data[offset]
+        hw.Hw.w8(buffer + offset, byte)
+    }
+    this.bulk_transfer(pipe, QTD_PID_OUT, data.len())
+}
+
+pub fn EhciHost.bulk_in(mut this: EhciHost, pipe: u8, mut out: [u8]) -> Result<u64, os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    if out.len() > DESCRIPTOR_BUF_SIZE {
+        return .Err(os.drivers.usb.error.UsbError.Buffer)
+    }
+    let transferred = this.bulk_transfer(pipe, QTD_PID_IN, out.len())?
+    let buffer = this.mem.page(PAGE_DATA) + DESCRIPTOR_BUF_OFFSET
+    for offset in 0..std.num.min(out.len(), transferred) {
+        out[offset] = hw.Hw.r8(buffer + offset)
+    }
+    .Ok(transferred)
+}
+
+pub fn EhciHost.interrupt_in(mut this: EhciHost, pipe: u8, toggle: bool, mut out: [u8]) -> Result<Option<u64>, os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    this.poll_interrupt(pipe, toggle, mut out)
+}
+
+pub fn EhciHost.supports_split(this: EhciHost) -> bool {
+    true
+}
+
+pub fn EhciHost.log_interrupt_state(this: EhciHost) needs { hw.Hw } {
+    this.dump_interrupt_state()
+}
+
+pub fn EhciHost.reset_toggle(mut this: EhciHost, pipe: u8) {
+    if pipe.to_u64() < this.pipes.len() {
+        this.pipes[pipe.to_u64()].toggle = false
+    }
+}
+
+pub fn EhciHost.wait_for(this: EhciHost, timeout_ms: u64, check: () -> bool) -> bool needs { hw.Hw } {
+    os.task.wait_until(timeout_ms, { => if check() {
+            .Some(true)
+        } else {
+            .None
+        } })
+}
+
+pub fn EhciHost.halted(this: EhciHost) -> bool needs { hw.Hw } {
+    this.regs.read_op(os.drivers.usb.regs.USBSTS) & os.drivers.usb.regs.USBSTS_HALT != 0
+}
+
+pub fn EhciHost.halt(this: EhciHost) needs { hw.Hw } {
+    this.regs.write_op(os.drivers.usb.regs.USBINTR, 0)
+    this.regs.clear_op_bits(os.drivers.usb.regs.USBCMD, os.drivers.usb.regs.USBCMD_RUN | os.drivers.usb.regs.USBCMD_ASE | os.drivers.usb.regs.USBCMD_PSE)
+    if (!this.wait_for(HALT_TIMEOUT_MS, { => this.halted() })) {
+        os.utils.bootlog.log("USB: EHCI did not halt in time: USBCMD 0x${rs.hex((this.regs.read_op(os.drivers.usb.regs.USBCMD)).to_u64(), 8)}, USBSTS 0x${rs.hex((this.regs.read_op(os.drivers.usb.regs.USBSTS)).to_u64(), 8)}\n")
+    }
+}
+
+pub fn EhciHost.reset(this: EhciHost) -> bool needs { hw.Hw } {
+    if !this.halted() {
+        this.halt()
+    }
+    this.regs.set_op_bits(os.drivers.usb.regs.USBCMD, os.drivers.usb.regs.USBCMD_HCRST)
+    if (!this.wait_for(HALT_TIMEOUT_MS, { => this.regs.read_op(os.drivers.usb.regs.USBCMD) & os.drivers.usb.regs.USBCMD_HCRST == 0 })) {
+        os.utils.bootlog.log("USB: EHCI reset incomplete: USBCMD 0x${rs.hex((this.regs.read_op(os.drivers.usb.regs.USBCMD)).to_u64(), 8)}, USBSTS 0x${rs.hex((this.regs.read_op(os.drivers.usb.regs.USBSTS)).to_u64(), 8)}\n")
+        return false
+    }
+    if (!this.wait_for(HALT_TIMEOUT_MS, { => this.halted() })) {
+        os.utils.bootlog.log("USB: EHCI halted state missing after reset: USBCMD 0x${rs.hex((this.regs.read_op(os.drivers.usb.regs.USBCMD)).to_u64(), 8)}, USBSTS 0x${rs.hex((this.regs.read_op(os.drivers.usb.regs.USBSTS)).to_u64(), 8)}\n")
+        return false
+    }
+    this.regs.write_op(os.drivers.usb.regs.USBINTR, 0)
+    this.regs.write_op(os.drivers.usb.regs.USBSTS, os.drivers.usb.regs.USBSTS_CLEAR)
+    this.regs.write_op(os.drivers.usb.regs.CTRL_DS_SEGMENT, 0)
+    this.regs.write_op(os.drivers.usb.regs.PERIODIC_LIST_BASE, this.mem.page(PAGE_FRAME_LIST).to_u32())
+    os.utils.bootlog.log("USB: EHCI reset complete, USBSTS 0x${rs.hex((this.regs.read_op(os.drivers.usb.regs.USBSTS)).to_u64(), 8)}, CONFIGFLAG 0x${rs.hex((this.regs.read_op(os.drivers.usb.regs.CONFIG_FLAG)).to_u64(), 0)}\n")
+    true
+}
+
+pub fn EhciHost.init_schedule(this: EhciHost) needs { hw.Hw } {
+    let schedule = this.mem.page(PAGE_SCHEDULE)
+    let qh = schedule + QH_OFFSET
+    let anchor = this.mem.page(PAGE_ANCHOR)
+    os.drivers.usb.dma.write_dword_at(qh + QH_NEXT, anchor.to_u32() & ~0x1f | QH_TYPE_QH)
+    os.drivers.usb.dma.write_dword_at(qh + QH_EP_CHAR, QH_EPS_HIGH | 64u32 << QH_MP_LEN_SHIFT)
+    os.drivers.usb.dma.write_dword_at(qh + QH_EP_CAP, QH_MULT_ONE)
+    os.drivers.usb.dma.write_dword_at(qh + QH_CURRENT_QTD, 0)
+    os.drivers.usb.dma.write_dword_at(qh + QH_NEXT_QTD, QTD_TERMINATE)
+    os.drivers.usb.dma.write_dword_at(qh + QH_ALT_NEXT_QTD, QTD_TERMINATE)
+    clear_qh_overlay(qh)
+    os.drivers.usb.dma.write_dword_at(anchor + QH_NEXT, qh.to_u32() & ~0x1f | QH_TYPE_QH)
+    os.drivers.usb.dma.write_dword_at(anchor + QH_EP_CHAR, QH_HEAD)
+    os.drivers.usb.dma.write_dword_at(anchor + QH_EP_CAP, 0)
+    os.drivers.usb.dma.write_dword_at(anchor + QH_CURRENT_QTD, 0)
+    os.drivers.usb.dma.write_dword_at(anchor + QH_NEXT_QTD, QTD_TERMINATE)
+    os.drivers.usb.dma.write_dword_at(anchor + QH_ALT_NEXT_QTD, QTD_TERMINATE)
+    clear_qh_overlay(anchor)
+    let frame_list = this.mem.page(PAGE_FRAME_LIST)
+    for frame in 0..1024 {
+        os.drivers.usb.dma.write_dword_at(frame_list + frame * 4, QH_TERMINATE)
+    }
+    hw.Hw.mfence()
+}
+
+pub fn EhciHost.run(this: EhciHost) -> bool needs { hw.Hw } {
+    this.regs.write_op(os.drivers.usb.regs.USBCMD, os.drivers.usb.regs.USBCMD_RUN)
+    let _ = this.regs.read_op(os.drivers.usb.regs.USBCMD)
+    os.drivers.usb.delay_ms(RUN_SETTLE_MS)
+    this.regs.write_op(os.drivers.usb.regs.CONFIG_FLAG, 1)
+    let _ = this.regs.read_op(os.drivers.usb.regs.CONFIG_FLAG)
+    let running = this.wait_for(RUN_TIMEOUT_MS, { => !this.halted() })
+    os.utils.bootlog.log("USB: EHCI run: USBCMD 0x${rs.hex((this.regs.read_op(os.drivers.usb.regs.USBCMD)).to_u64(), 8)}, USBSTS 0x${rs.hex((this.regs.read_op(os.drivers.usb.regs.USBSTS)).to_u64(), 8)}, CONFIGFLAG 0x${rs.hex((this.regs.read_op(os.drivers.usb.regs.CONFIG_FLAG)).to_u64(), 0)}, running ${rs.bool_u8(running)}\n")
+    if running {
+        let frame = this.regs.read_op(os.drivers.usb.regs.FRINDEX)
+        os.drivers.usb.delay_ms(20)
+        let next = this.regs.read_op(os.drivers.usb.regs.FRINDEX)
+        if frame == next {
+            os.utils.bootlog.log("USB: EHCI frame index is not advancing: FRINDEX 0x${rs.hex((next).to_u64(), 4)}, USBCMD 0x${rs.hex((this.regs.read_op(os.drivers.usb.regs.USBCMD)).to_u64(), 8)}, USBSTS 0x${rs.hex((this.regs.read_op(os.drivers.usb.regs.USBSTS)).to_u64(), 8)}\n")
+        }
+    }
+    if !running {
+        os.utils.bootlog.log("USB: EHCI controller refused to start: USBCMD 0x${rs.hex((this.regs.read_op(os.drivers.usb.regs.USBCMD)).to_u64(), 8)}, USBSTS 0x${rs.hex((this.regs.read_op(os.drivers.usb.regs.USBSTS)).to_u64(), 8)}\n")
+    }
+    running
+}
+
+pub fn EhciHost.enable_async(this: EhciHost) needs { hw.Hw } {
+    let anchor = this.mem.page(PAGE_ANCHOR).to_u32()
+    this.regs.write_op(os.drivers.usb.regs.ASYNC_LIST_ADDR, anchor)
+    let readback = this.regs.read_op(os.drivers.usb.regs.ASYNC_LIST_ADDR)
+    if readback != anchor {
+        os.utils.bootlog.log("USB: EHCI ASYNCLISTADDR rejected: wrote 0x${rs.hex((anchor).to_u64(), 8)}, read 0x${rs.hex((readback).to_u64(), 8)}\n")
+    }
+    this.regs.set_op_bits(os.drivers.usb.regs.USBCMD, os.drivers.usb.regs.USBCMD_ASE)
+    let async_ready = this.wait_for(ASYNC_TIMEOUT_MS, { => this.regs.read_op(os.drivers.usb.regs.USBSTS) & os.drivers.usb.regs.USBSTS_ASS != 0 })
+    let status = this.regs.read_op(os.drivers.usb.regs.USBSTS)
+    os.utils.bootlog.log("USB: EHCI start: USBCMD 0x${rs.hex((this.regs.read_op(os.drivers.usb.regs.USBCMD)).to_u64(), 8)}, USBSTS 0x${rs.hex((status).to_u64(), 8)}, async ${rs.bool_u8(async_ready)}, halted ${rs.bool_u8(status & os.drivers.usb.regs.USBSTS_HALT != 0)}\n")
+    if !async_ready {
+        os.utils.bootlog.log("USB: EHCI async schedule did not start in time\n")
+    }
+}
+
+pub fn EhciHost.idle_check(this: EhciHost) needs { hw.Hw } {
+    os.drivers.usb.delay_ms(ASYNC_IDLE_MS)
+    let status = this.regs.read_op(os.drivers.usb.regs.USBSTS)
+    os.utils.bootlog.log("USB: EHCI async idle after ${ASYNC_IDLE_MS} ms: USBSTS 0x${rs.hex((status).to_u64(), 8)} (${status_flags(status)}), USBCMD 0x${rs.hex((this.regs.read_op(os.drivers.usb.regs.USBCMD)).to_u64(), 8)}, QH curr 0x${rs.hex((this.mem.read_dword(PAGE_SCHEDULE, QH_CURRENT_QTD)).to_u64(), 8)}, overlay 0x${rs.hex((this.mem.read_dword(PAGE_SCHEDULE, QH_OVERLAY_TOKEN)).to_u64(), 8)}, anchor next 0x${rs.hex((this.mem.read_dword(PAGE_ANCHOR, QH_NEXT)).to_u64(), 8)}, frame 0x${rs.hex((this.regs.read_op(os.drivers.usb.regs.FRINDEX)).to_u64(), 4)}\n")
+    if status & os.drivers.usb.regs.USBSTS_HSE != 0 {
+        os.utils.bootlog.log("USB: EHCI HSE with empty schedule\n")
+    }
+}
+
+pub fn EhciHost.setup_interrupt(mut this: EhciHost, slot: u64, pipe: os.drivers.usb.device.Pipe) needs { hw.Hw } {
+    let base = this.mem.page(PAGE_INTR) + slot * INTR_SLOT_STRIDE
+    let qh = base
+    let qtd = base + INTR_QTD_OFFSET
+    os.drivers.usb.dma.write_dword_at(qh + QH_EP_CHAR, qh_ep_char(pipe))
+    os.drivers.usb.dma.write_dword_at(qh + QH_EP_CAP, qh_ep_cap(pipe, 0))
+    os.drivers.usb.dma.write_dword_at(qh + QH_CURRENT_QTD, 0)
+    os.drivers.usb.dma.write_dword_at(qh + QH_NEXT_QTD, QTD_TERMINATE)
+    os.drivers.usb.dma.write_dword_at(qh + QH_ALT_NEXT_QTD, QTD_TERMINATE)
+    clear_qh_overlay(qh)
+    os.drivers.usb.dma.write_dword_at(qtd + QTD_NEXT, QTD_TERMINATE)
+    os.drivers.usb.dma.write_dword_at(qtd + 4, QTD_TERMINATE)
+    os.drivers.usb.dma.write_dword_at(qtd + QTD_TOKEN, 0)
+    os.drivers.usb.dma.write_dword_at(qtd + QTD_BUF0, (base + INTR_BUF_OFFSET).to_u32())
+    for word in 1..QTD_BUF_WORDS {
+        os.drivers.usb.dma.write_dword_at(qtd + QTD_BUF0 + word * 4, 0)
+    }
+    os.drivers.usb.dma.write_dword_at(base + INTR_CANARY_OFFSET, INTR_CANARY)
+    this.rebuild_interrupt_schedule()
+}
+
+pub fn EhciHost.rebuild_interrupt_schedule(mut this: EhciHost) needs { hw.Hw } {
+    let base = this.mem.page(PAGE_INTR)
+    let frame_list = this.mem.page(PAGE_FRAME_LIST)
+    let order: Vec<(u64, u64)> = [((i1), periodic_period(this.pipes[i1].target.speed, this.pipes[i1].interval)) for i1 in 0..this.pipes.len() if this.pipes[i1].active && this.pipes[i1].kind == os.drivers.usb.device.PipeKind.Interrupt]
+    order.sort_by({ left, right => right.1.cmp(left.1) })
+    for index in 0..order.len() {
+        let (slot, _) = order[index]
+        let qh = base + slot * INTR_SLOT_STRIDE
+        let next: u32 = match rs.at(order, index + 1) {
+            .Some((next_slot, _)) => {
+                (base + next_slot * INTR_SLOT_STRIDE).to_u32() | QH_TYPE_QH
+            }
+            .None => QH_TERMINATE
+        }
+        os.drivers.usb.dma.write_dword_at(qh + QH_NEXT, next)
+    }
+    let groups: Vec<(u8, u64)> = Vec.new()
+    for (slot, _) in order {
+        let pipe = this.pipes[slot]
+        let microframe: u64 = match split_target(pipe) {
+            .Some(tt) => {
+                let index: u64 = match rs.position(groups, { p1 =>
+                    let (hub, _) = p1
+                    hub == tt.hub_address
+                }) {
+                    .Some(index) => index
+                    .None => {
+                        groups.push((tt.hub_address, 0))
+                        groups.len() - 1
+                    }
+                }
+                let microframe = groups[index].1 % 8
+                groups[index].1 += 1
+                microframe
+            }
+            .None => 0
+        }
+        this.interrupt_microframe[slot] = microframe.to_u8()
+        os.drivers.usb.dma.write_dword_at(base + slot * INTR_SLOT_STRIDE + QH_EP_CAP, qh_ep_cap(pipe, microframe))
+    }
+    for entry in 0..1024u64 {
+        let head: u32 = rs.find(order, { p2 =>
+            let (_, period) = p2
+            entry % period == 0
+        }).map({ move p3 =>
+            let (slot, _) = p3
+            (base + slot * INTR_SLOT_STRIDE).to_u32() | QH_TYPE_QH
+        }).unwrap_or(QH_TERMINATE)
+        os.drivers.usb.dma.write_dword_at(frame_list + entry * 4, head)
+    }
+    if !order.is_empty() {
+        let was_running = this.regs.read_op(os.drivers.usb.regs.USBCMD) & os.drivers.usb.regs.USBCMD_PSE != 0
+        this.regs.set_op_bits(os.drivers.usb.regs.USBCMD, os.drivers.usb.regs.USBCMD_PSE)
+        let running = this.wait_for(HALT_TIMEOUT_MS, { => this.regs.read_op(os.drivers.usb.regs.USBSTS) & os.drivers.usb.regs.USBSTS_PS != 0 })
+        if !was_running {
+            let t4 = if running {
+                "running"
+            } else {
+                "NOT running"
+            }
+            os.utils.bootlog.log("USB: EHCI periodic schedule ${t4}, USBCMD 0x${rs.hex((this.regs.read_op(os.drivers.usb.regs.USBCMD)).to_u64(), 8)}, USBSTS 0x${rs.hex((this.regs.read_op(os.drivers.usb.regs.USBSTS)).to_u64(), 8)}\n")
+        }
+    }
+}
+
+pub fn EhciHost.arm_interrupt(this: EhciHost, slot: u64, length: u64, reset: bool) needs { hw.Hw } {
+    let base = this.mem.page(PAGE_INTR) + slot * INTR_SLOT_STRIDE
+    let qtd = base + INTR_QTD_OFFSET
+    let token = QTD_ACTIVE | QTD_PID_IN | QTD_CERR | QTD_IOC | length.to_u32() << QTD_BYTES_SHIFT
+    os.drivers.usb.dma.write_dword_at(qtd + QTD_NEXT, QTD_TERMINATE)
+    os.drivers.usb.dma.write_dword_at(qtd + 4, QTD_TERMINATE)
+    os.drivers.usb.dma.write_dword_at(qtd + QTD_TOKEN, token)
+    os.drivers.usb.dma.write_dword_at(qtd + QTD_BUF0, (base + INTR_BUF_OFFSET).to_u32())
+    for word in 1..QTD_BUF_WORDS {
+        os.drivers.usb.dma.write_dword_at(qtd + QTD_BUF0 + word * 4, 0)
+    }
+    if reset {
+        clear_qh_overlay(base)
+        os.drivers.usb.dma.write_dword_at(base + QH_CURRENT_QTD, 0)
+    }
+    os.drivers.usb.dma.write_dword_at(base + QH_ALT_NEXT_QTD, QTD_TERMINATE)
+    hw.Hw.mfence()
+    os.drivers.usb.dma.write_dword_at(base + QH_NEXT_QTD, qtd.to_u32())
+}
+
+pub fn EhciHost.poll_interrupt(mut this: EhciHost, slot: u8, _toggle: bool, mut out: [u8]) -> Result<Option<u64>, os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    let index = slot.to_u64()
+    if index >= INTR_SLOTS || out.is_empty() {
+        return .Err(os.drivers.usb.error.UsbError.NoDevice)
+    }
+    let pipe: os.drivers.usb.device.Pipe = rs.at(this.pipes, index).ok_or(os.drivers.usb.error.UsbError.NoDevice)?
+    if !pipe.active {
+        return .Err(os.drivers.usb.error.UsbError.NoDevice)
+    }
+    this.interrupt_polls[index] = this.interrupt_polls[index].saturating_add(1)
+    let length = std.num.min(out.len(), std.num.max(pipe.max_packet, 1).to_u64())
+    let token_offset = index * INTR_SLOT_STRIDE + INTR_QTD_OFFSET + QTD_TOKEN
+    if this.mem.read_dword(PAGE_INTR, token_offset) & QTD_ACTIVE != 0 {
+        return .Ok(.None)
+    }
+    let token = this.mem.read_dword(PAGE_INTR, token_offset)
+    if token == 0 {
+        this.arm_interrupt(index, length, true)
+        return .Ok(.None)
+    }
+    if EhciHost.qtd_error(token) is .Some(error) {
+        if !std.mem.replace(mut this.interrupt_errors[index], true) {
+            let (bus, device, function) = this.location
+            let overlay = this.mem.read_dword(PAGE_INTR, index * INTR_SLOT_STRIDE + QH_OVERLAY_TOKEN)
+            os.utils.bootlog.log("USB: EHCI ${rs.hex((bus).to_u64(), 2)}:${rs.hex((device).to_u64(), 2)}.${function} pipe ${index} qTD error ${error}: addr ${pipe.target.address}, ep 0x${rs.hex((pipe.endpoint).to_u64(), 2)}, ${pipe.target.speed.name()}, token 0x${rs.hex((token).to_u64(), 8)} [${qtd_flags(token)}], overlay 0x${rs.hex((overlay).to_u64(), 8)} [${qtd_flags(overlay)}], FRINDEX 0x${rs.hex((this.regs.read_op(os.drivers.usb.regs.FRINDEX)).to_u64(), 4)}, USBSTS 0x${rs.hex((this.regs.read_op(os.drivers.usb.regs.USBSTS)).to_u64(), 8)}\n")
+        }
+        this.arm_interrupt(index, length, true)
+        return .Err(error)
+    }
+    this.interrupt_errors[index] = false
+    let overlay = this.mem.read_dword(PAGE_INTR, index * INTR_SLOT_STRIDE + QH_OVERLAY_TOKEN)
+    if overlay & QTD_ACTIVE != 0 {
+        return .Ok(.None)
+    }
+    let remaining = std.num.min((token >> QTD_BYTES_SHIFT & 0x7fff).to_u64(), length)
+    let transferred = length - remaining
+    let buffer = this.mem.page(PAGE_INTR) + index * INTR_SLOT_STRIDE + INTR_BUF_OFFSET
+    for offset in 0..std.num.min(out.len(), transferred) {
+        out[offset] = hw.Hw.r8(buffer + offset)
+    }
+    this.arm_interrupt(index, length, false)
+    .Ok(.Some(transferred))
+}
+
+pub fn EhciHost.dump_interrupt_state(this: EhciHost) needs { hw.Hw } {
+    let frame_list = this.mem.page(PAGE_FRAME_LIST)
+    let logged: bool = false
+    for slot in 0..this.pipes.len() {
+        let pipe = this.pipes[slot]
+        if !pipe.active || pipe.kind != os.drivers.usb.device.PipeKind.Interrupt {
+            continue
+        }
+        if !logged {
+            logged = true
+            let (bus, device, function) = this.location
+            os.utils.bootlog.log("USB: EHCI ${rs.hex((bus).to_u64(), 2)}:${rs.hex((device).to_u64(), 2)}.${function} periodic: base 0x${rs.hex((frame_list.to_u32()).to_u64(), 8)}, readback 0x${rs.hex((this.regs.read_op(os.drivers.usb.regs.PERIODIC_LIST_BASE)).to_u64(), 8)}, FRINDEX 0x${rs.hex((this.regs.read_op(os.drivers.usb.regs.FRINDEX)).to_u64(), 4)}, USBCMD 0x${rs.hex((this.regs.read_op(os.drivers.usb.regs.USBCMD)).to_u64(), 8)}, USBSTS 0x${rs.hex((this.regs.read_op(os.drivers.usb.regs.USBSTS)).to_u64(), 8)}\n")
+        }
+        let offset = slot * INTR_SLOT_STRIDE
+        let qh = this.mem.page(PAGE_INTR) + offset
+        let pointer = qh.to_u32() | QH_TYPE_QH
+        let first: Option<u64> = .None
+        let stride: u64 = 0u64
+        let entries: u64 = 0u64
+        let last: u64 = 0u64
+        for entry in 0..1024u64 {
+            if this.mem.read_dword(PAGE_FRAME_LIST, entry * 4) != pointer {
+                continue
+            }
+            if first.is_none() {
+                first = .Some(entry)
+            } else if stride == 0 {
+                stride = entry - last
+            }
+            last = entry
+            entries += 1
+        }
+        let slots: str = match first {
+            .Some(entry) if entries > 1 => {
+                "entry ${entry} every ${stride} (${entries} entries)"
+            }
+            .Some(entry) => "entry ${entry} only"
+            .None => "chained"
+        }
+        let ep_char = this.mem.read_dword(PAGE_INTR, offset + QH_EP_CHAR)
+        let ep_cap = this.mem.read_dword(PAGE_INTR, offset + QH_EP_CAP)
+        let microframe = this.interrupt_microframe[slot]
+        let expected_cap = qh_ep_cap(pipe, microframe.to_u64())
+        if ep_char != qh_ep_char(pipe) || ep_cap != expected_cap {
+            os.utils.bootlog.log("USB: EHCI pipe ${slot} QH damaged: EP_CHAR 0x${rs.hex((ep_char).to_u64(), 8)} expected 0x${rs.hex((qh_ep_char(pipe)).to_u64(), 8)}, EP_CAP 0x${rs.hex((ep_cap).to_u64(), 8)} expected 0x${rs.hex((expected_cap).to_u64(), 8)}\n")
+        }
+        let canary = this.mem.read_dword(PAGE_INTR, offset + INTR_CANARY_OFFSET)
+        if canary != INTR_CANARY {
+            os.utils.bootlog.log("USB: EHCI pipe ${slot} slot canary 0x${rs.hex((canary).to_u64(), 8)} expected 0x${rs.hex((INTR_CANARY).to_u64(), 8)}\n")
+        }
+        let (hub, port): (u8, u8) = match split_target(pipe) {
+            .Some(tt) => (tt.hub_address, tt.port)
+            .None => (0, 0)
+        }
+        let qtd = offset + INTR_QTD_OFFSET
+        let token = this.mem.read_dword(PAGE_INTR, qtd + QTD_TOKEN)
+        let buffer = this.mem.read_dword(PAGE_INTR, qtd + QTD_BUF0)
+        let overlay = this.mem.read_dword(PAGE_INTR, offset + QH_OVERLAY_TOKEN)
+        os.utils.bootlog.log("USB: EHCI pipe ${slot}: addr ${pipe.target.address}, ep 0x${rs.hex((pipe.endpoint).to_u64(), 2)}, ${pipe.target.speed.name()}, interval ${pipe.interval} ms, TT hub ${hub} port ${port}, microframe ${microframe}, S-mask 0x${rs.hex((ep_cap & 0xff).to_u64(), 2)}, C-mask 0x${rs.hex((ep_cap >> 8 & 0xff).to_u64(), 2)}, mult ${ep_cap >> 30 & 0x3}, max packet ${ep_char >> QH_MP_LEN_SHIFT & 0x7ff}, QH 0x${rs.hex((qh.to_u32()).to_u64(), 8)}, EP_CHAR 0x${rs.hex((ep_char).to_u64(), 8)}, EP_CAP 0x${rs.hex((ep_cap).to_u64(), 8)}, ${slots}, polls ${this.interrupt_polls[slot]}, QH next 0x${rs.hex((this.mem.read_dword(PAGE_INTR, offset + QH_NEXT)).to_u64(), 8)} current 0x${rs.hex((this.mem.read_dword(PAGE_INTR, offset + QH_CURRENT_QTD)).to_u64(), 8)} next qTD 0x${rs.hex((this.mem.read_dword(PAGE_INTR, offset + QH_NEXT_QTD)).to_u64(), 8)} alt 0x${rs.hex((this.mem.read_dword(PAGE_INTR, offset + QH_ALT_NEXT_QTD)).to_u64(), 8)}, qTD 0x${rs.hex(((this.mem.page(PAGE_INTR) + qtd).to_u32()).to_u64(), 8)} buf 0x${rs.hex((buffer).to_u64(), 8)} token 0x${rs.hex((token).to_u64(), 8)} [${qtd_flags(token)}], overlay 0x${rs.hex((overlay).to_u64(), 8)} [${qtd_flags(overlay)}]\n")
+    }
+}
+
+pub fn EhciHost.bulk_transfer(mut this: EhciHost, index: u8, pid: u32, length: u64) -> Result<u64, os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    let per_pipe: os.drivers.usb.device.Pipe = rs.at(this.pipes, index.to_u64()).ok_or(os.drivers.usb.error.UsbError.NoDevice)?
+    if !per_pipe.active {
+        return .Err(os.drivers.usb.error.UsbError.NoDevice)
+    }
+    if length > DESCRIPTOR_BUF_SIZE {
+        return .Err(os.drivers.usb.error.UsbError.Buffer)
+    }
+    this.arm_bulk(per_pipe, length, pid)
+    let result = this.await_completion([QTD_STATUS_OFFSET], BULK_TIMEOUT_MS)
+    if result.is_err() {
+        this.reset_toggle(index)
+    }
+    result?
+    let token = this.qtd_token_at(QTD_STATUS_OFFSET)
+    this.pipes[index.to_u64()].toggle = token & QTD_TOGGLE != 0
+    let remaining = (token >> QTD_BYTES_SHIFT & 0x7fff).to_u64()
+    .Ok(length.saturating_sub(remaining))
+}
+
+pub fn EhciHost.arm_bulk(this: EhciHost, pipe: os.drivers.usb.device.Pipe, length: u64, pid: u32) needs { hw.Hw } {
+    let schedule = this.mem.page(PAGE_SCHEDULE)
+    let qh = schedule + QH_OFFSET
+    let qtd = schedule + QTD_STATUS_OFFSET
+    let eps: u32 = match pipe.target.speed {
+        os.drivers.usb.device.DeviceSpeed.Low => QH_EPS_LOW
+        os.drivers.usb.device.DeviceSpeed.Full => QH_EPS_FULL
+        os.drivers.usb.device.DeviceSpeed.High | os.drivers.usb.device.DeviceSpeed.Super => QH_EPS_HIGH
+    }
+    let split: Option<os.drivers.usb.device.TtRoute> = match pipe.target.route {
+        .Some(route) if route.needs_split(pipe.target.speed) => route.tt
+        _ => .None
+    }
+    let ep_char = pipe.target.address.to_u32() & QH_DEV_ADDR_MASK | pipe.endpoint.to_u32() << QH_EP_NUMBER_SHIFT | eps | pipe.max_packet.to_u32() << QH_MP_LEN_SHIFT
+    if split.is_none() {
+        ep_char |= QH_RL_BULK
+    }
+    os.drivers.usb.dma.write_dword_at(qh + QH_EP_CHAR, ep_char)
+    let epcap = QH_MULT_ONE
+    if split is .Some(tt) {
+        epcap |= tt.hub_address.to_u32() << QH_EP_CAP_HUB_ADDR_SHIFT
+        epcap |= tt.port.to_u32() << QH_EP_CAP_HUB_PORT_SHIFT
+    }
+    os.drivers.usb.dma.write_dword_at(qh + QH_EP_CAP, epcap)
+    os.drivers.usb.dma.write_dword_at(qh + QH_NEXT_QTD, qtd.to_u32())
+    os.drivers.usb.dma.write_dword_at(qh + QH_ALT_NEXT_QTD, QTD_TERMINATE)
+    os.drivers.usb.dma.write_dword_at(qh + QH_OVERLAY_TOKEN, if pipe.toggle {
+        QTD_TOGGLE
+    } else {
+        0
+    })
+    for word in 0..QH_OVERLAY_WORDS {
+        os.drivers.usb.dma.write_dword_at(qh + QH_OVERLAY_BUF0 + word * 4, 0)
+    }
+    let token = QTD_ACTIVE | pid | QTD_CERR | QTD_IOC
+    token |= length.to_u32() << QTD_BYTES_SHIFT
+    if pipe.toggle {
+        token |= QTD_TOGGLE
+    }
+    os.drivers.usb.dma.write_dword_at(qtd + QTD_NEXT, QTD_TERMINATE)
+    os.drivers.usb.dma.write_dword_at(qtd + 4, QTD_TERMINATE)
+    os.drivers.usb.dma.write_dword_at(qtd + QTD_TOKEN, token)
+    os.drivers.usb.dma.write_dword_at(qtd + QTD_BUF0, (this.mem.page(PAGE_DATA) + DESCRIPTOR_BUF_OFFSET).to_u32())
+    for word in 1..QTD_BUF_WORDS {
+        os.drivers.usb.dma.write_dword_at(qtd + QTD_BUF0 + word * 4, 0)
+    }
+}
+
+pub fn EhciHost.arm_control(mut this: EhciHost, target: os.drivers.usb.device.UsbTarget, first_qtd_offset: u64) needs { hw.Hw } {
+    let schedule = this.mem.page(PAGE_SCHEDULE)
+    let qh = schedule + QH_OFFSET
+    let eps: u32 = match target.speed {
+        os.drivers.usb.device.DeviceSpeed.Low => QH_EPS_LOW
+        os.drivers.usb.device.DeviceSpeed.Full => QH_EPS_FULL
+        os.drivers.usb.device.DeviceSpeed.High | os.drivers.usb.device.DeviceSpeed.Super => QH_EPS_HIGH
+    }
+    let split: Option<os.drivers.usb.device.TtRoute> = match target.route {
+        .Some(route) if route.needs_split(target.speed) => route.tt
+        _ => .None
+    }
+    let ep_char = target.address.to_u32() & QH_DEV_ADDR_MASK | eps | target.max_packet.to_u32() << QH_MP_LEN_SHIFT | QH_DTC | QH_RL_CONTROL
+    if split.is_some() {
+        ep_char |= QH_CTRL_FLAG
+    }
+    os.drivers.usb.dma.write_dword_at(qh + QH_EP_CHAR, ep_char)
+    let epcap = QH_MULT_ONE
+    if split is .Some(tt) {
+        epcap |= tt.hub_address.to_u32() << QH_EP_CAP_HUB_ADDR_SHIFT
+        epcap |= tt.port.to_u32() << QH_EP_CAP_HUB_PORT_SHIFT
+    }
+    os.drivers.usb.dma.write_dword_at(qh + QH_EP_CAP, epcap)
+    os.drivers.usb.dma.write_dword_at(qh + QH_CURRENT_QTD, 0)
+    os.drivers.usb.dma.write_dword_at(qh + QH_ALT_NEXT_QTD, QTD_TERMINATE)
+    clear_qh_overlay(qh)
+    let qtd = schedule + first_qtd_offset
+    hw.Hw.mfence()
+    os.drivers.usb.dma.write_dword_at(qh + QH_NEXT_QTD, qtd.to_u32())
+    hw.Hw.mfence()
+    if !this.diagnosed {
+        this.diagnosed = true
+        os.utils.bootlog.log("USB: EHCI first transfer: QH [0x${rs.hex((this.mem.read_dword(PAGE_SCHEDULE, QH_NEXT)).to_u64(), 8)} 0x${rs.hex((this.mem.read_dword(PAGE_SCHEDULE, QH_EP_CHAR)).to_u64(), 8)} 0x${rs.hex((this.mem.read_dword(PAGE_SCHEDULE, QH_EP_CAP)).to_u64(), 8)} 0x${rs.hex((this.mem.read_dword(PAGE_SCHEDULE, QH_CURRENT_QTD)).to_u64(), 8)} 0x${rs.hex((this.mem.read_dword(PAGE_SCHEDULE, QH_NEXT_QTD)).to_u64(), 8)} 0x${rs.hex((this.mem.read_dword(PAGE_SCHEDULE, QH_ALT_NEXT_QTD)).to_u64(), 8)}], qTD [0x${rs.hex((this.mem.read_dword(PAGE_SCHEDULE, first_qtd_offset + QTD_NEXT)).to_u64(), 8)} 0x${rs.hex((this.mem.read_dword(PAGE_SCHEDULE, first_qtd_offset + 4)).to_u64(), 8)} 0x${rs.hex((this.mem.read_dword(PAGE_SCHEDULE, first_qtd_offset + QTD_TOKEN)).to_u64(), 8)} 0x${rs.hex((this.mem.read_dword(PAGE_SCHEDULE, first_qtd_offset + QTD_BUF0)).to_u64(), 8)}], USBCMD 0x${rs.hex((this.regs.read_op(os.drivers.usb.regs.USBCMD)).to_u64(), 8)}, USBSTS 0x${rs.hex((this.regs.read_op(os.drivers.usb.regs.USBSTS)).to_u64(), 8)}, ASYNCLISTADDR 0x${rs.hex((this.regs.read_op(os.drivers.usb.regs.ASYNC_LIST_ADDR)).to_u64(), 8)}, PERIODICLISTBASE 0x${rs.hex((this.regs.read_op(os.drivers.usb.regs.PERIODIC_LIST_BASE)).to_u64(), 8)}\n")
+    }
+}
+
+pub fn EhciHost.fill_qtd(
+    this: EhciHost,
+    offset: u64,
+    pid: u32,
+    length: u16,
+    toggle: bool,
+    next: Option<u64>,
+    buffer: Option<u64>,
+) needs { hw.Hw } {
+    let schedule = this.mem.page(PAGE_SCHEDULE)
+    let qtd = schedule + offset
+    let next_value: u32 = match next {
+        .Some(target) => (schedule + target).to_u32()
+        .None => QTD_TERMINATE
+    }
+    os.drivers.usb.dma.write_dword_at(qtd + QTD_NEXT, next_value)
+    os.drivers.usb.dma.write_dword_at(qtd + 4, QTD_TERMINATE)
+    let token = QTD_ACTIVE | pid | QTD_CERR | length.to_u32() << QTD_BYTES_SHIFT | QTD_IOC
+    if toggle {
+        token |= QTD_TOGGLE
+    }
+    os.drivers.usb.dma.write_dword_at(qtd + QTD_TOKEN, token)
+    for word in 0..QTD_BUF_WORDS {
+        let value: u64 = if word == 0 {
+            buffer.unwrap_or(0)
+        } else {
+            0
+        }
+        os.drivers.usb.dma.write_dword_at(qtd + QTD_BUF0 + word * 4, value.to_u32())
+    }
+}
+
+pub fn EhciHost.control_timeout(this: EhciHost) -> u64 needs { hw.Hw } {
+    this.budget.control_timeout_ms(TRANSFER_TIMEOUT_MS)
+}
+
+pub fn EhciHost.await_completion(this: EhciHost, chain: [u64], timeout_ms: u64) -> Result<(), os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    let last: u64 = rs.last(chain).ok_or(os.drivers.usb.error.UsbError.Buffer)?
+    let finished = this.wait_for(timeout_ms, { => this.qtd_error_at(last).is_some() || this.qtd_token_at(last) & QTD_ACTIVE == 0 || rs.any(chain, { offset => offset != last && this.qtd_error_at(offset).is_some() }) })
+    if !finished {
+        this.dump_transfer(chain)
+        return .Err(os.drivers.usb.error.UsbError.Timeout)
+    }
+    for offset in chain {
+        if this.qtd_error_at(offset) is .Some(error) {
+            this.dump_transfer(chain)
+            return .Err(error)
+        }
+    }
+    .Ok(())
+}
+
+pub fn EhciHost.qtd_token_at(this: EhciHost, offset: u64) -> u32 needs { hw.Hw } {
+    this.mem.read_dword(PAGE_SCHEDULE, offset + QTD_TOKEN)
+}
+
+pub fn EhciHost.qtd_error_at(this: EhciHost, offset: u64) -> Option<os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    EhciHost.qtd_error(this.qtd_token_at(offset))
+}
+
+pub fn EhciHost.dump_transfer(this: EhciHost, chain: [u64]) needs { hw.Hw } {
+    let tokens: str = rs.empty_str()
+    for offset in chain {
+        if !tokens.is_empty() {
+            tokens.push_scalar(' ')
+        }
+        tokens.push(rs.hex((this.qtd_token_at(offset)).to_u64(), 8))
+    }
+    os.utils.bootlog.log("USB: EHCI transfer stalled: qTD [${tokens}], QH overlay 0x${rs.hex((this.mem.read_dword(PAGE_SCHEDULE, QH_OVERLAY_TOKEN)).to_u64(), 8)}, ep 0x${rs.hex((this.mem.read_dword(PAGE_SCHEDULE, QH_EP_CHAR)).to_u64(), 8)}, USBCMD 0x${rs.hex((this.regs.read_op(os.drivers.usb.regs.USBCMD)).to_u64(), 8)}, USBSTS 0x${rs.hex((this.regs.read_op(os.drivers.usb.regs.USBSTS)).to_u64(), 8)}\n")
+    os.utils.bootlog.log("USB: EHCI QH detail: next 0x${rs.hex((this.mem.read_dword(PAGE_SCHEDULE, QH_NEXT)).to_u64(), 8)}, cap 0x${rs.hex((this.mem.read_dword(PAGE_SCHEDULE, QH_EP_CAP)).to_u64(), 8)}, curr 0x${rs.hex((this.mem.read_dword(PAGE_SCHEDULE, QH_CURRENT_QTD)).to_u64(), 8)}, next_qtd 0x${rs.hex((this.mem.read_dword(PAGE_SCHEDULE, QH_NEXT_QTD)).to_u64(), 8)}, alt 0x${rs.hex((this.mem.read_dword(PAGE_SCHEDULE, QH_ALT_NEXT_QTD)).to_u64(), 8)}, async_addr 0x${rs.hex((this.regs.read_op(os.drivers.usb.regs.ASYNC_LIST_ADDR)).to_u64(), 8)}\n")
+    if rs.first(chain) is .Some(first) {
+        os.utils.bootlog.log("USB: EHCI first qTD: next 0x${rs.hex((this.mem.read_dword(PAGE_SCHEDULE, first + QTD_NEXT)).to_u64(), 8)}, alt 0x${rs.hex((this.mem.read_dword(PAGE_SCHEDULE, first + 4)).to_u64(), 8)}, token 0x${rs.hex((this.mem.read_dword(PAGE_SCHEDULE, first + QTD_TOKEN)).to_u64(), 8)}, buf 0x${rs.hex((this.mem.read_dword(PAGE_SCHEDULE, first + QTD_BUF0)).to_u64(), 8)}, anchor next 0x${rs.hex((this.mem.read_dword(PAGE_ANCHOR, QH_NEXT)).to_u64(), 8)}\n")
+    }
+}
+
+pub fn EhciHost.qtd_error(token: u32) -> Option<os.drivers.usb.error.UsbError> {
+    if token & QTD_HALT == 0 {
+        return .None
+    }
+    .Some(if token & QTD_BABBLE != 0 {
+        os.drivers.usb.error.UsbError.Babble
+    } else if token & QTD_XACT_ERR != 0 {
+        os.drivers.usb.error.UsbError.Transaction
+    } else if token & QTD_BUF_ERR != 0 {
+        os.drivers.usb.error.UsbError.Buffer
+    } else {
+        os.drivers.usb.error.UsbError.Halted
+    })
+}
+
+pub fn EhciHost.write_setup(this: EhciHost, setup: os.drivers.usb.protocol.SetupPacket) needs { hw.Hw } {
+    this.write_buffer(SETUP_BUF_OFFSET, setup.encode())
+}
+
+pub fn EhciHost.write_buffer(this: EhciHost, offset: u64, bytes: [u8]) needs { hw.Hw } {
+    let data_page = this.mem.page(PAGE_DATA)
+    for index in 0..bytes.len() {
+        let byte = bytes[index]
+        hw.Hw.w8(data_page + offset + index, byte)
+    }
+}
+
+pub fn EhciHost.transfer_read(
+    mut this: EhciHost,
+    target: os.drivers.usb.device.UsbTarget,
+    setup: os.drivers.usb.protocol.SetupPacket,
+    mut out: [u8],
+) -> Result<(), os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    if out.len() > DESCRIPTOR_BUF_SIZE {
+        return .Err(os.drivers.usb.error.UsbError.Buffer)
+    }
+    this.write_setup(setup)
+    let data_page = this.mem.page(PAGE_DATA)
+    let schedule = this.mem.page(PAGE_SCHEDULE)
+    this.fill_qtd(QTD_SETUP_OFFSET, QTD_PID_SETUP, os.drivers.usb.protocol.SETUP_PACKET_SIZE.to_u16(), false, .Some(QTD_DATA_OFFSET), .Some(data_page + SETUP_BUF_OFFSET))
+    this.fill_qtd(QTD_DATA_OFFSET, QTD_PID_IN, out.len().to_u16(), true, .Some(QTD_STATUS_OFFSET), .Some(data_page + DESCRIPTOR_BUF_OFFSET))
+    this.fill_qtd(QTD_STATUS_OFFSET, QTD_PID_OUT, 0, true, .None, .None)
+    let chain: [u64] = if out.is_empty() {
+        os.drivers.usb.dma.write_dword_at(schedule + QTD_SETUP_OFFSET + QTD_NEXT, (schedule + QTD_STATUS_OFFSET).to_u32())
+        [QTD_SETUP_OFFSET, QTD_STATUS_OFFSET]
+    } else {
+        [QTD_SETUP_OFFSET, QTD_DATA_OFFSET, QTD_STATUS_OFFSET]
+    }
+    this.arm_control(target, QTD_SETUP_OFFSET)
+    this.await_completion(chain, this.control_timeout())?
+    for index in 0..out.len() {
+        out[index] = hw.Hw.r8(data_page + DESCRIPTOR_BUF_OFFSET + index)
+    }
+    .Ok(())
+}
+
+pub fn EhciHost.transfer_write(mut this: EhciHost, target: os.drivers.usb.device.UsbTarget, setup: os.drivers.usb.protocol.SetupPacket) -> Result<(), os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    this.write_setup(setup)
+    let data_page = this.mem.page(PAGE_DATA)
+    this.fill_qtd(QTD_SETUP_OFFSET, QTD_PID_SETUP, os.drivers.usb.protocol.SETUP_PACKET_SIZE.to_u16(), false, .Some(QTD_STATUS_OFFSET), .Some(data_page + SETUP_BUF_OFFSET))
+    this.fill_qtd(QTD_STATUS_OFFSET, QTD_PID_IN, 0, true, .None, .None)
+    this.arm_control(target, QTD_SETUP_OFFSET)
+    this.await_completion([QTD_SETUP_OFFSET, QTD_STATUS_OFFSET], this.control_timeout())
+}
+
+pub fn EhciHost.transfer_write_data(
+    mut this: EhciHost,
+    target: os.drivers.usb.device.UsbTarget,
+    setup: os.drivers.usb.protocol.SetupPacket,
+    data: [u8],
+) -> Result<(), os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    if data.len() > DESCRIPTOR_BUF_SIZE {
+        return .Err(os.drivers.usb.error.UsbError.Buffer)
+    }
+    if data.is_empty() {
+        return this.transfer_write(target, setup)
+    }
+    this.write_setup(setup)
+    this.write_buffer(DESCRIPTOR_BUF_OFFSET, data)
+    let data_page = this.mem.page(PAGE_DATA)
+    this.fill_qtd(QTD_SETUP_OFFSET, QTD_PID_SETUP, os.drivers.usb.protocol.SETUP_PACKET_SIZE.to_u16(), false, .Some(QTD_DATA_OFFSET), .Some(data_page + SETUP_BUF_OFFSET))
+    this.fill_qtd(QTD_DATA_OFFSET, QTD_PID_OUT, data.len().to_u16(), true, .Some(QTD_STATUS_OFFSET), .Some(data_page + DESCRIPTOR_BUF_OFFSET))
+    this.fill_qtd(QTD_STATUS_OFFSET, QTD_PID_IN, 0, true, .None, .None)
+    this.arm_control(target, QTD_SETUP_OFFSET)
+    this.await_completion([QTD_SETUP_OFFSET, QTD_DATA_OFFSET, QTD_STATUS_OFFSET], this.control_timeout())
+}
+
+pub fn EhciHost.power_ports(this: EhciHost, port_count: u64) needs { hw.Hw } {
+    os.utils.bootlog.log("USB: EHCI ports before power: ${this.port_snapshot(port_count)}\n")
+    let changed: bool = false
+    for port in 0..port_count {
+        if this.regs.read_port_sc(port) & os.drivers.usb.regs.PORT_SC_PPOWER == 0 {
+            this.regs.set_port_sc_bits(port, os.drivers.usb.regs.PORT_SC_PPOWER)
+            changed = true
+        }
+    }
+    if changed {
+        os.drivers.usb.delay_ms(PORT_POWER_MS)
+    }
+    let waited: u64 = 0
+    while waited < PORT_ATTACH_POLL_MS * PORT_ATTACH_POLLS.to_u64() && this.connected_ports(port_count) == 0 {
+        os.drivers.usb.delay_ms(PORT_ATTACH_POLL_MS)
+        waited += PORT_ATTACH_POLL_MS
+    }
+    os.utils.bootlog.log("USB: EHCI ports after ${waited} ms: ${this.port_snapshot(port_count)}\n")
+}
+
+pub fn EhciHost.connected_ports(this: EhciHost, port_count: u64) -> u64 needs { hw.Hw } {
+    [x1 for x1 in 0..port_count if this.regs.read_port_sc((x1)) & os.drivers.usb.regs.PORT_SC_CONNECT != 0].len()
+}
+
+pub fn EhciHost.port_snapshot(this: EhciHost, port_count: u64) -> str needs { hw.Hw } {
+    let text: str = rs.empty_str()
+    for port in 0..port_count {
+        if port > 0 {
+            text.push_scalar(' ')
+        }
+        text.push(rs.hex((this.regs.read_port_sc(port)).to_u64(), 8))
+    }
+    text
+}
+
+pub fn EhciHost.trace_ports(this: EhciHost, port_count: u64) -> u64 needs { hw.Hw } {
+    let powered: i32 = 0
+    let connected: u64 = 0
+    for port in 0..port_count {
+        let status = this.regs.read_port_sc(port)
+        if status & os.drivers.usb.regs.PORT_SC_PPOWER != 0 {
+            powered += 1
+        }
+        if status & os.drivers.usb.regs.PORT_SC_CONNECT != 0 {
+            connected += 1
+        }
+        if status & (os.drivers.usb.regs.PORT_SC_CONNECT | os.drivers.usb.regs.PORT_SC_PED | os.drivers.usb.regs.PORT_SC_POWNER) != 0 {
+            os.utils.bootlog.log("USB: EHCI port ${port}: PORTSC 0x${rs.hex((status).to_u64(), 8)} (${port_state(status)})\n")
+        }
+    }
+    os.utils.bootlog.log("USB: EHCI: ${port_count} port(s), ${powered} powered, ${connected} connected\n")
+    connected
+}
+
+pub fn EhciHost.hand_to_companion(mut this: EhciHost, port: u64) -> bool needs { hw.Hw } {
+    let before = this.regs.read_port_sc(port)
+    this.regs.write_port_sc(port, (before | os.drivers.usb.regs.PORT_SC_POWNER) & ~(os.drivers.usb.regs.PORT_SC_CSC | os.drivers.usb.regs.PORT_SC_PED | os.drivers.usb.regs.PORT_SC_PRESET))
+    os.drivers.usb.delay_ms(PORT_SETTLE_MS)
+    let status = this.regs.read_port_sc(port)
+    if status & os.drivers.usb.regs.PORT_SC_POWNER != 0 {
+        this.handovers += 1
+        os.utils.bootlog.log("USB: EHCI port ${port}: ${port_state(before)} device handed to companion controller\n")
+        true
+    } else {
+        os.utils.bootlog.log("USB: EHCI port ${port}: companion handover rejected, PORTSC 0x${rs.hex((status).to_u64(), 8)} (${port_state(status)})\n")
+        false
+    }
+}
+
+pub fn EhciHost.scan_ports(mut this: EhciHost, port_count: u64, trace: bool, progress: () -> ()) needs { hw.Hw } {
+    this.power_ports(port_count)
+    if trace {
+        let _ = this.trace_ports(port_count)
+    }
+    for port in 0..port_count {
+        if this.budget.expired() {
+            os.utils.bootlog.log("USB: EHCI scan budget exhausted, ${port_count - port} port(s) not scanned\n")
+            break
+        }
+        let status = this.regs.read_port_sc(port)
+        if status & os.drivers.usb.regs.PORT_SC_CONNECT == 0 {
+            this.claimed &= ~(1u16 << port.to_u16())
+            continue
+        }
+        if status & os.drivers.usb.regs.PORT_SC_POWNER != 0 {
+            this.claimed |= 1u16 << port.to_u16()
+            continue
+        }
+        if this.claimed & 1u16 << port.to_u16() != 0 {
+            continue
+        }
+        if this.regs.read_port_sc(port) & os.drivers.usb.regs.PORT_SC_PED == 0 {
+            this.regs.set_port_sc_bits(port, os.drivers.usb.regs.PORT_SC_PRESET)
+            os.drivers.usb.delay_ms(PORT_RESET_HOLD_MS)
+            this.regs.clear_port_sc_bits(port, os.drivers.usb.regs.PORT_SC_PRESET)
+            os.drivers.usb.delay_ms(PORT_SETTLE_MS)
+            if this.regs.read_port_sc(port) & os.drivers.usb.regs.PORT_SC_PED == 0 {
+                let status = this.regs.read_port_sc(port)
+                if status & os.drivers.usb.regs.PORT_SC_CONNECT == 0 {
+                    os.utils.bootlog.log("USB: EHCI port ${port}: device left during reset, PORTSC 0x${rs.hex((status).to_u64(), 8)}\n")
+                } else if this.hand_to_companion(port) {
+                    this.claimed |= 1u16 << port.to_u16()
+                } else {
+                    os.utils.bootlog.log("USB: EHCI port ${port}: not enabled after reset, PORTSC 0x${rs.hex((status).to_u64(), 8)} (${port_state(status)})\n")
+                }
+                continue
+            }
+        }
+        os.utils.bootlog.log("USB: EHCI port ${port}: high-speed device connected\n")
+        for attempt in 1..=2u32 {
+            progress()
+            match as_host(mut this, { mut host => os.drivers.usb.enumerate.enumerate(mut host, os.drivers.usb.device.DeviceSpeed.High, .None, port.to_u8() + 1) }) {
+                .Ok(_) => {
+                    this.claimed |= 1u16 << port.to_u16()
+                    break
+                }
+                .Err(error) => {
+                    let status = this.regs.read_port_sc(port)
+                    os.utils.bootlog.log("USB: EHCI port ${port}: attempt ${attempt} of 2: ${error}, PORTSC 0x${rs.hex((status).to_u64(), 8)} (${port_state(status)})\n")
+                    if this.regs.read_op(os.drivers.usb.regs.USBSTS) & os.drivers.usb.regs.USBSTS_HSE != 0 {
+                        os.utils.bootlog.log("USB: EHCI HSE detected, resetting controller\n")
+                        this.halt()
+                        if this.reset() {
+                            this.init_schedule()
+                            if this.run() {
+                                this.enable_async()
+                            }
+                        }
+                    }
+                    os.drivers.usb.delay_ms(PORT_RETRY_DELAY_MS)
+                    progress()
+                }
+            }
+        }
+    }
+}
+
+
+priv fn status_flags(status: u32) -> str {
+    let flags: Vec<str> = Vec.new()
+    if status & os.drivers.usb.regs.USBSTS_USBINT != 0 {
+        flags.push("interrupt")
+    }
+    if status & os.drivers.usb.regs.USBSTS_USBERRINT != 0 {
+        flags.push("error")
+    }
+    if status & os.drivers.usb.regs.USBSTS_PCD != 0 {
+        flags.push("port-change")
+    }
+    if status & os.drivers.usb.regs.USBSTS_FLR != 0 {
+        flags.push("frame-rollover")
+    }
+    if status & os.drivers.usb.regs.USBSTS_HSE != 0 {
+        flags.push("host-system-error")
+    }
+    if status & os.drivers.usb.regs.USBSTS_IAA != 0 {
+        flags.push("async-advance")
+    }
+    if status & os.drivers.usb.regs.USBSTS_HALT != 0 {
+        flags.push("halted")
+    }
+    if status & os.drivers.usb.regs.USBSTS_PS != 0 {
+        flags.push("periodic")
+    }
+    if status & os.drivers.usb.regs.USBSTS_ASS != 0 {
+        flags.push("async")
+    }
+    rs.join(flags, ", ")
+}
+
+priv fn qtd_flags(token: u32) -> str {
+    let flags: Vec<str> = Vec.new()
+    if token & QTD_ACTIVE != 0 {
+        flags.push("active")
+    }
+    if token & QTD_HALT != 0 {
+        flags.push("halted")
+    }
+    if token & QTD_BUF_ERR != 0 {
+        flags.push("buffer-error")
+    }
+    if token & QTD_BABBLE != 0 {
+        flags.push("babble")
+    }
+    if token & QTD_XACT_ERR != 0 {
+        flags.push("xact-error")
+    }
+    if token & QTD_MISSED != 0 {
+        flags.push("missed-microframe")
+    }
+    if token & QTD_SPLIT_STATE != 0 {
+        flags.push("complete-split")
+    }
+    if token & QTD_PING_STATE != 0 {
+        flags.push("ping-error")
+    }
+    let remaining = token >> QTD_BYTES_SHIFT & 0x7fff
+    if flags.is_empty() {
+        return "${remaining} byte(s) left"
+    }
+    let t1 = rs.join(flags, ", ")
+    "${t1}, ${remaining} byte(s) left"
+}
+
+priv fn port_state(status: u32) -> str {
+    let flags: Vec<str> = Vec.new()
+    if status & os.drivers.usb.regs.PORT_SC_CONNECT != 0 {
+        flags.push("connected")
+    }
+    if status & os.drivers.usb.regs.PORT_SC_PED != 0 {
+        flags.push("enabled")
+    }
+    if status & os.drivers.usb.regs.PORT_SC_PPOWER != 0 {
+        flags.push("powered")
+    }
+    if status & os.drivers.usb.regs.PORT_SC_POWNER != 0 {
+        flags.push("companion-owned")
+    }
+    if status & os.drivers.usb.regs.PORT_SC_PRESET != 0 {
+        flags.push("resetting")
+    }
+    if status & os.drivers.usb.regs.PORT_SC_LINE_K != 0 {
+        flags.push("line-k")
+    }
+    if status & os.drivers.usb.regs.PORT_SC_LINE_J != 0 {
+        flags.push("line-j")
+    }
+    rs.join(flags, ", ")
+}
+
+priv fn periodic_period(speed: os.drivers.usb.device.DeviceSpeed, interval: u8) -> u64 {
+    let frames: u64 = match speed {
+        os.drivers.usb.device.DeviceSpeed.High | os.drivers.usb.device.DeviceSpeed.Super => {
+            let microframes = 1u64 << (std.num.clamp(interval, 1, 16).to_u32() - 1).to_u64()
+            std.num.max((microframes / 8), 1)
+        }
+        os.drivers.usb.device.DeviceSpeed.Full | os.drivers.usb.device.DeviceSpeed.Low => std.num.max(interval.to_u64(), 1)
+    }
+    let frames = std.num.min(frames, 128)
+    1u64 << rs.ilog2_u64(frames).to_u64()
+}
+
+priv fn legacy_handoff(controller: os.drivers.pci.UsbController, eecp: u8) needs { hw.Hw } {
+    if eecp == 0 {
+        os.utils.bootlog.log("USB: EHCI legacy capability not found, EECP 0x00\n")
+        return
+    }
+    if eecp < 0x40 || eecp > 0xFB {
+        os.utils.bootlog.log("USB: EHCI legacy capability offset 0x${rs.hex((eecp).to_u64(), 2)} is outside config space\n")
+        return
+    }
+    let leg_sup = os.drivers.pci.read_config_u32(controller.bus, controller.device, controller.function, eecp)
+    if (leg_sup & os.drivers.usb.regs.LEGSUP_ID_MASK).to_u8() != os.drivers.usb.regs.EOC_ID_LEGACY {
+        os.utils.bootlog.log("USB: EHCI legacy capability at 0x${rs.hex((eecp).to_u64(), 2)} has id 0x${rs.hex((leg_sup & os.drivers.usb.regs.LEGSUP_ID_MASK).to_u64(), 2)}\n")
+        return
+    }
+    let leg_ctl = os.drivers.pci.read_config_u32(controller.bus, controller.device, controller.function, eecp + 4)
+    if leg_ctl != 0 {
+        os.drivers.pci.write_config_u32(controller.bus, controller.device, controller.function, eecp + 4, 0)
+        os.utils.bootlog.log("USB: EHCI legacy SMI enables cleared, USBLEGCTLSTS 0x${rs.hex((leg_ctl).to_u64(), 8)}\n")
+    }
+    if leg_sup & os.drivers.usb.regs.LEGSUP_BIOS_OWNED == 0 {
+        os.utils.bootlog.log("USB: EHCI legacy handoff not required\n")
+        return
+    }
+    os.drivers.pci.write_config_u32(controller.bus, controller.device, controller.function, eecp, leg_sup | os.drivers.usb.regs.LEGSUP_OS_OWNED)
+    os.drivers.pci.write_config_u32(controller.bus, controller.device, controller.function, eecp + 4, 0)
+    let released = os.task.wait_until(HANDOFF_TIMEOUT_MS, { => let state = os.drivers.pci.read_config_u32(controller.bus, controller.device, controller.function, eecp)
+        if state & os.drivers.usb.regs.LEGSUP_BIOS_OWNED == 0 {
+            .Some(true)
+        } else {
+            .None
+        } })
+    if released {
+        os.utils.bootlog.log("USB: EHCI legacy handoff complete\n")
+    } else {
+        let state = os.drivers.pci.read_config_u32(controller.bus, controller.device, controller.function, eecp)
+        os.utils.bootlog.log("USB: EHCI legacy handoff timed out, USBLEGSUP 0x${rs.hex((state).to_u64(), 8)}\n")
+    }
+}
+
+pub fn init(controller: os.drivers.pci.UsbController, budget: os.drivers.usb.Budget, progress: () -> ()) -> Option<EhciHost> needs { hw.Hw } {
+    let regs = os.drivers.usb.regs.EhciRegs.new(controller.base)
+    let hcsparams = regs.read32(os.drivers.usb.regs.CAP_HC_S_PARAMS)
+    let hccparams = regs.read32(os.drivers.usb.regs.CAP_HC_C_PARAMS)
+    let port_count = (hcsparams & os.drivers.usb.regs.HC_S_PARAMS_PORTS_MASK).to_u64()
+    os.utils.bootlog.log("USB: EHCI ${controller.bus}:${rs.hex_upper((controller.device).to_u64(), 2)}.${controller.function} MMIO 0x${rs.hex(controller.base, 0)}, ${port_count} port(s), HCSPARAMS 0x${rs.hex((hcsparams).to_u64(), 8)} (PPC ${rs.bool_u8(hcsparams & os.drivers.usb.regs.HC_S_PARAMS_PPC != 0)}, companion controllers ${hcsparams >> os.drivers.usb.regs.HC_S_PARAMS_N_CC_SHIFT & os.drivers.usb.regs.HC_S_PARAMS_N_CC_MASK}), HCCPARAMS 0x${rs.hex((hccparams).to_u64(), 8)} (64-bit ${rs.bool_u8(hccparams & os.drivers.usb.regs.HC_C_PARAMS_64BIT != 0)}, EECP 0x${rs.hex((((hccparams & os.drivers.usb.regs.HC_C_PARAMS_EECP_MASK) >> os.drivers.usb.regs.HC_C_PARAMS_EECP_SHIFT).to_u8()).to_u64(), 2)})\n")
+    let mem: os.drivers.usb.dma.DmaMemory = match os.drivers.usb.dma.DmaMemory.new(PAGE_COUNT) {
+        .Some(mem) => mem
+        .None => {
+            os.utils.bootlog.log("USB: EHCI failed to allocate schedule memory\n")
+            return .None
+        }
+    }
+    os.utils.bootlog.log("USB: EHCI ${controller.bus}:${rs.hex_upper((controller.device).to_u64(), 2)}.${controller.function} DMA 0x${rs.hex(mem.page(0), 8)}..0x${rs.hex(mem.page(PAGE_COUNT - 1) + PAGE_BYTES - 1, 8)}\n")
+    if mem.page(PAGE_COUNT - 1) + PAGE_BYTES > 0x1_0000_0000 {
+        os.utils.bootlog.log("USB: EHCI DMA memory is above 4 GiB, controller disabled\n")
+        return .None
+    }
+    let host = EhciHost {
+        regs,
+        location: (controller.bus, controller.device, controller.function),
+        mem,
+        addresses: os.drivers.usb.pool.AddressPool.new(os.drivers.usb.protocol.MAX_DEVICE_ADDRESS),
+        devices: Vec.new(),
+        pipes: Vec.new(),
+        claimed: 0,
+        attach_reported: 0,
+        handovers: 0,
+        diagnosed: false,
+        interrupt_polls: [0; 8],
+        interrupt_errors: [false; 8],
+        interrupt_microframe: [0; 8],
+        budget,
+    }
+    let eecp = ((hccparams & os.drivers.usb.regs.HC_C_PARAMS_EECP_MASK) >> os.drivers.usb.regs.HC_C_PARAMS_EECP_SHIFT).to_u8()
+    legacy_handoff(controller, eecp)
+    host.halt()
+    if !host.reset() {
+        os.utils.bootlog.log("USB: EHCI reset incomplete, controller disabled\n")
+        return .None
+    }
+    host.init_schedule()
+    if !host.run() {
+        return .None
+    }
+    host.enable_async()
+    host.idle_check()
+    host.scan_ports(port_count, true, progress)
+    .Some(host)
+}
+

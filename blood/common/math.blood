@@ -50,3 +50,25 @@ pub fn weekday(year: u32, month: u32, day: u32) -> u8 {
     ((y + y / 4 - y / 100 + y / 400 + OFFSETS[(month - 1).to_u64()] + day) % 7).to_u8()
 }
 
+
+/// The largest whole number whose square is not above `value`.
+pub fn isqrt(value: u32) -> u32 {
+    let root = 0u32
+    let bit = 1u32 << 15
+    while bit != 0 {
+        let next = root | bit
+        if next <= value / next {
+            root = next
+        }
+        bit >>= 1
+    }
+    root
+}
+
+test "the root is rounded down" {
+    for n in 0u32..2000 {
+        let r = isqrt(n)
+        assert r * r <= n && (r + 1) * (r + 1) > n
+    }
+    assert isqrt(std.u32.MAX) == 65535
+}

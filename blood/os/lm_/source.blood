@@ -1,0 +1,31 @@
+/// Reading model files from a disk. The model code is pure and gets bytes, never a file.
+namespace os.lm_.source
+
+pub struct ModelFile {
+    pub file: os.fs.volume.FileReader
+    pub drive: os.drivers.block.BlockDevice
+    pub len: u64
+}
+
+pub fn ModelFile.open(vfs: os.fs.vfs.VfsManager, target: str) -> Result<ModelFile, os.fs.error.FsError> needs { hw.Hw } {
+    let (file, drive) = vfs.open_with_drive(target)?
+    let len = file.size()
+    .Ok(ModelFile { file, drive, len })
+}
+
+/// Fills `out` from `offset` on.
+pub fn ModelFile.read_at(mut this: ModelFile, offset: u64, mut out: [u8]) -> Result<(), lm.source.SourceError> needs { hw.Hw } {
+    let end = (try offset.checked_add(out.len())).ok().ok_or(lm.source.SourceError.OutOfBounds)?
+    if end > this.len {
+        return .Err(.OutOfBounds)
+    }
+    let done: u64 = 0
+    while done < out.len() {
+        let count = this.file.read_at(this.drive, offset + done, mut out[done..]).map_err({ move _ => lm.source.SourceError.Io })?
+        if count == 0 {
+            return .Err(.OutOfBounds)
+        }
+        done += count
+    }
+    .Ok(())
+}

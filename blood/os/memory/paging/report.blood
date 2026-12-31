@@ -1,0 +1,28 @@
+namespace os.memory.paging.report
+
+pub fn lines(snapshot: os.memory.paging.PagingSnapshot) -> Vec<str> needs { hw.Hw } {
+    if !snapshot.active {
+        return [os.utils.i18n.tr(common.i18n.Msg.PagingInactive).clone()]
+    }
+    let lines: Vec<str> = Vec.with_capacity(4)
+    lines.push("${os.utils.i18n.tr(common.i18n.Msg.PagingCr3)} 0x${rs.hex(snapshot.cr3, 0)} | ${os.utils.i18n.tr(common.i18n.Msg.PagingTables)}")
+    let identity: str = "${os.utils.i18n.tr(common.i18n.Msg.PagingIdentity)} 0 .. ${os.utils.math.format_size(snapshot.identity_end)} | ${os.utils.i18n.tr(common.i18n.Msg.PagingPages)}"
+    if snapshot.extra_pages > 0 {
+        identity.push(" | ${os.utils.i18n.tr(common.i18n.Msg.PagingExtra)} ${os.utils.math.format_size(snapshot.extra_pages.saturating_mul(os.memory.paging.layout.LARGE_PAGE_SIZE))}")
+    }
+    lines.push(move identity)
+    let t1 = if snapshot.nx {
+        os.utils.i18n.tr(common.i18n.Msg.PagingNxOn)
+    } else {
+        os.utils.i18n.tr(common.i18n.Msg.PagingNxOff)
+    }
+    let t2 = if snapshot.nx {
+        os.utils.i18n.tr(common.i18n.Msg.PagingNxOn)
+    } else {
+        os.utils.i18n.tr(common.i18n.Msg.PagingNxOff)
+    }
+    lines.push("${t1} | ${os.utils.i18n.tr(common.i18n.Msg.PagingExec)} ${snapshot.exec_regions}")
+    lines.push("${os.utils.i18n.tr(common.i18n.Msg.PagingFrames)} ${snapshot.frames.allocated} ${os.utils.i18n.tr(common.i18n.Msg.PagingAllocated)}, ${snapshot.frames.free} ${os.utils.i18n.tr(common.i18n.Msg.PagingFree)}, ${snapshot.frames.total} ${os.utils.i18n.tr(common.i18n.Msg.PagingTotal)}")
+    lines
+}
+

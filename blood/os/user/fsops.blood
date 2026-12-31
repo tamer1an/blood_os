@@ -1,0 +1,38 @@
+/// Folder operations of the running program.
+namespace os.user.fsops
+
+priv fn map<T>(move result: Result<T, os.fs.error.FsError>) -> Result<T, u64> {
+    result.map_err({ move e => os.user.file.fs_errno(e) })
+}
+
+pub fn getcwd() -> str needs { hw.Hw } {
+    os.user.file.context().display()
+}
+
+pub fn chdir(path: str) -> Result<(), u64> needs { hw.Hw } {
+    os.user.file.set_context(map(os.user.file.vfs()?.change_dir_in(os.user.file.context(), path))?)
+    .Ok(())
+}
+
+pub fn mkdir(path: str) -> Result<(), u64> needs { hw.Hw } {
+    let _ = map(os.user.file.vfs()?.create_dir_in(os.user.file.context(), path))?
+    .Ok(())
+}
+
+pub fn unlink(path: str) -> Result<(), u64> needs { hw.Hw } {
+    map(os.user.file.vfs()?.delete_file_in(os.user.file.context(), path))
+}
+
+pub fn rmdir(path: str) -> Result<(), u64> needs { hw.Hw } {
+    map(os.user.file.vfs()?.delete_dir_in(os.user.file.context(), path))
+}
+
+/// Switches to another drive and describes it in `buffer`; `ERANGE` when the text does not fit.
+pub fn drive(id: u8, number: Option<u32>, mut buffer: [u8]) -> Result<u64, u64> needs { hw.Hw } {
+    let next: Option<os.fs.context.FsContext> = .None
+    let count = os.sysinfo.drive_report_in(os.user.file.vfs()?, os.user.file.context(), id, number, mut next, mut buffer)
+    if next is .Some(context) {
+        os.user.file.set_context(context.clone())
+    }
+    count.ok_or(os.user.abi.ERANGE)
+}

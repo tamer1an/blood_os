@@ -1,0 +1,66 @@
+/// Which parts of the kernel stay visible while a user program runs, and what each part of the
+/// kernel image may be used for.
+namespace os.kpti
+
+/// Takes write access away from kernel code and constants, and execute access from its data.
+pub fn protect_image(base: u64, size: u64) -> Result<(), str> needs { hw.Hw } {
+    if base == 0 || size == 0 {
+        return .Err("kernel image bounds are unavailable")
+    }
+    let headers = hw.bytes(base, std.num.min(size, os.memory.paging.layout.PAGE_SIZE))
+    let ranges = image_ranges(os.image.sections(headers)?, base, size)?
+    if !os.memory.paging.protect_ranges(ranges) {
+        return .Err("the kernel image cannot be write-protected")
+    }
+    .Ok(())
+}
+
+/// The whole image in order: the given read-only sections, writable data between them.
+priv fn image_ranges(move sections: Vec<os.image.ImageSection>, base: u64, size: u64) -> Result<Vec<os.memory.paging.KptiRange>, str> {
+    let page = os.memory.paging.layout.PAGE_SIZE
+    sections.sort_by_key({ s => s.offset })
+    let ranges: Vec<os.memory.paging.KptiRange> = Vec.new()
+    let at: u64 = 0
+    for s in sections {
+        let end = os.memory.paging.layout.align_up(s.offset.saturating_add(s.len), page)
+        if s.offset % page != 0 || s.offset < at || end > os.memory.paging.layout.align_up(size, page) {
+            return .Err("kernel image sections overlap or leave the image")
+        }
+        if s.offset > at {
+            ranges.push(os.memory.paging.KptiRange { start: base + at, len: s.offset - at, writable: true, executable: false })
+        }
+        ranges.push(os.memory.paging.KptiRange { start: base + s.offset, len: end - s.offset, writable: s.writable, executable: s.executable })
+        at = end
+    }
+    if at < size {
+        ranges.push(os.memory.paging.KptiRange { start: base + at, len: size - at, writable: true, executable: false })
+    }
+    .Ok(ranges)
+}
+
+/// Builds the page tables programs run on for CPU `index`: the entry code, the IDT and this CPU's
+/// own tables and stacks. No kernel data is mapped.
+pub fn enable_cpu(index: u64) -> Result<(), str> needs { hw.Hw } {
+    let entry = hw.Hw.symbol(hw.SYM_ENTRY_START)
+    let ranges: Vec<os.memory.paging.KptiRange> = [
+        os.memory.paging.KptiRange { start: entry, len: hw.Hw.symbol(hw.SYM_ENTRY_END) - entry, writable: false, executable: true },
+        os.interrupts.idt.range(),
+    ]
+    rs.extend(mut ranges, os.interrupts.gdt.ranges(index))
+    let user = os.memory.paging.init_cpu_root(index, ranges).ok_or("paging: cannot build the user page tables")?
+    os.utils.bootlog.log("KPTI: cpu ${index} user CR3 0x${rs.hex(user, 0)}, kernel CR3 0x${rs.hex(os.memory.paging.kernel_cr3(), 0)}\n")
+    .Ok(())
+}
+
+test "the image splits into code, constants and data" {
+    let sections: Vec<os.image.ImageSection> = [
+        os.image.ImageSection { offset: 0x3000, len: 0x10, writable: false, executable: false },
+        os.image.ImageSection { offset: 0x1000, len: 0x1234, writable: false, executable: true },
+    ]
+    let r = rs.unwrap_ok(image_ranges(sections, 0x10_0000, 0x6000))
+    assert r.len() == 4
+    assert r[0].start == 0x10_0000 && r[0].len == 0x1000 && r[0].writable && !r[0].executable
+    assert r[1].len == 0x2000 && r[1].executable && !r[1].writable
+    assert r[2].start == 0x10_3000 && r[2].len == 0x1000 && !r[2].writable && !r[2].executable
+    assert r[3].len == 0x2000 && r[3].writable
+}

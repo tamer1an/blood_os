@@ -1,0 +1,23 @@
+namespace os.drivers.pci_caps
+
+test "rejects reserved and unaligned offsets" {
+    let visited = 0
+    assert next_offset(0x00, mut visited) == .None
+    assert next_offset(0x3C, mut visited) == .None
+    assert next_offset(0x01, mut visited) == .None
+}
+
+test "accepts aligned offsets and masks low bits" {
+    let visited = 0
+    assert next_offset(0x40, mut visited) == .Some(0x40)
+    assert next_offset(0xFF, mut visited) == .Some(0xFC)
+}
+
+test "stops on repeated offsets" {
+    let visited = 0
+    assert next_offset(0x40, mut visited) == .Some(0x40)
+    assert next_offset(0x40, mut visited) == .None
+    assert next_offset(0xFC, mut visited) == .Some(0xFC)
+    assert next_offset(0xFC, mut visited) == .None
+}
+

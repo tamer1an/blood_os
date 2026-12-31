@@ -1,0 +1,72 @@
+namespace os.drivers.ata_identify
+
+priv fn words_with(model: str) -> [u16; 256] {
+    let words = [0u16; 256]
+    let text: Vec<u8> = Vec.filled(MODEL_WORDS * 2, 0x20u8)
+    rs.copy(mut text[..model.len()], model)
+    for i in 0..MODEL_WORDS {
+        words[MODEL_WORD + i] = text[2 * i].to_u16() << 8 | text[2 * i + 1].to_u16()
+    }
+    words
+}
+
+test "prefers lba48 capacity" {
+    let words = words_with("Samsung SSD")
+    words[LBA28_WORD] = 0xFFFF
+    words[LBA28_WORD + 1] = 0x0FFF
+    words[SUPPORTED_WORD] = LBA48_FLAG
+    words[ENABLED_WORD] = LBA48_FLAG
+    words[LBA48_WORD] = 0x1234
+    words[LBA48_WORD + 1] = 0x5678
+    words[LBA48_WORD + 2] = 0x0000
+    words[LBA48_WORD + 3] = 0x0000
+    let info = rs.unwrap(parse(words))
+    assert info.lba48
+    assert info.sectors == 0x5678_1234
+}
+
+test "falls back to lba28 without support" {
+    let words = words_with("Old Disk")
+    words[LBA28_WORD] = 0x0000
+    words[LBA28_WORD + 1] = 0x0020
+    words[LBA48_WORD] = 0xFFFF
+    let info = rs.unwrap(parse(words))
+    assert !info.lba48
+    assert info.sectors == 0x0020_0000
+}
+
+test "ignores lba48 when disabled by drive" {
+    let words = words_with("Half Way")
+    words[LBA28_WORD + 1] = 0x0010
+    words[SUPPORTED_WORD] = LBA48_FLAG
+    words[LBA48_WORD] = 0x8000
+    let info = rs.unwrap(parse(words))
+    assert !info.lba48
+    assert info.sectors == 0x0010_0000
+}
+
+test "clamps capacity to addressable range" {
+    let words = words_with("Big Disk")
+    words[SUPPORTED_WORD] = LBA48_FLAG
+    words[ENABLED_WORD] = LBA48_FLAG
+    words[LBA48_WORD + 3] = 0x0001
+    let info = rs.unwrap(parse(words))
+    assert info.sectors == u32.MAX
+}
+
+test "keeps a minimal size when drive reports nothing" {
+    let words = words_with("Zero Disk")
+    let info = rs.unwrap(parse(words))
+    assert info.sectors == FALLBACK_SECTORS
+}
+
+test "trims and cleans the model" {
+    let words = words_with("  Test Drive  ")
+    assert model(words) == "Test Drive"
+}
+
+test "rejects truncated identify data" {
+    let words = [0u16; 100]
+    assert parse(words).is_none()
+}
+

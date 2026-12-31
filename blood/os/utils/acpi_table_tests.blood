@@ -1,0 +1,25 @@
+namespace os.utils.acpi_table
+
+test "rejects lengths outside the safe window" {
+    assert bounded_length(0, HEADER_BYTES) == .None
+    assert bounded_length(35, HEADER_BYTES) == .None
+    assert bounded_length(36, HEADER_BYTES) == .Some(36)
+    assert bounded_length(MAX_TABLE_BYTES.to_u32(), HEADER_BYTES) == .Some(MAX_TABLE_BYTES)
+    assert bounded_length(MAX_TABLE_BYTES.to_u32() + 1, HEADER_BYTES) == .None
+    assert bounded_length(std.u32.MAX, HEADER_BYTES) == .None
+}
+
+test "rejects entry overflow and truncation" {
+    assert entry_end(10, 2, 20) == .Some(12)
+    assert entry_end(10, 11, 20) == .None
+    assert entry_end(std.u64.MAX, 2, 100) == .None
+    assert entry_end(0, 0, 0) == .Some(0)
+}
+
+test "rejects invalid entry addresses" {
+    assert !valid_entry_address(0, HEADER_BYTES)
+    assert !valid_entry_address(0x1000, HEADER_BYTES - 1)
+    assert !valid_entry_address(std.u64.MAX - 8, HEADER_BYTES)
+    assert valid_entry_address(0x1000, HEADER_BYTES)
+}
+

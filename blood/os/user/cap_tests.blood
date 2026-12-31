@@ -1,0 +1,66 @@
+namespace os.user.cap
+
+test "every defined capability is known" {
+    assert CapSet.KNOWN == 127
+    assert CapSet.all_().bits() == CapSet.KNOWN
+    assert CapSet.from_bits(0).bits() == 0
+}
+
+test "bits are single and distinct" {
+    let caps = [
+        CAP_SYS_BOOT, CAP_SYS_RAWIO, CAP_SYS_MOUNT, CAP_SYS_TIME,
+        CAP_KILL, CAP_SYS_PTRACE, CAP_SYS_TTY_CONFIG,
+    ]
+    for index in 0..caps.len() {
+        let left = caps[index]
+        assert left != 0 && left & (left - 1) == 0
+        let v2 = caps[index + 1..]
+        for right in v2 {
+            assert left & right == 0
+        }
+    }
+}
+
+test "full set contains every known bit" {
+    let all_ = CapSet.all_()
+    assert all_.contains(CAP_SYS_BOOT)
+    assert all_.contains(CAP_SYS_RAWIO)
+    assert all_.contains(CAP_SYS_MOUNT)
+    assert all_.contains(CAP_SYS_TIME)
+    assert all_.contains(CAP_KILL)
+    assert all_.contains(CAP_SYS_PTRACE)
+    assert all_.contains(CAP_SYS_TTY_CONFIG)
+    assert !CapSet.from_bits(0).contains(CAP_SYS_BOOT)
+    assert !all_.contains(0)
+    assert !all_.contains(1u64 << 20)
+}
+
+test "dropping is irreversible and keeps other bits" {
+    let caps = CapSet.all_()
+    assert caps.drop_bits(CAP_SYS_BOOT)
+    assert !caps.contains(CAP_SYS_BOOT)
+    assert caps.contains(CAP_SYS_TTY_CONFIG)
+    assert caps.drop_bits(CAP_SYS_BOOT | CAP_SYS_MOUNT)
+    assert !caps.contains(CAP_SYS_MOUNT)
+    assert caps.bits() == CapSet.KNOWN & ~(CAP_SYS_BOOT | CAP_SYS_MOUNT)
+}
+
+test "unknown bits are rejected without changes" {
+    let caps = CapSet.all_()
+    assert !caps.drop_bits(1u64 << 40)
+    assert !caps.drop_bits(CAP_SYS_BOOT | 1u64 << 40)
+    assert caps == CapSet.all_()
+}
+
+test "from bits ignores unknown bits" {
+    assert CapSet.from_bits(u64.MAX).bits() == CapSet.KNOWN
+    assert CapSet.from_bits(CAP_SYS_BOOT).bits() == CAP_SYS_BOOT
+    assert CapSet.from_bits(1u64 << 40).bits() == 0
+}
+
+test "dropping nothing succeeds" {
+    let caps = CapSet.all_()
+    assert caps.drop_bits(0)
+    assert caps == CapSet.all_()
+}
+

@@ -1,0 +1,2342 @@
+namespace os.drivers.usb.hcd_xhci
+
+priv const TRB_SIZE: u64 = 16
+
+priv const RING_TRBS: u64 = 256
+
+priv const RING_USABLE: u64 = RING_TRBS - 1
+
+priv const EVENT_TRBS: u64 = 256
+
+priv const EVENT_QUEUE_LIMIT: u64 = 64
+
+priv const INTERRUPT_TRBS: u64 = 16
+
+priv const INTERRUPT_SLOT_BYTES: u64 = 32
+
+priv const DESYNC_LOG_LIMIT: u32 = 8
+
+priv const DESYNC_LOG_PERIOD: u32 = 64
+
+priv const TRB_NORMAL: u32 = 1
+
+priv const TRB_SETUP: u32 = 2
+
+priv const TRB_DATA: u32 = 3
+
+priv const TRB_STATUS: u32 = 4
+
+priv const TRB_LINK: u32 = 6
+
+priv const TRB_ENABLE_SLOT: u32 = 9
+
+priv const TRB_DISABLE_SLOT: u32 = 10
+
+priv const TRB_ADDRESS_DEVICE: u32 = 11
+
+priv const TRB_CONFIGURE_ENDPOINT: u32 = 12
+
+priv const TRB_EVALUATE_CONTEXT: u32 = 13
+
+priv const TRB_RESET_ENDPOINT: u32 = 14
+
+priv const TRB_STOP_ENDPOINT: u32 = 15
+
+priv const TRB_SET_DEQUEUE: u32 = 16
+
+priv const TRB_NOOP_COMMAND: u32 = 23
+
+priv const TRB_TRANSFER_EVENT: u32 = 32
+
+priv const TRB_COMMAND_COMPLETION: u32 = 33
+
+priv const TRB_CYCLE: u32 = 1u32 << 0
+
+priv const TRB_TC: u32 = 1u32 << 1
+
+priv const TRB_IOC: u32 = 1u32 << 5
+
+priv const TRB_IDT: u32 = 1u32 << 6
+
+priv const TRB_DIR_IN: u32 = 1u32 << 16
+
+priv const TRB_TYPE_SHIFT: u32 = 10
+
+priv const TRB_TRT_SHIFT: u32 = 16
+
+priv const TRB_EP_INDEX_SHIFT: u32 = 16
+
+priv const COMP_SUCCESS: u8 = 1
+
+priv const COMP_USB_TRANSACTION: u8 = 4
+
+priv const COMP_TRB: u8 = 5
+
+priv const COMP_STALL: u8 = 6
+
+priv const COMP_NO_SLOTS: u8 = 9
+
+priv const COMP_SHORT_PACKET: u8 = 13
+
+priv const COMP_PARAMETER: u8 = 17
+
+priv const COMP_CONTEXT_STATE: u8 = 19
+
+priv const SLOT_SPEED_FULL: u32 = 1
+
+priv const SLOT_SPEED_LOW: u32 = 2
+
+priv const SLOT_SPEED_HIGH: u32 = 3
+
+priv const SLOT_SPEED_SUPER: u32 = 4
+
+priv const SLOT_CONTEXT_ENTRIES_SHIFT: u32 = 27
+
+priv const SLOT_ROOT_PORT_SHIFT: u32 = 16
+
+priv const SLOT_CONTEXT_ENTRIES_MASK: u32 = 0x1f
+
+priv const SLOT_ROOT_PORT_MASK: u32 = 0xff
+
+priv const SLOT_DEVICE_ADDRESS_MASK: u32 = 0xff
+
+priv const EP_TYPE_CONTROL: u32 = 4
+
+priv const EP_TYPE_BULK_OUT: u32 = 2
+
+priv const EP_TYPE_BULK_IN: u32 = 6
+
+priv const EP_TYPE_INTERRUPT_OUT: u32 = 3
+
+priv const EP_TYPE_INTERRUPT_IN: u32 = 7
+
+priv const EP_CERR_SHIFT: u32 = 1
+
+priv const EP_TYPE_SHIFT: u32 = 3
+
+priv const EP_MAX_PACKET_SHIFT: u32 = 16
+
+priv const EP_INTERVAL_SHIFT: u32 = 16
+
+priv const EP_DCS: u32 = 1
+
+priv const EP_STATE_MASK: u32 = 0x7
+
+priv const EP_STATE_DISABLED: u8 = 0
+
+priv const EP_STATE_RUNNING: u8 = 1
+
+priv const EP_STATE_HALTED: u8 = 2
+
+priv const EP_STATE_STOPPED: u8 = 3
+
+priv const EP_STATE_ERROR: u8 = 4
+
+priv const SLOT_STATE_SHIFT: u32 = 27
+
+priv const SLOT_STATE_MASK: u32 = 0x1f
+
+priv const SLOT_STATE_DISABLED: u8 = 0
+
+priv const SLOT_FLAG: u32 = 1u32 << 0
+
+priv const EP0_FLAG: u32 = 1u32 << 1
+
+priv const CRCR_ADDR_MASK: u64 = ~0x3f
+
+priv const HALT_TIMEOUT_MS: u64 = 500
+
+priv const RESET_TIMEOUT_MS: u64 = 1000
+
+priv const HANDOFF_TIMEOUT_MS: u64 = 1000
+
+priv const COMMAND_TIMEOUT_MS: u64 = 500
+
+priv const CONTROL_TIMEOUT_MS: u64 = 1000
+
+priv const RECOVERY_TIMEOUT_MS: u64 = 250
+
+priv const BULK_TIMEOUT_MS: u64 = 2000
+
+priv const PORT_RESET_TIMEOUT_MS: u64 = 400
+
+priv const PORT_TRACE_STEP_MS: u64 = 10
+
+priv const PORT_SETTLE_MS: u64 = 50
+
+priv const PORT_POWER_MS: u64 = 100
+
+priv const PORT_POWER_OFF_MS: u64 = 50
+
+priv const PORT_RESUME_MS: u64 = 20
+
+priv const PORT_RESUME_TIMEOUT_MS: u64 = 100
+
+priv const PORT_RECONNECT_TIMEOUT_MS: u64 = 250
+
+priv const PORT_CONNECT_TIMEOUT_MS: u64 = 1000
+
+priv const PORT_SCAN_TOTAL_MS: u64 = 3_000
+
+priv const EVENT_POLL_MS: u64 = 1
+
+priv const EVENT_SPIN_US: u64 = 50
+
+priv const BULK_BUFFER_PAGES: u64 = 16
+
+priv const BULK_BUFFER_BYTES: u64 = BULK_BUFFER_PAGES * os.drivers.usb.dma.DMA_PAGE_BYTES
+
+priv const CRCR_ATTEMPTS: u32 = 3
+
+priv const CRCR_RETRY_MS: u64 = 2
+
+priv const PORT_ATTEMPTS: u8 = 2
+
+priv const XECP_MAX_RECORDS: u64 = 32
+
+priv fn read_dword(address: u64) -> u32 needs { hw.Hw } {
+    hw.Hw.r32(address)
+}
+
+priv fn write_dword(address: u64, value: u32) needs { hw.Hw } {
+    hw.Hw.w32(address, value)
+}
+
+priv fn read_qword(address: u64) -> u64 needs { hw.Hw } {
+    hw.Hw.r64(address)
+}
+
+priv fn write_qword(address: u64, value: u64) needs { hw.Hw } {
+    write_dword(address, value.to_u32())
+    write_dword(address + 4, (value >> 32).to_u32())
+}
+
+priv fn spin_for(cycles: u64) needs { hw.Hw } {
+    let deadline = os.utils.timer.read_tsc().saturating_add(cycles)
+    while os.utils.timer.read_tsc() < deadline {
+        hw.Hw.pause()
+    }
+}
+
+priv fn write_bytes(address: u64, data: [u8]) needs { hw.Hw } {
+    for offset in 0..data.len() {
+        let byte = data[offset]
+        hw.Hw.w8(address + offset, byte)
+    }
+}
+
+priv fn read_bytes(address: u64, mut out: [u8]) needs { hw.Hw } {
+    for offset in 0..out.len() {
+        out[offset] = hw.Hw.r8(address + offset)
+    }
+}
+
+priv fn completion_error(code: u8) -> Option<os.drivers.usb.error.UsbError> {
+    match code {
+        COMP_SUCCESS | COMP_SHORT_PACKET => .None
+        COMP_STALL => .Some(os.drivers.usb.error.UsbError.Halted)
+        COMP_NO_SLOTS | COMP_CONTEXT_STATE => .Some(os.drivers.usb.error.UsbError.NoAddress)
+        _ => .Some(os.drivers.usb.error.UsbError.Transaction)
+    }
+}
+
+priv fn completion_label(code: u8) -> str {
+    match code {
+        COMP_SUCCESS => "success"
+        COMP_USB_TRANSACTION => "USB Transaction Error"
+        COMP_TRB => "TRB Error"
+        COMP_STALL => "Stall Error"
+        COMP_NO_SLOTS => "No Slots Available"
+        COMP_SHORT_PACKET => "Short Packet"
+        COMP_PARAMETER => "Parameter Error"
+        COMP_CONTEXT_STATE => "Context State Error"
+        _ => "error"
+    }
+}
+
+priv fn setup_display(setup: os.drivers.usb.protocol.SetupPacket) -> str {
+    let raw = setup.encode()
+    "setup ${rs.hex((raw[0]).to_u64(), 2)} ${rs.hex((raw[1]).to_u64(), 2)} 0x${rs.hex((std.bytes.load_u16_le(raw, 2)).to_u64(), 4)} 0x${rs.hex((std.bytes.load_u16_le(raw, 4)).to_u64(), 4)} 0x${rs.hex((std.bytes.load_u16_le(raw, 6)).to_u64(), 4)}"
+}
+
+priv fn error_label(error: os.drivers.usb.error.UsbError) -> str {
+    match error {
+        os.drivers.usb.error.UsbError.Timeout => "timeout"
+        os.drivers.usb.error.UsbError.Halted => "halted"
+        os.drivers.usb.error.UsbError.Babble => "babble"
+        os.drivers.usb.error.UsbError.Transaction => "transaction"
+        os.drivers.usb.error.UsbError.Buffer => "buffer"
+        os.drivers.usb.error.UsbError.NoDevice => "no device"
+        os.drivers.usb.error.UsbError.NoAddress => "no address"
+        os.drivers.usb.error.UsbError.NoMemory => "no memory"
+        os.drivers.usb.error.UsbError.Unsupported => "unsupported"
+    }
+}
+
+priv fn state_label(state: u8) -> str {
+    match state {
+        EP_STATE_DISABLED => "Disabled"
+        EP_STATE_RUNNING => "Running"
+        EP_STATE_HALTED => "Halted"
+        EP_STATE_STOPPED => "Stopped"
+        EP_STATE_ERROR => "Error"
+        _ => "Unknown"
+    }
+}
+
+priv fn speed_value(speed: os.drivers.usb.device.DeviceSpeed) -> u32 {
+    match speed {
+        os.drivers.usb.device.DeviceSpeed.Full => SLOT_SPEED_FULL
+        os.drivers.usb.device.DeviceSpeed.Low => SLOT_SPEED_LOW
+        os.drivers.usb.device.DeviceSpeed.High => SLOT_SPEED_HIGH
+        os.drivers.usb.device.DeviceSpeed.Super => SLOT_SPEED_SUPER
+    }
+}
+
+priv fn endpoint_id(address: u8) -> u8 {
+    (address & 0x0f) * 2 + rs.bool_u8(address & 0x80 != 0)
+}
+
+priv fn endpoint_interval(speed: os.drivers.usb.device.DeviceSpeed, interval: u8) -> u8 {
+    match speed {
+        os.drivers.usb.device.DeviceSpeed.High | os.drivers.usb.device.DeviceSpeed.Super => std.num.clamp(interval, 1, 16) - 1
+        os.drivers.usb.device.DeviceSpeed.Full | os.drivers.usb.device.DeviceSpeed.Low => {
+            let microframes = std.num.max(interval, 1).to_u32() * 8
+            let exponent = 31 - microframes.leading_zeros()
+            std.num.clamp(exponent, 3, 10).to_u8()
+        }
+    }
+}
+
+@derive(Copy, Default)
+pub struct Trb {
+    pub param: u64
+    pub status: u32
+    pub control: u32
+}
+
+pub fn Trb.new(trb_type: u32, param: u64) -> Trb {
+    Trb { param, status: 0, control: trb_type << TRB_TYPE_SHIFT }
+}
+
+pub fn Trb.with(this0: Trb, bits: u32) -> Trb {
+    let this: Trb = this0
+    this.control |= bits
+    this
+}
+
+pub fn Trb.cycle(this0: Trb, cycle: bool) -> Trb {
+    let this: Trb = this0
+    if cycle {
+        this.control |= TRB_CYCLE
+    } else {
+        this.control &= ~TRB_CYCLE
+    }
+    this
+}
+
+pub fn Trb.link(target: u64, cycle: bool) -> Trb {
+    Trb.new(TRB_LINK, target).with(TRB_TC).cycle(cycle)
+}
+
+pub fn Trb.command(trb_type: u32, slot: u8, param: u64, extra: u32) -> Trb {
+    Trb.new(trb_type, param).with(slot.to_u32() << 24 | extra)
+}
+
+
+pub struct TrbRing {
+    pub mem: os.drivers.usb.dma.DmaMemory
+    pub enqueue: u64
+    pub cycle: bool
+}
+
+pub fn TrbRing.new() -> Option<TrbRing> needs { hw.Hw } {
+    let ring = TrbRing { mem: os.drivers.usb.dma.DmaMemory.new(1)?, enqueue: 0, cycle: true }
+    ring.write(RING_USABLE, Trb.link(ring.base(), ring.cycle))
+    .Some(ring)
+}
+
+pub fn TrbRing.base(this: TrbRing) -> u64 {
+    this.mem.page(0)
+}
+
+pub fn TrbRing.write(this: TrbRing, index: u64, trb: Trb) needs { hw.Hw } {
+    let address = this.base() + index * TRB_SIZE
+    write_qword(address, trb.param)
+    write_dword(address + 8, trb.status)
+    write_dword(address + 12, trb.control)
+}
+
+pub fn TrbRing.push(mut this: TrbRing, trb: Trb) -> u64 needs { hw.Hw } {
+    if this.enqueue >= RING_USABLE {
+        this.write(RING_USABLE, Trb.link(this.base(), this.cycle))
+        this.enqueue = 0
+        this.cycle = !this.cycle
+    }
+    let index = this.enqueue
+    this.write(index, trb.cycle(this.cycle))
+    this.enqueue += 1
+    this.base() + index * TRB_SIZE
+}
+
+pub fn TrbRing.next_dequeue(mut this: TrbRing) -> (u64, bool) needs { hw.Hw } {
+    if this.enqueue >= RING_USABLE {
+        this.write(RING_USABLE, Trb.link(this.base(), this.cycle))
+        this.enqueue = 0
+        this.cycle = !this.cycle
+    }
+    (this.base() + this.enqueue * TRB_SIZE, this.cycle)
+}
+
+pub fn TrbRing.peek_dequeue(this: TrbRing) -> (u64, bool) {
+    if this.enqueue >= RING_USABLE {
+        (this.base(), !this.cycle)
+    } else {
+        (this.base() + this.enqueue * TRB_SIZE, this.cycle)
+    }
+}
+
+
+@derive(Copy)
+pub struct Event {
+    pub pointer: u64
+    pub status: u32
+    pub control: u32
+}
+
+pub fn Event.kind(this: Event) -> u32 {
+    this.control >> TRB_TYPE_SHIFT & 0x3f
+}
+
+pub fn Event.completion(this: Event) -> u8 {
+    (this.status >> 24 & 0xff).to_u8()
+}
+
+pub fn Event.slot(this: Event) -> u8 {
+    (this.control >> 24 & 0xff).to_u8()
+}
+
+pub fn Event.endpoint(this: Event) -> u8 {
+    (this.control >> 16 & 0x1f).to_u8()
+}
+
+pub fn Event.residual(this: Event) -> u64 {
+    (this.status & 0x00ff_ffff).to_u64()
+}
+
+pub fn Event.pointer(this: Event) -> u64 {
+    this.pointer
+}
+
+
+pub struct EventRing {
+    pub segment: os.drivers.usb.dma.DmaMemory
+    pub erst: os.drivers.usb.dma.DmaMemory
+    pub dequeue: u64
+    pub cycle: bool
+}
+
+pub fn EventRing.new() -> Option<EventRing> needs { hw.Hw } {
+    .Some(EventRing {
+        segment: os.drivers.usb.dma.DmaMemory.new(1)?,
+        erst: os.drivers.usb.dma.DmaMemory.new(1)?,
+        dequeue: 0,
+        cycle: true,
+    })
+}
+
+pub fn EventRing.segment_base(this: EventRing) -> u64 {
+    this.segment.page(0)
+}
+
+pub fn EventRing.erst_base(this: EventRing) -> u64 {
+    this.erst.page(0)
+}
+
+pub fn EventRing.prepare(this: EventRing) needs { hw.Hw } {
+    let base = this.segment_base()
+    write_qword(this.erst_base(), base)
+    write_dword(this.erst_base() + 8, EVENT_TRBS.to_u32())
+    write_dword(this.erst_base() + 12, 0)
+}
+
+pub fn EventRing.dequeue_address(this: EventRing) -> u64 {
+    this.segment_base() + this.dequeue * TRB_SIZE
+}
+
+pub fn EventRing.pop(mut this: EventRing) -> Option<Event> needs { hw.Hw } {
+    let address = this.dequeue_address()
+    let control = read_dword(address + 12)
+    if (control & TRB_CYCLE != 0) != this.cycle {
+        return .None
+    }
+    let event = Event { pointer: read_qword(address), status: read_dword(address + 8), control }
+    this.dequeue += 1
+    if this.dequeue >= EVENT_TRBS {
+        this.dequeue = 0
+        this.cycle = !this.cycle
+    }
+    .Some(event)
+}
+
+
+pub struct Slot {
+    pub id: u8
+    pub contexts: os.drivers.usb.dma.DmaMemory
+    pub ep0: TrbRing
+    pub slot_ctx: [u32; 4]
+    pub entries: u8
+    pub ep0_mps: u16
+}
+
+priv fn Slot.empty() -> Slot {
+    let nothing = os.drivers.usb.dma.DmaMemory { phys_base: 0 }
+    Slot { id: 0, contexts: nothing.clone(), ep0: TrbRing { mem: nothing, enqueue: 0, cycle: true }, slot_ctx: [0u32; 4], entries: 0, ep0_mps: 0 }
+}
+
+pub fn Slot.device_context(this: Slot) -> u64 {
+    this.contexts.page(0)
+}
+
+pub fn Slot.input_context(this: Slot) -> u64 {
+    this.contexts.page(1)
+}
+
+
+pub struct InterruptState {
+    pub outstanding: Vec<(u64, u64)>
+    pub ready: Vec<(u64, u64)>
+    pub desync: bool
+    pub desync_count: u32
+}
+
+pub fn InterruptState.new() -> InterruptState {
+    InterruptState {
+        outstanding: Vec.with_capacity(INTERRUPT_TRBS),
+        ready: Vec.with_capacity(INTERRUPT_TRBS),
+        desync: false,
+        desync_count: 0,
+    }
+}
+
+
+pub struct XhciPipe {
+    pub pipe: os.drivers.usb.device.Pipe
+    pub ring: TrbRing
+    pub slot: u8
+    pub dci: u8
+    pub interrupt: Option<InterruptState>
+}
+
+pub struct PortProtocol {
+    pub revision: u8
+    pub first: u64
+    pub count: u64
+}
+
+pub fn PortProtocol.contains(this: PortProtocol, port: u64) -> bool {
+    port >= this.first && port < this.first + this.count
+}
+
+pub fn PortProtocol.last(this: PortProtocol) -> u64 {
+    this.first + this.count - 1
+}
+
+
+pub struct ExtendedCapability {
+    pub offset: u64
+    pub id: u8
+    pub value: u32
+}
+
+/// Every record of the controller's list of extended capabilities.
+priv fn extended_capabilities(regs: os.drivers.usb.regs.XhciRegs, hccparams1: u32) -> Vec<ExtendedCapability> needs { hw.Hw } {
+    let found: Vec<ExtendedCapability> = Vec.new()
+    let offset = (hccparams1 >> os.drivers.usb.regs.XHCI_XECP_SHIFT & os.drivers.usb.regs.XHCI_XECP_MASK).to_u64()
+    while offset != 0 && found.len() < XECP_MAX_RECORDS {
+        let value = regs.read_cap32(offset * 4)
+        found.push(ExtendedCapability { offset, id: (value & 0xff).to_u8(), value })
+        let next = (value >> os.drivers.usb.regs.XHCI_ECP_NEXT_SHIFT & os.drivers.usb.regs.XHCI_ECP_NEXT_MASK).to_u64()
+        offset = if next == 0 { 0 } else { offset + next }
+    }
+    found
+}
+
+priv fn read_protocols(regs: os.drivers.usb.regs.XhciRegs, hccparams1: u32, port_count: u8) -> Vec<PortProtocol> needs { hw.Hw } {
+    let protocols: Vec<PortProtocol> = Vec.new()
+    let covered: u64 = 0
+    let records: i32 = 0
+    let last: u64 = 0
+    let v1 = extended_capabilities(regs, hccparams1)
+    for capability in v1 {
+        records += 1
+        last = capability.offset * 4
+        if capability.id != os.drivers.usb.regs.XHCI_ECP_ID_SUPPORTED_PROTOCOL {
+            continue
+        }
+        let revision = (capability.value >> os.drivers.usb.regs.XHCI_ECP_REVISION_MAJOR_SHIFT & 0xff).to_u8()
+        let info = regs.read_cap32((capability.offset + os.drivers.usb.regs.XHCI_PROTOCOL_WORDS) * 4)
+        let offset = (info & os.drivers.usb.regs.XHCI_PROTOCOL_PORT_OFFSET_MASK).to_u64()
+        let count = (info >> os.drivers.usb.regs.XHCI_PROTOCOL_PORT_COUNT_SHIFT & os.drivers.usb.regs.XHCI_PROTOCOL_PORT_COUNT_MASK).to_u64()
+        let speeds = info >> os.drivers.usb.regs.XHCI_PROTOCOL_PSI_COUNT_SHIFT & os.drivers.usb.regs.XHCI_PROTOCOL_PSI_COUNT_MASK
+        if offset == 0 || count == 0 || offset > port_count.to_u64() {
+            os.utils.bootlog.log("USB: xHCI supported protocol at 0x${rs.hex(capability.offset * 4, 0)}: invalid range, ${count} port(s) from ${offset}\n")
+            continue
+        }
+        let first = offset - 1
+        let count = std.num.min(count, port_count.to_u64() - first)
+        let next = (capability.value >> os.drivers.usb.regs.XHCI_ECP_NEXT_SHIFT & os.drivers.usb.regs.XHCI_ECP_NEXT_MASK).to_u64()
+        let next_offset: u64 = if next == 0 {
+            0
+        } else {
+            (capability.offset + next) * 4
+        }
+        os.utils.bootlog.log("USB: xHCI supported protocol at 0x${rs.hex(capability.offset * 4, 0)}: ${protocol_label(revision)}, ports ${first + 1}-${first + count}, ${speeds} speed id(s), next 0x${rs.hex(next_offset, 0)}\n")
+        covered += count
+        protocols.push(PortProtocol { revision, first, count })
+    }
+    os.utils.bootlog.log("USB: xHCI extended capabilities: ${records} record(s), last at 0x${rs.hex(last, 0)}\n")
+    if protocols.is_empty() {
+        os.utils.bootlog.log("USB: xHCI supported protocols absent, falling back to PORTSC speed codes\n")
+    } else if covered != port_count.to_u64() {
+        os.utils.bootlog.log("USB: xHCI supported protocols cover ${covered} of ${port_count} port(s)\n")
+    }
+    protocols
+}
+
+pub struct XhciHost {
+    pub regs: os.drivers.usb.regs.XhciRegs
+    pub max_slots: u8
+    pub port_count: u8
+    pub context_size: u64
+    pub dcbaa: os.drivers.usb.dma.DmaMemory
+    pub command: TrbRing
+    pub event: EventRing
+    pub data: os.drivers.usb.dma.DmaMemory
+    pub bulk: os.drivers.usb.dma.DmaMemory
+    pub scratchpads: Option<Scratchpads>
+    /// By slot number; `id` is 0 where there is no device, and always at 0.
+    pub slots: Vec<Slot>
+    pub quarantine: Vec<Slot>
+    /// Rings of closed pipes, by device slot.
+    pub parked: Vec<(u8, os.drivers.usb.dma.DmaMemory)>
+    pub pipes: Vec<XhciPipe>
+    pub devices: Vec<os.drivers.usb.device.UsbDevice>
+    pub events: Vec<Event>
+    pub claimed: Vec<bool>
+    pub attach_reported: Vec<bool>
+    pub failures: Vec<u8>
+    pub protocols: Vec<PortProtocol>
+    pub location: (u8, u8, u8)
+    pub budget: os.drivers.usb.Budget
+}
+
+/// Lends the controller to code that works with any kind.
+priv fn as_host<R>(mut this: XhciHost, f: |mut os.drivers.usb.host.UsbHost| -> R from { f }) -> R needs { hw.Hw } {
+    let host = os.drivers.usb.host.UsbHost.Xhci(move this)
+    let r = f(mut host)
+    this = match move host {
+        .Xhci(back) => back
+        _ => rs.panic("the USB host changed its kind")
+    }
+    r
+}
+
+pub fn XhciHost.name(this: XhciHost) -> str {
+    "xHCI"
+}
+
+pub fn XhciHost.location(this: XhciHost) -> (u8, u8, u8) {
+    this.location
+}
+
+pub fn XhciHost.summary(this: XhciHost) -> str needs { hw.Hw } {
+    let protocols: str = rs.empty_str()
+    for protocol in this.protocols {
+        if !protocols.is_empty() {
+            protocols.push(", ")
+        }
+        protocols.push("${protocol_label(protocol.revision)} ${protocol.first + 1}-${protocol.last() + 1}")
+    }
+    if protocols.is_empty() {
+        protocols.push("unknown")
+    }
+    let claimed: i32 = 0
+    let open: str = rs.empty_str()
+    for port in 0..this.port_count.to_u64() {
+        if this.claimed[port] {
+            claimed += 1
+            continue
+        }
+        let status = this.regs.read_port32(port)
+        if status & (os.drivers.usb.regs.XHCI_PORT_CCS | os.drivers.usb.regs.XHCI_PORT_PED) == 0 {
+            continue
+        }
+        if !open.is_empty() {
+            open.push_scalar(' ')
+        }
+        open.push("${port + 1}[0x${rs.hex((status).to_u64(), 8)} pls=${port_pls(status)}]")
+    }
+    if open.is_empty() {
+        open.push_scalar('-')
+    }
+    "proto ${protocols} | claimed ${claimed} | open ${open}"
+}
+
+pub fn XhciHost.devices(this: XhciHost) -> [os.drivers.usb.device.UsbDevice] {
+    this.devices
+}
+
+pub fn XhciHost.diagnostics(this: XhciHost, emit: (str) -> ()) needs { hw.Hw } {
+    let ports: str = rs.empty_str()
+    for port in 0..this.port_count.to_u64() {
+        let status = this.regs.read_port32(port)
+        if status & (os.drivers.usb.regs.XHCI_PORT_CCS | os.drivers.usb.regs.XHCI_PORT_PED) == 0 && !this.claimed[port] {
+            continue
+        }
+        if !ports.is_empty() {
+            ports.push_scalar(' ')
+        }
+        let t1 = if this.claimed[port] {
+            " claimed"
+        } else {
+            ""
+        }
+        let t2 = if this.attach_reported[port] {
+            " reported"
+        } else {
+            ""
+        }
+        ports.push("${port + 1}[0x${rs.hex((status).to_u64(), 8)} pls=${port_pls(status)}${t1}${t2}]")
+    }
+    emit("ports ${this.port_count}: ${ports}")
+    let active: u64 = 0u64
+    for entry in this.pipes {
+        if !((entry).pipe.active) { continue }
+        active += 1
+        let (dequeue, cycle) = entry.ring.peek_dequeue()
+        let kind: str = match entry.pipe.kind {
+            os.drivers.usb.device.PipeKind.Interrupt => "int"
+            os.drivers.usb.device.PipeKind.Bulk => "bulk"
+        }
+        let desync = rs.map_or(entry.interrupt, 0, { state => state.desync_count })
+        emit("pipe s${entry.slot} dci${entry.dci} ${kind} addr ${entry.pipe.target.address} ep 0x${rs.hex((entry.pipe.endpoint).to_u64(), 2)} ring 0x${rs.hex(dequeue, 0)} c${rs.bool_u8(cycle)} desync ${desync}")
+    }
+    emit("pipes active ${active} of ${os.drivers.usb.device.MAX_PIPES}")
+}
+
+pub fn XhciHost.control_read(
+    mut this: XhciHost,
+    target: os.drivers.usb.device.UsbTarget,
+    setup: os.drivers.usb.protocol.SetupPacket,
+    mut out: [u8],
+) -> Result<(), os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    let transferred = this.control_transfer(target, setup, out.len(), true)?
+    read_bytes(this.data.page(0), mut out[..transferred])
+    .Ok(())
+}
+
+pub fn XhciHost.control_write(
+    mut this: XhciHost,
+    target: os.drivers.usb.device.UsbTarget,
+    setup: os.drivers.usb.protocol.SetupPacket,
+) -> Result<(), os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    this.control_transfer(target, setup, 0, false).map({ move _ => () })
+}
+
+pub fn XhciHost.control_write_data(
+    mut this: XhciHost,
+    target: os.drivers.usb.device.UsbTarget,
+    setup: os.drivers.usb.protocol.SetupPacket,
+    data: [u8],
+) -> Result<(), os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    if data.len() > os.drivers.usb.dma.DMA_PAGE_BYTES {
+        return .Err(os.drivers.usb.error.UsbError.Buffer)
+    }
+    if data.is_empty() {
+        return this.control_write(target, setup)
+    }
+    write_bytes(this.data.page(0), data)
+    this.control_transfer(target, setup, data.len(), false).map({ move _ => () })
+}
+
+pub fn XhciHost.open_interrupt(
+    mut this: XhciHost,
+    target: os.drivers.usb.device.UsbTarget,
+    endpoint: u8,
+    max_packet: u16,
+    interval: u8,
+) -> Option<u8> needs { hw.Hw } {
+    if (!rs.any(this.pipes, { entry => !entry.pipe.active })) && this.pipes.len() >= os.drivers.usb.device.MAX_PIPES {
+        return .None
+    }
+    let slot = this.slot_id(target.address)?
+    let dci = endpoint_id(endpoint)
+    let direction_in = endpoint & 0x80 != 0
+    let ep_type: u32 = if direction_in {
+        EP_TYPE_INTERRUPT_IN
+    } else {
+        EP_TYPE_INTERRUPT_OUT
+    }
+    let interval_value = endpoint_interval(target.speed, interval)
+    let ring = TrbRing.new()?
+    let dequeue = ring.base()
+    if this.configure_endpoint(target, dci, ep_type, max_packet, interval_value, dequeue) is .Err(error) {
+        this.parked.push((slot, ring.mem))
+        os.utils.bootlog.log("USB: xHCI int open s${slot} dci${dci} failed ${error}\n")
+        return .None
+    }
+    os.utils.bootlog.log("USB: xHCI int open s${slot} ep=0x${rs.hex((endpoint).to_u64(), 2)} dci${dci} mps=${max_packet} interval=${interval} ring=0x${rs.hex(dequeue, 0)}\n")
+    let pipe = os.drivers.usb.device.Pipe {
+        target,
+        endpoint,
+        max_packet,
+        interval,
+        kind: os.drivers.usb.device.PipeKind.Interrupt,
+        toggle: false,
+        active: true,
+    }
+    let index = this.add_pipe(XhciPipe { pipe, ring, slot, dci, interrupt: .Some(InterruptState.new()) })?
+    this.arm_interrupt_ring(index.to_u64())
+    .Some(index)
+}
+
+pub fn XhciHost.open_bulk(mut this: XhciHost, target: os.drivers.usb.device.UsbTarget, endpoint: u8, max_packet: u16) -> Option<u8> needs { hw.Hw } {
+    if (!rs.any(this.pipes, { entry => !entry.pipe.active })) && this.pipes.len() >= os.drivers.usb.device.MAX_PIPES {
+        return .None
+    }
+    let slot = this.slot_id(target.address)?
+    let dci = endpoint_id(endpoint)
+    let ep_type: u32 = if endpoint & 0x80 != 0 {
+        EP_TYPE_BULK_IN
+    } else {
+        EP_TYPE_BULK_OUT
+    }
+    let ring = TrbRing.new()?
+    let dequeue = ring.base()
+    if this.configure_endpoint(target, dci, ep_type, max_packet, 0, dequeue) is .Err(error) {
+        this.parked.push((slot, ring.mem))
+        os.utils.bootlog.log("USB: xHCI bulk open s${slot} dci${dci} failed ${error}\n")
+        return .None
+    }
+    os.utils.bootlog.log("USB: xHCI bulk open s${slot} ep=0x${rs.hex((endpoint).to_u64(), 2)} dci${dci} mps=${max_packet} ring=0x${rs.hex(dequeue, 0)}\n")
+    let pipe = os.drivers.usb.device.Pipe {
+        target,
+        endpoint,
+        max_packet,
+        interval: 0,
+        kind: os.drivers.usb.device.PipeKind.Bulk,
+        toggle: false,
+        active: true,
+    }
+    this.add_pipe(XhciPipe { pipe, ring, slot, dci, interrupt: .None })
+}
+
+pub fn XhciHost.close_pipe(mut this: XhciHost, pipe: u8) {
+    if pipe.to_u64() < this.pipes.len() {
+        this.pipes[pipe.to_u64()].pipe.active = false
+        this.pipes[pipe.to_u64()].interrupt = .None
+    }
+}
+
+pub fn XhciHost.interrupt_drain(mut this: XhciHost, pipe: u8, mut _toggle: bool, mut out: [u8], visit: ([u8]) -> ()) -> Result<u64, os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    let index = pipe.to_u64()
+    if index >= this.pipes.len() || !this.pipes[index].pipe.active {
+        return .Err(os.drivers.usb.error.UsbError.NoDevice)
+    }
+    if this.pipes[index].interrupt.is_none() {
+        return .Err(os.drivers.usb.error.UsbError.Unsupported)
+    }
+    let length = this.interrupt_length(index)
+    if out.len() < length {
+        return .Err(os.drivers.usb.error.UsbError.Buffer)
+    }
+    this.drain_events()
+    let lost = rs.map_or(this.pipes[index].interrupt, false, { state => state.desync })
+    if lost {
+        this.reset_interrupt(index)?
+    }
+    let count: u64 = 0
+    loop {
+        let next: Option<(u64, u64)> = .None
+        rs.on_some(mut this.pipes[index].interrupt, { mut state => next = rs.pop_front(mut state.ready) })
+        let .Some((slot, transferred)) = next else {
+            break
+        }
+        let transferred = std.num.min(transferred, length)
+        read_bytes(this.data.page(1) + XhciHost.interrupt_offset(index, slot), mut out[..transferred])
+        let pointer = this.arm_interrupt(index, slot, length)
+        rs.on_some(mut this.pipes[index].interrupt, { mut state =>
+            state.outstanding.push((pointer, slot))
+        })
+        visit(out[..transferred])
+        count += 1
+    }
+    if count > 0 {
+        let (slot_id, dci) = (this.pipes[index].slot, this.pipes[index].dci)
+        this.doorbell(slot_id, dci.to_u32())
+    }
+    .Ok(count)
+}
+
+pub fn XhciHost.bulk_out(mut this: XhciHost, pipe: u8, data: [u8]) -> Result<u64, os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    if data.len() > BULK_BUFFER_BYTES {
+        return .Err(os.drivers.usb.error.UsbError.Buffer)
+    }
+    if data.is_empty() {
+        return .Ok(0)
+    }
+    let buffer = this.bulk.page(0)
+    write_bytes(buffer, data)
+    this.bulk_transfer(pipe, data.len(), buffer)
+}
+
+pub fn XhciHost.bulk_in(mut this: XhciHost, pipe: u8, mut out: [u8]) -> Result<u64, os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    if out.len() > BULK_BUFFER_BYTES {
+        return .Err(os.drivers.usb.error.UsbError.Buffer)
+    }
+    if out.is_empty() {
+        return .Ok(0)
+    }
+    let buffer = this.bulk.page(0)
+    let transferred = this.bulk_transfer(pipe, out.len(), buffer)?
+    read_bytes(buffer, mut out[..transferred])
+    .Ok(transferred)
+}
+
+pub fn XhciHost.abort_pipe(mut this: XhciHost, pipe: u8) -> Result<(), os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    this.recover_pipe(pipe)
+}
+
+pub fn XhciHost.reset_toggle(mut this: XhciHost, pipe: u8) needs { hw.Hw } {
+    let _ = this.recover_pipe(pipe)
+}
+
+pub fn XhciHost.set_budget(mut this: XhciHost, budget: os.drivers.usb.Budget) {
+    this.budget = budget
+}
+
+pub fn XhciHost.max_transfer(this: XhciHost) -> u64 {
+    os.drivers.usb.dma.DMA_PAGE_BYTES
+}
+
+pub fn XhciHost.bulk_limit(this: XhciHost) -> u64 {
+    BULK_BUFFER_BYTES
+}
+
+pub fn XhciHost.supports_split(this: XhciHost) -> bool {
+    true
+}
+
+pub fn XhciHost.sends_set_address(this: XhciHost) -> bool {
+    false
+}
+
+pub fn XhciHost.set_endpoint_zero_mps(mut this: XhciHost, target: os.drivers.usb.device.UsbTarget) -> Result<(), os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    let index = target.address.to_u64()
+    let (input, slot_id, current) = {
+        if !this.has_slot(index) {
+            return .Err(os.drivers.usb.error.UsbError.NoDevice)
+        }
+        let slot = this.slots[index].clone()
+        (slot.input_context(), slot.id, slot.ep0_mps)
+    }
+    if current == target.max_packet {
+        return .Ok(())
+    }
+    let endpoint = input + 2 * this.context_size
+    let info = read_dword(endpoint + 4) & 0x0000_ffff
+    write_dword(endpoint + 4, info | target.max_packet.to_u32() << EP_MAX_PACKET_SHIFT)
+    write_dword(input, 0)
+    write_dword(input + 4, EP0_FLAG)
+    let _ = this.execute_command("evaluate context", Trb.command(TRB_EVALUATE_CONTEXT, slot_id, input, 0))?
+    this.slots[index].ep0_mps = target.max_packet
+    .Ok(())
+}
+
+pub fn XhciHost.allocate_address(mut this: XhciHost, placement: os.drivers.usb.device.DevicePlacement) -> Result<u8, os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    let slot_id = this.enable_slot()?
+    if slot_id.to_u64() >= this.slots.len() {
+        os.utils.bootlog.log("USB: xHCI slot ${slot_id} exceeds configured ${this.max_slots} slot(s)\n")
+        let _ = this.release_slot(slot_id)
+        return .Err(os.drivers.usb.error.UsbError.NoAddress)
+    }
+    let contexts = os.drivers.usb.dma.DmaMemory.new(2)
+    let ring = TrbRing.new()
+    if contexts.is_none() || ring.is_none() {
+        if contexts is .Some(m) {
+            m.release()
+        }
+        if ring is .Some(r) {
+            r.mem.release()
+        }
+        let _ = this.release_slot(slot_id)
+        return .Err(os.drivers.usb.error.UsbError.NoMemory)
+    }
+    let (contexts, ep0) = (rs.unwrap(contexts), rs.unwrap(ring))
+    let route_string: u32 = placement.route.map({ move route => route.path.encode() }).unwrap_or(0)
+    let slot_ctx: [u32; 4] = [0u32; 4]
+    slot_ctx[0] = route_string | speed_value(placement.speed) << 20 | 1 << SLOT_CONTEXT_ENTRIES_SHIFT
+    slot_ctx[1] = placement.root_port.to_u32() << SLOT_ROOT_PORT_SHIFT
+    if placement.route.and_then({ move route => route.tt }) is .Some(tt) {
+        slot_ctx[2] = tt.hub_address.to_u32() | tt.port.to_u32() << 8
+    }
+    slot_ctx[3] = slot_id.to_u32()
+    let slot = Slot {
+        id: slot_id,
+        contexts,
+        ep0,
+        slot_ctx,
+        entries: 1,
+        ep0_mps: placement.speed.initial_packet_size(),
+    }
+    this.write_dcbaa(slot_id, slot.device_context())
+    if this.address_device(slot) is .Err(error) {
+        if this.release_slot(slot_id) {
+            slot.contexts.release()
+            slot.ep0.mem.release()
+        } else {
+            this.quarantine.push(slot)
+        }
+        return .Err(error)
+    }
+    this.slots[slot_id.to_u64()] = slot
+    .Ok(slot_id)
+}
+
+pub fn XhciHost.register(mut this: XhciHost, device: os.drivers.usb.device.UsbDevice) needs { hw.Hw } {
+    os.drivers.usb.log_device(this.name(), this.location, device)
+    this.devices.push(device)
+}
+
+pub fn XhciHost.drop_address(mut this: XhciHost, address: u8) needs { hw.Hw } {
+    let _ = this.teardown_slot(address)
+}
+
+pub fn XhciHost.rescan_ports(mut this: XhciHost, progress: () -> ()) needs { hw.Hw } {
+    this.scan_ports(false, progress)
+}
+
+pub fn XhciHost.poll_ports(mut this: XhciHost, visit: (os.drivers.usb.host.PortEvent) -> ()) needs { hw.Hw } {
+    for port in 0..this.port_count.to_u64() {
+        let connected = this.regs.read_port32(port) & os.drivers.usb.regs.XHCI_PORT_CCS != 0
+        let claimed = this.claimed[port]
+        if connected {
+            if !claimed && !this.attach_reported[port] {
+                this.attach_reported[port] = true
+                visit(os.drivers.usb.host.PortEvent.Attached { location: os.drivers.usb.host.PortLocation.root(port.to_u8() + 1) })
+            }
+        } else {
+            this.attach_reported[port] = false
+            if claimed {
+                visit(os.drivers.usb.host.PortEvent.Removed { location: os.drivers.usb.host.PortLocation.root(port.to_u8() + 1) })
+            }
+        }
+        if claimed {
+            this.attach_reported[port] = false
+        }
+    }
+    as_host(mut this, { mut host => os.drivers.usb.hub.poll(mut host, visit) })
+}
+
+pub fn XhciHost.root_port_connected(this: XhciHost, root_port: u8) -> bool needs { hw.Hw } {
+    let port = root_port.to_u64().saturating_sub(1)
+    port < this.port_count.to_u64() && this.regs.read_port32(port) & os.drivers.usb.regs.XHCI_PORT_CCS != 0
+}
+
+pub fn XhciHost.release_port(mut this: XhciHost, location: os.drivers.usb.host.PortLocation) -> Vec<os.drivers.usb.device.DeviceKey> needs { hw.Hw } {
+    if location.is_root() {
+        let port = location.root_port.to_u64().saturating_sub(1)
+        if port < this.claimed.len() {
+            this.claimed[port] = false
+            this.failures[port] = 0
+        }
+    }
+    let released: Vec<os.drivers.usb.device.UsbDevice> = [x1 for x1 in this.devices if {
+            (x1).root_port == location.root_port && location.path.is_prefix_of((x1).path())
+        }]
+    if released.is_empty() {
+        return Vec.new()
+    }
+    let addresses: Vec<u8> = [(x2).address for x2 in released]
+    let freed: Vec<u8> = Vec.new()
+    for address in addresses {
+        if this.teardown_slot(address) {
+            freed.push(address)
+        }
+    }
+    for entry in mut this.pipes {
+        if rs.has(freed, entry.pipe.target.address) {
+            entry.pipe.active = false
+            entry.interrupt = .None
+        }
+    }
+    this.devices.retain({ device => !(device.root_port == location.root_port && location.path.is_prefix_of(device.path())) })
+    [os.drivers.usb.device.DeviceKey.new(this.location, (x3)) for x3 in released]
+}
+
+pub fn XhciHost.wait_for(this: XhciHost, timeout_ms: u64, check: () -> bool) -> bool needs { hw.Hw } {
+    os.task.wait_until(timeout_ms, { => if check() {
+            .Some(true)
+        } else {
+            .None
+        } })
+}
+
+pub fn XhciHost.write_dcbaa(this: XhciHost, slot: u8, address: u64) needs { hw.Hw } {
+    write_qword(this.dcbaa.page(0) + slot.to_u64() * 8, address)
+}
+
+pub fn XhciHost.release_slot(mut this: XhciHost, slot: u8) -> bool needs { hw.Hw } {
+    match this.execute_command("disable slot", Trb.command(TRB_DISABLE_SLOT, slot, 0, 0)) {
+        .Ok(event) => {
+            os.utils.bootlog.log("USB: xHCI disable slot ${slot}: ok, completion ${event.completion()}\n")
+            this.write_dcbaa(slot, 0)
+            true
+        }
+        .Err(error) => {
+            os.utils.bootlog.log("USB: xHCI disable slot ${slot}: failed ${error}\n")
+            false
+        }
+    }
+}
+
+pub fn XhciHost.teardown_slot(mut this: XhciHost, address: u8) -> bool needs { hw.Hw } {
+    let state = this.slot_state(address.to_u64())
+    if !this.has_slot(address.to_u64()) {
+        return false
+    }
+    let slot = std.mem.replace(mut this.slots[address.to_u64()], Slot.empty())
+    os.utils.bootlog.log("USB: xHCI slot ${address}: release ctx 0x${rs.hex(slot.device_context(), 0)}, ep0 0x${rs.hex(slot.ep0.base(), 0)}, state ${state}\n")
+    let disabled: bool = match state {
+        .Some(SLOT_STATE_DISABLED) => {
+            this.write_dcbaa(address, 0)
+            true
+        }
+        _ => this.release_slot(address)
+    }
+    if disabled {
+        slot.contexts.release()
+        slot.ep0.mem.release()
+        this.release_rings(address)
+    } else {
+        os.utils.bootlog.log("USB: xHCI slot ${address}: disable failed, memory quarantined (${this.quarantine.len() + 1} held)\n")
+        this.quarantine.push(move slot)
+    }
+    disabled
+}
+
+/// The rings of a device slot that has been disabled: the controller no longer reads them.
+priv fn XhciHost.release_rings(mut this: XhciHost, slot: u8) needs { hw.Hw } {
+    for (owner, mem) in this.parked {
+        if owner == slot {
+            mem.release()
+        }
+    }
+    this.parked.retain({ p => p.0 != slot })
+    for entry in mut this.pipes {
+        if entry.slot == slot && entry.ring.mem.phys_base != 0 {
+            entry.pipe.active = false
+            entry.interrupt = .None
+            entry.ring.mem.release()
+            entry.ring.mem.phys_base = 0
+        }
+    }
+}
+
+/// Adds a pipe. The ring of the closed one it may replace stays allocated until the device slot it
+/// belonged to is disabled: closing a pipe does not stop the controller from reading its ring.
+priv fn XhciHost.add_pipe(mut this: XhciHost, move pipe: XhciPipe) -> Option<u8> {
+    if rs.position(this.pipes, { entry => !entry.pipe.active }) is .Some(index) {
+        let old = this.pipes[index]
+        if old.ring.mem.phys_base != 0 {
+            this.parked.push((old.slot, old.ring.mem))
+        }
+    }
+    os.drivers.usb.pool.open_slot(mut this.pipes, os.drivers.usb.device.MAX_PIPES, { entry => !entry.pipe.active }, pipe)
+}
+
+pub fn XhciHost.acknowledge_event(this: XhciHost) needs { hw.Hw } {
+    let address = this.event.dequeue_address() | os.drivers.usb.regs.XHCI_ERDP_EHB.to_u64()
+    this.regs.write_rt64(os.drivers.usb.regs.XHCI_RT_ERDP, address)
+}
+
+pub fn XhciHost.doorbell(this: XhciHost, slot: u8, value: u32) needs { hw.Hw } {
+    hw.Hw.mfence()
+    this.regs.ring_doorbell(slot, value)
+}
+
+pub fn XhciHost.drain_events(mut this: XhciHost) needs { hw.Hw } {
+    let status = this.regs.read_op32(os.drivers.usb.regs.XHCI_OP_USBSTS)
+    let sticky = status & os.drivers.usb.regs.XHCI_STS_CLEAR
+    if sticky != 0 {
+        this.regs.write_op32(os.drivers.usb.regs.XHCI_OP_USBSTS, sticky)
+    }
+    while this.event.pop() is .Some(event) {
+        this.acknowledge_event()
+        if event.kind() == TRB_TRANSFER_EVENT && this.route_interrupt(event) {
+            continue
+        }
+        if event.kind() == TRB_TRANSFER_EVENT || event.kind() == TRB_COMMAND_COMPLETION {
+            if this.events.len() < EVENT_QUEUE_LIMIT {
+                this.events.push(event)
+            }
+        }
+    }
+}
+
+pub fn XhciHost.route_interrupt(mut this: XhciHost, event: Event) -> bool needs { hw.Hw } {
+    let .Some(index) = rs.position(this.pipes, { entry => entry.pipe.active && entry.pipe.kind == os.drivers.usb.device.PipeKind.Interrupt && entry.slot == event.slot() && entry.dci == event.endpoint() }) else {
+        return false
+    }
+    let length = this.interrupt_length(index)
+    let .Some(state) = this.pipes[index].interrupt.clone() else {
+        return false
+    }
+    if state.desync {
+        return true
+    }
+    let routed = false
+    if rs.position(state.outstanding, { p => p.0 == event.pointer() }) is .Some(at) {
+        let slot = state.outstanding[at].1
+        let _ = rs.remove(mut state.outstanding, at)
+        if transfer_result(event, length) is .Ok(transferred) {
+            state.ready.push((slot, transferred))
+            routed = true
+        }
+        this.pipes[index].interrupt = .Some(state)
+    }
+    if !routed {
+        let report: Option<u32> = .None
+        rs.on_some(mut this.pipes[index].interrupt, { mut state =>
+            state.ready.clear()
+            state.outstanding.clear()
+            state.desync = true
+            state.desync_count = state.desync_count.saturating_add(1)
+            if state.desync_count <= DESYNC_LOG_LIMIT || state.desync_count % DESYNC_LOG_PERIOD == 0 {
+                report = .Some(state.desync_count)
+            }
+        })
+        if report is .Some(count) {
+            let (slot, dci) = (this.pipes[index].slot, this.pipes[index].dci)
+            os.utils.bootlog.log("USB: int s${slot} dci${dci} desync trb 0x${rs.hex(event.pointer(), 0)} (#${count})\n")
+        }
+    }
+    true
+}
+
+pub fn XhciHost.interrupt_length(this: XhciHost, index: u64) -> u64 {
+    std.num.clamp(this.pipes[index].pipe.max_packet.to_u64(), 1, INTERRUPT_SLOT_BYTES)
+}
+
+pub fn XhciHost.interrupt_offset(index: u64, slot: u64) -> u64 {
+    index * INTERRUPT_TRBS * INTERRUPT_SLOT_BYTES + slot * INTERRUPT_SLOT_BYTES
+}
+
+pub fn XhciHost.arm_interrupt(mut this: XhciHost, index: u64, slot: u64, length: u64) -> u64 needs { hw.Hw } {
+    let trb = Trb {
+        param: this.data.page(1) + XhciHost.interrupt_offset(index, slot),
+        status: length.to_u32(),
+        control: TRB_NORMAL << TRB_TYPE_SHIFT | TRB_IOC,
+    }
+    this.pipes[index].ring.push(trb)
+}
+
+pub fn XhciHost.arm_interrupt_ring(mut this: XhciHost, index: u64) needs { hw.Hw } {
+    let length = this.interrupt_length(index)
+    let armed: Vec<(u64, u64)> = Vec.with_capacity(INTERRUPT_TRBS)
+    for slot in 0..INTERRUPT_TRBS {
+        let pointer = this.arm_interrupt(index, slot, length)
+        armed.push((pointer, slot))
+    }
+    rs.on_some(mut this.pipes[index].interrupt, { mut state =>
+        state.outstanding = armed.clone()
+    })
+    let (slot_id, dci) = (this.pipes[index].slot, this.pipes[index].dci)
+    this.doorbell(slot_id, dci.to_u32())
+}
+
+pub fn XhciHost.reset_interrupt(mut this: XhciHost, index: u64) -> Result<(), os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    this.recover_pipe(index.to_u8())
+}
+
+pub fn XhciHost.take_event(mut this: XhciHost, timeout_ms: u64, matches: (Event) -> bool) -> Result<Event, os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    let ticking = os.utils.timer.is_ticking()
+    let deadline = os.utils.timer.deadline_ms(std.num.max(timeout_ms, 10))
+    let spin_cycles = os.utils.timer.tsc_hz().map_or(0, { move hz => hz / 1_000_000 * EVENT_SPIN_US })
+    let spins: u64 = 0u64
+    loop {
+        this.drain_events()
+        if rs.position(this.events, matches) is .Some(position) {
+            return .Ok(rs.remove(mut this.events, position))
+        }
+        if ticking {
+            if os.utils.timer.timeout_elapsed(deadline) {
+                return .Err(os.drivers.usb.error.UsbError.Timeout)
+            }
+            if spin_cycles == 0 {
+                os.drivers.usb.delay_ms(EVENT_POLL_MS)
+            } else {
+                spin_for(spin_cycles)
+            }
+        } else {
+            spins = spins.saturating_add(1)
+            if spins >= os.utils.timer.FALLBACK_SPINS {
+                return .Err(os.drivers.usb.error.UsbError.Timeout)
+            }
+            hw.Hw.pause()
+        }
+    }
+}
+
+pub fn XhciHost.take_transfer_events_at(mut this: XhciHost, slot: u8, endpoint: u8, pointers: [u64], timeout_ms: u64) -> Result<Event, os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    this.take_event(timeout_ms, { event => event.kind() == TRB_TRANSFER_EVENT && event.slot() == slot && event.endpoint() == endpoint && rs.has(pointers, event.pointer()) })
+}
+
+pub fn XhciHost.purge_transfers(mut this: XhciHost, slot: u8, endpoint: u8) {
+    this.events.retain({ event => !(event.kind() == TRB_TRANSFER_EVENT && event.slot() == slot && event.endpoint() == endpoint) })
+}
+
+pub fn XhciHost.execute_command(mut this: XhciHost, name: str, trb: Trb) -> Result<Event, os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    this.execute_command_within(name, trb, COMMAND_TIMEOUT_MS)
+}
+
+pub fn XhciHost.execute_command_within(mut this: XhciHost, name: str, trb: Trb, timeout_ms: u64) -> Result<Event, os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    hw.Hw.mfence()
+    let address = this.command.push(trb)
+    this.doorbell(0, 0)
+    let event: Event = match (this.take_event(timeout_ms, { event => event.kind() == TRB_COMMAND_COMPLETION && event.pointer() == address })) {
+        .Ok(event) => event
+        .Err(error) => {
+            os.utils.bootlog.log("USB: xHCI command ${name}: no completion (${error}), USBSTS 0x${rs.hex((this.regs.read_op32(os.drivers.usb.regs.XHCI_OP_USBSTS)).to_u64(), 8)}, CRCR 0x${rs.hex(this.regs.read_op64(os.drivers.usb.regs.XHCI_OP_CRCR), 16)}, DCBAAP 0x${rs.hex(this.regs.read_op64(os.drivers.usb.regs.XHCI_OP_DCBAAP), 16)}\n")
+            return .Err(error)
+        }
+    }
+    if completion_error(event.completion()) is .Some(error) {
+        os.utils.bootlog.log("USB: xHCI command ${name}: completion ${event.completion()} (${completion_label(event.completion())}) failed, slot ${event.slot()}, USBSTS 0x${rs.hex((this.regs.read_op32(os.drivers.usb.regs.XHCI_OP_USBSTS)).to_u64(), 8)}\n")
+        return .Err(error)
+    }
+    .Ok(event)
+}
+
+pub fn XhciHost.enable_slot(mut this: XhciHost) -> Result<u8, os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    let event = this.execute_command("enable slot", Trb.command(TRB_ENABLE_SLOT, 0, 0, 0))?
+    if event.slot() == 0 {
+        os.utils.bootlog.log("USB: xHCI enable slot returned slot 0, USBSTS 0x${rs.hex((this.regs.read_op32(os.drivers.usb.regs.XHCI_OP_USBSTS)).to_u64(), 8)}\n")
+        return .Err(os.drivers.usb.error.UsbError.NoAddress)
+    }
+    .Ok(event.slot())
+}
+
+pub fn XhciHost.address_device(mut this: XhciHost, slot: Slot) -> Result<(), os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    let input = slot.input_context()
+    let context_size = this.context_size
+    let slot_ctx = slot.slot_ctx
+    slot_ctx[3] &= ~SLOT_DEVICE_ADDRESS_MASK
+    write_dword(input, 0)
+    write_dword(input + 4, SLOT_FLAG | EP0_FLAG)
+    for index in 0..slot_ctx.len() {
+        let value = slot_ctx[index]
+        write_dword(input + context_size + index * 4, value)
+    }
+    let endpoint = input + 2 * context_size
+    write_dword(endpoint, 0)
+    let info = EP_TYPE_CONTROL << EP_TYPE_SHIFT | 3u32 << EP_CERR_SHIFT | slot.ep0_mps.to_u32() << EP_MAX_PACKET_SHIFT
+    write_dword(endpoint + 4, info)
+    write_qword(endpoint + 8, slot.ep0.base() | EP_DCS.to_u64())
+    write_dword(endpoint + 16, 8)
+    os.utils.bootlog.log("USB: xHCI address device slot ${slot.id}: add 0x${rs.hex((SLOT_FLAG | EP0_FLAG).to_u64(), 0)}, ctx ${context_size}, port ${slot_ctx[1] >> SLOT_ROOT_PORT_SHIFT & SLOT_ROOT_PORT_MASK}, slot 0x${rs.hex((slot_ctx[0]).to_u64(), 8)} 0x${rs.hex((slot_ctx[1]).to_u64(), 8)} 0x${rs.hex((slot_ctx[2]).to_u64(), 8)} 0x${rs.hex((slot_ctx[3]).to_u64(), 8)}, ep0 ${slot.ep0_mps} 0x${rs.hex((info).to_u64(), 8)}, ring 0x${rs.hex(slot.ep0.base(), 0)}\n")
+    this.execute_command("address device", Trb.command(TRB_ADDRESS_DEVICE, slot.id, input, 0)).map({ move _ => () })
+}
+
+pub fn XhciHost.configure_endpoint(
+    mut this: XhciHost,
+    target: os.drivers.usb.device.UsbTarget,
+    dci: u8,
+    ep_type: u32,
+    max_packet: u16,
+    interval: u8,
+    dequeue: u64,
+) -> Result<(), os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    let index = target.address.to_u64()
+    let (input, context_size, slot_id, slot_ctx, entries) = {
+        if !this.has_slot(index) {
+            return .Err(os.drivers.usb.error.UsbError.NoDevice)
+        }
+        let slot = this.slots[index].clone()
+        (slot.input_context(), this.context_size, slot.id, slot.slot_ctx, slot.entries)
+    }
+    let entries = std.num.max(entries, dci)
+    slot_ctx[0] = slot_ctx[0] & ~(SLOT_CONTEXT_ENTRIES_MASK << SLOT_CONTEXT_ENTRIES_SHIFT) | entries.to_u32() << SLOT_CONTEXT_ENTRIES_SHIFT
+    write_dword(input, 0)
+    write_dword(input + 4, SLOT_FLAG | 1u32 << dci.to_u32())
+    for word in 0..slot_ctx.len() {
+        let value = slot_ctx[word]
+        write_dword(input + context_size + word * 4, value)
+    }
+    let endpoint = input + (dci.to_u64() + 1) * context_size
+    write_dword(endpoint, interval.to_u32() << EP_INTERVAL_SHIFT)
+    write_dword(endpoint + 4, ep_type << EP_TYPE_SHIFT | 3u32 << EP_CERR_SHIFT | max_packet.to_u32() << EP_MAX_PACKET_SHIFT)
+    write_qword(endpoint + 8, dequeue | EP_DCS.to_u64())
+    write_dword(endpoint + 16, 0)
+    let _ = this.execute_command("configure endpoint", Trb.command(TRB_CONFIGURE_ENDPOINT, slot_id, input, 0))?
+    this.slots[index].entries = entries
+    this.slots[index].slot_ctx = slot_ctx
+    .Ok(())
+}
+
+pub fn XhciHost.control_transfer(
+    mut this: XhciHost,
+    target: os.drivers.usb.device.UsbTarget,
+    setup: os.drivers.usb.protocol.SetupPacket,
+    length: u64,
+    direction_in: bool,
+) -> Result<u64, os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    match this.control_transfer_once(target, setup, length, direction_in) {
+        .Ok(transferred) => .Ok(transferred)
+        .Err(error) if (error is .Transaction | .Timeout) => {
+            os.utils.bootlog.log("USB: xHCI control transfer lost (${error}), ${setup_display(setup)}, recovering endpoint\n")
+            this.recover_control_endpoint(target)?
+            this.control_transfer_once(target, setup, length, direction_in)
+        }
+        .Err(error) => .Err(error)
+    }
+}
+
+pub fn XhciHost.recover_control_endpoint(mut this: XhciHost, target: os.drivers.usb.device.UsbTarget) -> Result<(), os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    let index = target.address.to_u64()
+    match this.slot_state(index) {
+        .None | .Some(SLOT_STATE_DISABLED) => {
+            this.drop_address(target.address)
+            return .Err(os.drivers.usb.error.UsbError.NoDevice)
+        }
+        .Some(_) => {}
+    }
+    let (slot_id, dequeue, cycle) = {
+        if !this.has_slot(index) {
+            return .Err(os.drivers.usb.error.UsbError.NoDevice)
+        }
+        let (dequeue, cycle) = this.slots[index].ep0.next_dequeue()
+        (this.slots[index].id, dequeue, cycle)
+    }
+    let result = this.recover_endpoint(index, slot_id, 1, dequeue, cycle)
+    if result.is_err() {
+        this.drop_address(target.address)
+    }
+    result
+}
+
+pub fn XhciHost.recover_pipe(mut this: XhciHost, pipe: u8) -> Result<(), os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    let index = pipe.to_u64()
+    let (address, slot_id, dci, dequeue, cycle, is_interrupt) = {
+        if index >= this.pipes.len() {
+            return .Err(os.drivers.usb.error.UsbError.NoDevice)
+        }
+        if !this.pipes[index].pipe.active {
+            return .Err(os.drivers.usb.error.UsbError.NoDevice)
+        }
+        let slot_id = this.pipes[index].slot
+        let (dequeue, cycle) = this.pipes[index].ring.next_dequeue()
+        (this.pipes[index].pipe.target.address, slot_id, this.pipes[index].dci, dequeue, cycle, this.pipes[index].interrupt.is_some())
+    }
+    this.purge_transfers(slot_id, dci)
+    this.recover_endpoint(address.to_u64(), slot_id, dci, dequeue, cycle)?
+    if is_interrupt {
+        rs.on_some(mut this.pipes[index].interrupt, { mut state =>
+            state.ready.clear()
+            state.outstanding.clear()
+            state.desync = false
+        })
+        this.arm_interrupt_ring(index)
+    }
+    .Ok(())
+}
+
+pub fn XhciHost.recover_endpoint(mut this: XhciHost, index: u64, slot_id: u8, dci: u8, dequeue: u64, cycle: bool) -> Result<(), os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    let start: u8 = this.endpoint_state(index, dci).unwrap_or(EP_STATE_ERROR)
+    if start == EP_STATE_RUNNING {
+        match this.stop_endpoint(slot_id, dci) {
+            .Ok(()) => {
+                this.drain_events()
+                this.purge_transfers(slot_id, dci)
+            }
+            .Err(os.drivers.usb.error.UsbError.NoAddress) => {}
+            .Err(error) => {
+                this.log_recovery_failure(index, slot_id, dci, "stop endpoint", start, dequeue, cycle, error)
+                return .Err(error)
+            }
+        }
+    }
+    let state: u8 = this.endpoint_state(index, dci).unwrap_or(EP_STATE_ERROR)
+    if state == EP_STATE_HALTED {
+        if this.reset_endpoint(slot_id, dci) is .Err(error) {
+            this.log_recovery_failure(index, slot_id, dci, "reset endpoint", start, dequeue, cycle, error)
+            return .Err(error)
+        }
+    } else if state != EP_STATE_STOPPED {
+        let error = os.drivers.usb.error.UsbError.NoDevice
+        this.log_recovery_failure(index, slot_id, dci, "endpoint state", start, dequeue, cycle, error)
+        return .Err(error)
+    }
+    match this.set_dequeue(slot_id, dci, dequeue, cycle) {
+        .Ok(()) => {
+            this.drain_events()
+            this.purge_transfers(slot_id, dci)
+            let after: u8 = this.endpoint_state(index, dci).unwrap_or(EP_STATE_ERROR)
+            os.utils.bootlog.log("USB: xHCI recovered s${slot_id} dci${dci} ${state_label(start)} -> ${state_label(after)}, deq 0x${rs.hex(dequeue, 0)}, cycle ${rs.bool_u8(cycle)}\n")
+            .Ok(())
+        }
+        .Err(error) => {
+            this.log_recovery_failure(index, slot_id, dci, "set dequeue", start, dequeue, cycle, error)
+            .Err(error)
+        }
+    }
+}
+
+pub fn XhciHost.stop_endpoint(mut this: XhciHost, slot_id: u8, dci: u8) -> Result<(), os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    this.execute_command_within("stop endpoint", Trb.command(TRB_STOP_ENDPOINT, slot_id, 0, dci.to_u32() << TRB_EP_INDEX_SHIFT), RECOVERY_TIMEOUT_MS).map({ move _ => () })
+}
+
+pub fn XhciHost.reset_endpoint(mut this: XhciHost, slot_id: u8, dci: u8) -> Result<(), os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    this.execute_command_within("reset endpoint", Trb.command(TRB_RESET_ENDPOINT, slot_id, 0, dci.to_u32() << TRB_EP_INDEX_SHIFT), RECOVERY_TIMEOUT_MS).map({ move _ => () })
+}
+
+pub fn XhciHost.set_dequeue(mut this: XhciHost, slot_id: u8, dci: u8, dequeue: u64, cycle: bool) -> Result<(), os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    this.execute_command_within("set dequeue", Trb.command(TRB_SET_DEQUEUE, slot_id, dequeue | rs.bool_u64(cycle), dci.to_u32() << TRB_EP_INDEX_SHIFT), RECOVERY_TIMEOUT_MS).map({ move _ => () })
+}
+
+pub fn XhciHost.log_recovery_failure(
+    this: XhciHost,
+    index: u64,
+    slot_id: u8,
+    dci: u8,
+    step: str,
+    before: u8,
+    dequeue: u64,
+    cycle: bool,
+    error: os.drivers.usb.error.UsbError,
+) needs { hw.Hw } {
+    let after: u8 = this.endpoint_state(index, dci).unwrap_or(EP_STATE_ERROR)
+    os.utils.bootlog.log("USB: recovery failed s${slot_id} dci${dci} step=${step} ep=${state_label(before)}->${state_label(after)} deq=0x${rs.hex(dequeue, 0)} cycle=${rs.bool_u8(cycle)} ${error_label(error)}\n")
+}
+
+/// Whether a device is set up at slot `index`.
+priv fn XhciHost.has_slot(this: XhciHost, index: u64) -> bool {
+    index < this.slots.len() && this.slots[index].id != 0
+}
+
+pub fn XhciHost.slot_id(this: XhciHost, address: u8) -> Option<u8> {
+    let index = address.to_u64()
+    if this.has_slot(index) { .Some(this.slots[index].id) } else { .None }
+}
+
+pub fn XhciHost.endpoint_dequeue(this: XhciHost, index: u64, dci: u8) -> Option<u64> needs { hw.Hw } {
+    if !this.has_slot(index) {
+        return .None
+    }
+    let offset = this.slots[index].device_context() + dci.to_u64() * this.context_size + 8
+    .Some(read_qword(offset))
+}
+
+pub fn XhciHost.slot_state(this: XhciHost, index: u64) -> Option<u8> needs { hw.Hw } {
+    if !this.has_slot(index) {
+        return .None
+    }
+    let value = read_dword(this.slots[index].device_context() + 12)
+    .Some((value >> SLOT_STATE_SHIFT & SLOT_STATE_MASK).to_u8())
+}
+
+pub fn XhciHost.endpoint_state(this: XhciHost, index: u64, dci: u8) -> Option<u8> needs { hw.Hw } {
+    if !this.has_slot(index) {
+        return .None
+    }
+    let offset = this.slots[index].device_context() + dci.to_u64() * this.context_size
+    .Some((read_dword(offset) & EP_STATE_MASK).to_u8())
+}
+
+pub fn XhciHost.control_transfer_once(
+    mut this: XhciHost,
+    target: os.drivers.usb.device.UsbTarget,
+    setup: os.drivers.usb.protocol.SetupPacket,
+    length: u64,
+    direction_in: bool,
+) -> Result<u64, os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    if length > os.drivers.usb.dma.DMA_PAGE_BYTES {
+        return .Err(os.drivers.usb.error.UsbError.Buffer)
+    }
+    let index = target.address.to_u64()
+    let slot_id: u8 = {
+        if !this.has_slot(index) {
+            return .Err(os.drivers.usb.error.UsbError.NoDevice)
+        }
+        let slot = this.slots[index].clone()
+        slot.id
+    }
+    let request_type = setup.encode()[0]
+    let transfer_type: u32 = if length == 0 {
+        0
+    } else if request_type & 0x80 != 0 {
+        3
+    } else {
+        2
+    }
+    let setup_trb = Trb {
+        param: rs.u64_le(setup.encode()),
+        status: 8,
+        control: TRB_SETUP << TRB_TYPE_SHIFT | TRB_IDT | transfer_type << TRB_TRT_SHIFT,
+    }
+    let offset = this.data.page(0)
+    let trbs: [Trb; 3] = [Trb.default(); 3]
+    let count: u64 = 0
+    trbs[count] = setup_trb
+    count += 1
+    if length > 0 {
+        let data = Trb.new(TRB_DATA, offset)
+        data.status = length.to_u32()
+        if direction_in {
+            data = data.with(TRB_DIR_IN)
+        }
+        trbs[count] = data
+        count += 1
+    }
+    let status = Trb.new(TRB_STATUS, 0).with(TRB_IOC)
+    if !direction_in || length == 0 {
+        status = status.with(TRB_DIR_IN)
+    }
+    trbs[count] = status
+    count += 1
+    let pushed: [u64; 3] = [0u64; 3]
+    for slot_index in 0..std.num.min(trbs.len(), count) {
+        let trb = trbs[slot_index]
+            pushed[slot_index] = this.slots[index].ep0.push(trb)
+    }
+    let pointers: [u64] = pushed[..count]
+    this.doorbell(slot_id, 1)
+    let timeout = this.budget.control_timeout_ms(CONTROL_TIMEOUT_MS)
+    let event: Event = match this.take_transfer_events_at(slot_id, 1, pointers, timeout) {
+        .Ok(event) => event
+        .Err(error) => {
+            this.purge_transfers(slot_id, 1)
+            this.log_transfer_failure(slot_id, 1, pointers[count - 1], "no completion (${error}), ${setup_display(setup)}")
+            return .Err(error)
+        }
+    }
+    if completion_error(event.completion()) is .Some(error) {
+        let stage: str = match (rs.position(pointers, { pointer => pointer == event.pointer() })) {
+            .Some(0) => "setup"
+            .Some(1) if length > 0 => "data"
+            _ => "status"
+        }
+        this.log_transfer_failure(slot_id, 1, event.pointer(), "${stage} stage, completion ${event.completion()} (${completion_label(event.completion())}), residual ${event.residual()} of ${length}, ${setup_display(setup)}")
+        return .Err(error)
+    }
+    transfer_result(event, length)
+}
+
+pub fn XhciHost.log_transfer_failure(this: XhciHost, slot_id: u8, dci: u8, trb_ptr: u64, detail: str) needs { hw.Hw } {
+    let port = if this.has_slot(slot_id.to_u64()) { (this.slots[slot_id.to_u64()].slot_ctx[1] >> SLOT_ROOT_PORT_SHIFT & SLOT_ROOT_PORT_MASK).to_u64() } else { 0 }
+    let status: u32 = if port > 0 && port <= this.port_count.to_u64() {
+        this.regs.read_port32(port - 1)
+    } else {
+        0
+    }
+    os.utils.bootlog.log("USB: xHCI transfer failed: slot ${slot_id} ep ${dci}, trb 0x${rs.hex(trb_ptr, 16)}, ${detail}, PORTSC 0x${rs.hex((status).to_u64(), 8)} (${port_state(status)}), USBSTS 0x${rs.hex((this.regs.read_op32(os.drivers.usb.regs.XHCI_OP_USBSTS)).to_u64(), 8)}, up ${os.utils.timer.uptime_ms()} ms\n")
+}
+
+pub fn XhciHost.submit(mut this: XhciHost, index: u64, length: u64, buffer: u64) -> Result<u64, os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    let (slot, dci) = {
+        let entry: view XhciPipe = rs.at(this.pipes, index).ok_or(os.drivers.usb.error.UsbError.NoDevice)?
+        if !entry.pipe.active {
+            return .Err(os.drivers.usb.error.UsbError.NoDevice)
+        }
+        (entry.slot, entry.dci)
+    }
+    let trb = Trb {
+        param: buffer,
+        status: length.to_u32(),
+        control: TRB_NORMAL << TRB_TYPE_SHIFT | TRB_IOC,
+    }
+    let pointer = this.pipes[index].ring.push(trb)
+    this.doorbell(slot, dci.to_u32())
+    .Ok(pointer)
+}
+
+pub fn XhciHost.bulk_transfer(mut this: XhciHost, pipe: u8, length: u64, buffer: u64) -> Result<u64, os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    let index = pipe.to_u64()
+    let (slot, dci, address, endpoint) = {
+        let entry: view XhciPipe = rs.at(this.pipes, index).ok_or(os.drivers.usb.error.UsbError.NoDevice)?
+        if !entry.pipe.active {
+            return .Err(os.drivers.usb.error.UsbError.NoDevice)
+        }
+        (entry.slot, entry.dci, entry.pipe.target.address.to_u64(), entry.pipe.endpoint)
+    }
+    if (this.endpoint_state(address, dci) is .Some(EP_STATE_HALTED)) {
+        os.utils.bootlog.log("USB: bulk resubmit s${slot} ep=0x${rs.hex((endpoint).to_u64(), 2)} dci${dci}: endpoint not running, recovering\n")
+        this.recover_pipe(pipe)?
+    }
+    let timeout = this.budget.transfer_timeout_ms(BULK_TIMEOUT_MS, BULK_TIMEOUT_MS)
+    let pointer = this.submit(index, length, buffer)?
+    match this.take_transfer_events_at(slot, dci, [pointer], timeout) {
+        .Ok(event) => {
+            if completion_error(event.completion()).is_some() {
+                this.log_transfer_failure(slot, dci, event.pointer(), "bulk completion ${event.completion()} (${completion_label(event.completion())}), residual ${event.residual()} of ${length}")
+            }
+            transfer_result(event, length)
+        }
+        .Err(error) => {
+            if this.late_transfer_event(slot, dci, pointer) is .Some(event) {
+                os.utils.bootlog.log("USB: bulk late completion s${slot} ep=0x${rs.hex((endpoint).to_u64(), 2)} dci${dci} code=${event.completion()}\n")
+                return transfer_result(event, length)
+            }
+            this.log_bulk_failure(index, slot, pointer, timeout, error)
+            this.purge_transfers(slot, dci)
+            match this.recover_pipe(pipe) {
+                .Ok(()) => .Err(error)
+                .Err(_) => .Err(os.drivers.usb.error.UsbError.NoDevice)
+            }
+        }
+    }
+}
+
+priv fn is_transfer_of(event: Event, slot: u8, dci: u8) -> bool {
+    event.kind() == TRB_TRANSFER_EVENT && event.slot() == slot && event.endpoint() == dci
+}
+
+pub fn XhciHost.late_transfer_event(mut this: XhciHost, slot: u8, dci: u8, pointer: u64) -> Option<Event> needs { hw.Hw } {
+    this.drain_events()
+    let exact = rs.position(this.events, { event => is_transfer_of(event, slot, dci) && event.pointer() == pointer })
+    let position = rs.or(exact, rs.position(this.events, { event => is_transfer_of(event, slot, dci) && event.completion() != COMP_SUCCESS }))?
+    .Some(rs.remove(mut this.events, position))
+}
+
+pub fn XhciHost.log_bulk_failure(
+    mut this: XhciHost,
+    index: u64,
+    slot: u8,
+    pointer: u64,
+    timeout: u64,
+    error: os.drivers.usb.error.UsbError,
+) needs { hw.Hw } {
+    let (dci, endpoint, max_packet) = {
+        let entry: view XhciPipe = this.pipes[index]
+        (entry.dci, entry.pipe.endpoint, entry.pipe.max_packet)
+    }
+    let address = this.pipes[index].pipe.target.address.to_u64()
+    let state: u8 = this.endpoint_state(address, dci).unwrap_or(EP_STATE_ERROR)
+    let dequeue: u64 = this.endpoint_dequeue(address, dci).unwrap_or(0)
+    let (next, cycle) = this.pipes[index].ring.next_dequeue()
+    os.utils.bootlog.log("USB: bulk ${error_label(error)} s${slot} ep=0x${rs.hex((endpoint).to_u64(), 2)} dci${dci} state=${state_label(state)} deq=0x${rs.hex(dequeue, 0)} next=0x${rs.hex(next, 0)} cycle=${rs.bool_u8(cycle)} mps=${max_packet} trb=0x${rs.hex(pointer, 0)} timeout=${timeout}\n")
+}
+
+pub fn XhciHost.legacy_handoff(this: XhciHost, hccparams1: u32) needs { hw.Hw } {
+    let start = (hccparams1 >> os.drivers.usb.regs.XHCI_XECP_SHIFT & os.drivers.usb.regs.XHCI_XECP_MASK).to_u64()
+    if start == 0 {
+        os.utils.bootlog.log("USB: xHCI legacy capability not found, HCCPARAMS1 0x${rs.hex((hccparams1).to_u64(), 8)} has no extended capabilities\n")
+        return
+    }
+    let trail: str = rs.empty_str()
+    let v1 = extended_capabilities(this.regs, hccparams1)
+    for capability in v1 {
+        if !trail.is_empty() {
+            trail.push(", ")
+        }
+        trail.push("${capability.id}@0x${rs.hex(capability.offset, 0)}=0x${rs.hex((capability.value).to_u64(), 8)}")
+        if capability.id != os.drivers.usb.regs.XHCI_ECP_ID_LEGACY {
+            continue
+        }
+        let value = capability.value
+        let offset = capability.offset * 4
+        if value & os.drivers.usb.regs.XHCI_LEGACY_BIOS_OWNED == 0 {
+            os.utils.bootlog.log("USB: xHCI legacy capability at 0x${rs.hex(offset, 0)}, BIOS_OWNED 0, OS_OWNED ${rs.bool_u8(value & os.drivers.usb.regs.XHCI_LEGACY_OS_OWNED != 0)}, handoff not required\n")
+            return
+        }
+        os.utils.bootlog.log("USB: xHCI legacy capability at 0x${rs.hex(offset, 0)}, BIOS_OWNED 1, OS_OWNED ${rs.bool_u8(value & os.drivers.usb.regs.XHCI_LEGACY_OS_OWNED != 0)}, requesting handoff\n")
+        this.regs.write_cap32(offset, value | os.drivers.usb.regs.XHCI_LEGACY_OS_OWNED)
+        if (this.wait_for(HANDOFF_TIMEOUT_MS, { => this.regs.read_cap32(offset) & os.drivers.usb.regs.XHCI_LEGACY_BIOS_OWNED == 0 })) {
+            os.utils.bootlog.log("USB: xHCI legacy handoff complete\n")
+        } else {
+            os.utils.bootlog.log("USB: xHCI legacy handoff timed out, continuing\n")
+        }
+        return
+    }
+    os.utils.bootlog.log("USB: xHCI legacy capability not found, HCCPARAMS1 0x${rs.hex((hccparams1).to_u64(), 8)}, XECP ${start} (byte 0x${rs.hex(start * 4, 0)}), chain [${trail}]\n")
+}
+
+pub fn XhciHost.halted(this: XhciHost) -> bool needs { hw.Hw } {
+    this.regs.read_op32(os.drivers.usb.regs.XHCI_OP_USBSTS) & os.drivers.usb.regs.XHCI_STS_HALTED != 0
+}
+
+pub fn XhciHost.halt(this: XhciHost) -> bool needs { hw.Hw } {
+    this.regs.clear_op32(os.drivers.usb.regs.XHCI_OP_USBCMD, os.drivers.usb.regs.XHCI_CMD_RUN | os.drivers.usb.regs.XHCI_CMD_RESET)
+    if (this.wait_for(HALT_TIMEOUT_MS, { => this.halted() })) {
+        return true
+    }
+    this.regs.write_op32(os.drivers.usb.regs.XHCI_OP_USBCMD, 0)
+    this.wait_for(HALT_TIMEOUT_MS, { => this.halted() })
+}
+
+pub fn XhciHost.reset(mut this: XhciHost) -> bool needs { hw.Hw } {
+    let halted = this.halt()
+    os.utils.bootlog.log("USB: xHCI halt: USBCMD 0x${rs.hex((this.regs.read_op32(os.drivers.usb.regs.XHCI_OP_USBCMD)).to_u64(), 8)}, USBSTS 0x${rs.hex((this.regs.read_op32(os.drivers.usb.regs.XHCI_OP_USBSTS)).to_u64(), 8)}, halted ${rs.bool_u8(halted)}\n")
+    if !halted {
+        os.utils.bootlog.log("USB: xHCI reset skipped, controller did not halt\n")
+        return false
+    }
+    this.regs.write_op32(os.drivers.usb.regs.XHCI_OP_USBCMD, os.drivers.usb.regs.XHCI_CMD_RESET)
+    if (!this.wait_for(RESET_TIMEOUT_MS, { => this.reset_complete() })) {
+        os.utils.bootlog.log("USB: xHCI reset incomplete: USBCMD 0x${rs.hex((this.regs.read_op32(os.drivers.usb.regs.XHCI_OP_USBCMD)).to_u64(), 8)}, USBSTS 0x${rs.hex((this.regs.read_op32(os.drivers.usb.regs.XHCI_OP_USBSTS)).to_u64(), 8)}\n")
+        return false
+    }
+    if (!this.wait_for(RESET_TIMEOUT_MS, { => this.halted() })) {
+        os.utils.bootlog.log("USB: xHCI reset complete but controller not halted: USBCMD 0x${rs.hex((this.regs.read_op32(os.drivers.usb.regs.XHCI_OP_USBCMD)).to_u64(), 8)}, USBSTS 0x${rs.hex((this.regs.read_op32(os.drivers.usb.regs.XHCI_OP_USBSTS)).to_u64(), 8)}\n")
+        return false
+    }
+    os.utils.bootlog.log("USB: xHCI after reset: USBCMD 0x${rs.hex((this.regs.read_op32(os.drivers.usb.regs.XHCI_OP_USBCMD)).to_u64(), 8)}, USBSTS 0x${rs.hex((this.regs.read_op32(os.drivers.usb.regs.XHCI_OP_USBSTS)).to_u64(), 8)}, halted 1\n")
+    this.regs.write_op32(os.drivers.usb.regs.XHCI_OP_CONFIG, this.max_slots.to_u32())
+    this.regs.write_op64(os.drivers.usb.regs.XHCI_OP_DCBAAP, this.dcbaa.page(0))
+    if this.scratchpads is .Some(scratchpads) {
+        scratchpads.program(this.dcbaa)
+    }
+    this.event.prepare()
+    this.regs.write_rt32(os.drivers.usb.regs.XHCI_RT_ERSTSZ, 1)
+    this.regs.write_rt64(os.drivers.usb.regs.XHCI_RT_ERSTBA, this.event.erst_base())
+    this.regs.write_rt32(os.drivers.usb.regs.XHCI_RT_IMOD, 0)
+    this.regs.write_rt32(os.drivers.usb.regs.XHCI_RT_IMAN, 0)
+    this.acknowledge_event()
+    let config = this.regs.read_op32(os.drivers.usb.regs.XHCI_OP_CONFIG)
+    let dcbaap = this.regs.read_op64(os.drivers.usb.regs.XHCI_OP_DCBAAP)
+    if config & os.drivers.usb.regs.XHCI_CONFIG_SLOTS_MASK != this.max_slots.to_u32() || dcbaap != this.dcbaa.page(0) {
+        os.utils.bootlog.log("USB: xHCI registers rejected after reset: CONFIG 0x${rs.hex((config).to_u64(), 4)} want ${this.max_slots}, DCBAAP read 0x${rs.hex(dcbaap, 16)} want 0x${rs.hex(this.dcbaa.page(0), 16)}\n")
+        return false
+    }
+    hw.Hw.mfence()
+    let crcr = this.command.base() | os.drivers.usb.regs.XHCI_CRCR_RCS.to_u64()
+    let committed: u64 = 0
+    let rejected: i32 = 0
+    for _ in 0..CRCR_ATTEMPTS {
+        this.regs.write_op64(os.drivers.usb.regs.XHCI_OP_CRCR, crcr)
+        committed = this.regs.read_op64(os.drivers.usb.regs.XHCI_OP_CRCR)
+        if committed & CRCR_ADDR_MASK == crcr & CRCR_ADDR_MASK {
+            break
+        }
+        rejected += 1
+        os.drivers.usb.delay_ms(CRCR_RETRY_MS)
+    }
+    let crcr_readable = committed & CRCR_ADDR_MASK == crcr & CRCR_ADDR_MASK
+    if rejected > 0 {
+        os.utils.bootlog.log("USB: xHCI CRCR write rejected ${rejected} time(s), read 0x${rs.hex(committed, 16)}, USBCMD 0x${rs.hex((this.regs.read_op32(os.drivers.usb.regs.XHCI_OP_USBCMD)).to_u64(), 8)}, USBSTS 0x${rs.hex((this.regs.read_op32(os.drivers.usb.regs.XHCI_OP_USBSTS)).to_u64(), 8)}\n")
+    }
+    this.regs.set_op32(os.drivers.usb.regs.XHCI_OP_USBCMD, os.drivers.usb.regs.XHCI_CMD_RUN)
+    if (!this.wait_for(HALT_TIMEOUT_MS, { => !this.halted() })) {
+        os.utils.bootlog.log("USB: xHCI did not start in time\n")
+        return false
+    }
+    if !crcr_readable {
+        os.utils.bootlog.log("USB: xHCI CRCR stays zero, testing command ring with no-op\n")
+        if this.execute_command("no-op", Trb.command(TRB_NOOP_COMMAND, 0, 0, 0)).is_err() {
+            os.utils.bootlog.log("USB: xHCI command ring unusable, controller disabled\n")
+            return false
+        }
+        os.utils.bootlog.log("USB: xHCI command ring accepted despite unreadable CRCR\n")
+    }
+    os.utils.bootlog.log("USB: xHCI running, USBCMD 0x${rs.hex((this.regs.read_op32(os.drivers.usb.regs.XHCI_OP_USBCMD)).to_u64(), 8)}, USBSTS 0x${rs.hex((this.regs.read_op32(os.drivers.usb.regs.XHCI_OP_USBSTS)).to_u64(), 8)}, CONFIG 0x${rs.hex((config).to_u64(), 4)}, CRCR 0x${rs.hex(this.regs.read_op64(os.drivers.usb.regs.XHCI_OP_CRCR), 16)}, DCBAAP 0x${rs.hex(dcbaap, 16)}\n")
+    true
+}
+
+pub fn XhciHost.reset_complete(this: XhciHost) -> bool needs { hw.Hw } {
+    this.regs.read_op32(os.drivers.usb.regs.XHCI_OP_USBCMD) & os.drivers.usb.regs.XHCI_CMD_RESET == 0 && this.regs.read_op32(os.drivers.usb.regs.XHCI_OP_USBSTS) & os.drivers.usb.regs.XHCI_STS_NOT_READY == 0
+}
+
+pub fn XhciHost.ensure_port_power(this: XhciHost, port: u64) -> bool needs { hw.Hw } {
+    let status = this.regs.read_port32(port)
+    if status & os.drivers.usb.regs.XHCI_PORT_PP != 0 {
+        return true
+    }
+    this.regs.write_port32(port, neutral_port(status) | os.drivers.usb.regs.XHCI_PORT_PP)
+    os.drivers.usb.delay_ms(PORT_POWER_MS)
+    let status = this.regs.read_port32(port)
+    if status & os.drivers.usb.regs.XHCI_PORT_PP != 0 {
+        return true
+    }
+    os.utils.bootlog.log("USB: xHCI port ${port + 1}: power did not engage, PORTSC 0x${rs.hex((status).to_u64(), 8)} (${port_state(status)})\n")
+    false
+}
+
+pub fn XhciHost.power_ports(this: XhciHost) needs { hw.Hw } {
+    let changed: i32 = 0
+    for port in 0..this.port_count.to_u64() {
+        this.regs.write_port_pmsc(port, 0)
+        let status = this.regs.read_port32(port)
+        if status & os.drivers.usb.regs.XHCI_PORT_PP == 0 {
+            this.regs.write_port32(port, neutral_port(status) | os.drivers.usb.regs.XHCI_PORT_PP)
+            changed += 1
+        }
+    }
+    if changed > 0 {
+        os.drivers.usb.delay_ms(PORT_POWER_MS)
+    }
+    os.utils.bootlog.log("USB: xHCI link power management disabled\n")
+    if this.connected_ports() == 0 {
+        let _ = this.wait_for(PORT_CONNECT_TIMEOUT_MS, { => this.connected_ports() > 0 })
+    }
+}
+
+pub fn XhciHost.trace_ports(this: XhciHost) -> u64 needs { hw.Hw } {
+    let powered: i32 = 0
+    let connected: u64 = 0
+    for port in 0..this.port_count.to_u64() {
+        let status = this.regs.read_port32(port)
+        if status & os.drivers.usb.regs.XHCI_PORT_PP != 0 {
+            powered += 1
+        }
+        if status & os.drivers.usb.regs.XHCI_PORT_CCS != 0 {
+            connected += 1
+        }
+        if status & (os.drivers.usb.regs.XHCI_PORT_CCS | os.drivers.usb.regs.XHCI_PORT_PED) != 0 {
+            os.utils.bootlog.log("USB: xHCI port ${port + 1}${this.port_tag(port)}: PORTSC 0x${rs.hex((status).to_u64(), 8)} (${port_state(status)})\n")
+        }
+    }
+    this.trace_ranges()
+    os.utils.bootlog.log("USB: xHCI: ${this.port_count} port(s), ${powered} powered, ${connected} connected\n")
+    connected
+}
+
+pub fn XhciHost.trace_ranges(this: XhciHost) needs { hw.Hw } {
+    for protocol in this.protocols {
+        let powered: i32 = 0
+        let connected: i32 = 0
+        for port in protocol.first..=protocol.last() {
+            let status = this.regs.read_port32(port)
+            if status & os.drivers.usb.regs.XHCI_PORT_PP != 0 {
+                powered += 1
+            }
+            if status & os.drivers.usb.regs.XHCI_PORT_CCS != 0 {
+                connected += 1
+            }
+        }
+        os.utils.bootlog.log("USB: xHCI ports ${protocol.first + 1}-${protocol.last() + 1}: ${protocol_label(protocol.revision)}, ${protocol.count} port(s), ${powered} powered, ${connected} connected\n")
+    }
+}
+
+pub fn XhciHost.port_tag(this: XhciHost, port: u64) -> str {
+    match this.port_revision(port) {
+        .Some(revision) => " (${protocol_label(revision)})"
+        .None => rs.empty_str()
+    }
+}
+
+pub fn XhciHost.port_revision(this: XhciHost, port: u64) -> Option<u8> {
+    rs.find(this.protocols, { protocol => protocol.contains(port) }).map({ move protocol => protocol.revision })
+}
+
+pub fn XhciHost.connected_ports(this: XhciHost) -> u64 needs { hw.Hw } {
+    [x1 for x1 in 0..this.port_count.to_u64() if this.regs.read_port32((x1)) & os.drivers.usb.regs.XHCI_PORT_CCS != 0].len()
+}
+
+pub fn XhciHost.clear_port_changes(this: XhciHost, port: u64) needs { hw.Hw } {
+    let status = this.regs.read_port32(port)
+    this.regs.write_port32(port, neutral_port(status) | os.drivers.usb.regs.XHCI_PORT_CHANGES)
+}
+
+pub fn XhciHost.set_link_state(this: XhciHost, port: u64, state: u32) needs { hw.Hw } {
+    let status = this.regs.read_port32(port)
+    this.regs.write_port32(port, neutral_port(status) & ~(os.drivers.usb.regs.XHCI_PORT_PLS_MASK << os.drivers.usb.regs.XHCI_PORT_PLS_SHIFT) | state << os.drivers.usb.regs.XHCI_PORT_PLS_SHIFT | os.drivers.usb.regs.XHCI_PORT_LWS)
+}
+
+pub fn XhciHost.resume_port(this: XhciHost, port: u64) -> bool needs { hw.Hw } {
+    let status = this.regs.read_port32(port)
+    if port_pls(status) != os.drivers.usb.regs.XHCI_PORT_PLS_U3 {
+        return true
+    }
+    if this.port_revision(port) != .Some(os.drivers.usb.regs.XHCI_PROTOCOL_REVISION_USB3) {
+        this.set_link_state(port, os.drivers.usb.regs.XHCI_PORT_PLS_RESUME)
+        os.drivers.usb.delay_ms(PORT_RESUME_MS)
+    }
+    this.set_link_state(port, os.drivers.usb.regs.XHCI_PORT_PLS_U0)
+    let resumed = this.wait_for(PORT_RESUME_TIMEOUT_MS, { => port_pls(this.regs.read_port32(port)) == os.drivers.usb.regs.XHCI_PORT_PLS_U0 })
+    let status = this.regs.read_port32(port)
+    if !resumed {
+        os.utils.bootlog.log("USB: xHCI port ${port + 1}: resume failed, PORTSC 0x${rs.hex((status).to_u64(), 8)} (${port_state(status)})\n")
+    }
+    resumed
+}
+
+pub fn XhciHost.power_cycle_port(this: XhciHost, port: u64) -> bool needs { hw.Hw } {
+    let status = this.regs.read_port32(port)
+    if status & os.drivers.usb.regs.XHCI_PORT_PP == 0 {
+        return false
+    }
+    this.regs.write_port32(port, neutral_port(status) & ~os.drivers.usb.regs.XHCI_PORT_PP)
+    os.drivers.usb.delay_ms(PORT_POWER_OFF_MS)
+    let off = this.regs.read_port32(port)
+    if off & os.drivers.usb.regs.XHCI_PORT_PP != 0 {
+        os.utils.bootlog.log("USB: xHCI port ${port + 1}: port power is not switchable, PORTSC 0x${rs.hex((off).to_u64(), 8)}\n")
+        return false
+    }
+    this.regs.write_port32(port, neutral_port(off) | os.drivers.usb.regs.XHCI_PORT_PP)
+    os.drivers.usb.delay_ms(PORT_POWER_MS)
+    let reconnected = this.wait_for(PORT_RECONNECT_TIMEOUT_MS, { => this.regs.read_port32(port) & os.drivers.usb.regs.XHCI_PORT_CCS != 0 })
+    let t1 = if reconnected {
+        "reconnected"
+    } else {
+        "no device detected"
+    }
+    os.utils.bootlog.log("USB: xHCI port ${port + 1}: power cycled, PORTSC 0x${rs.hex((off).to_u64(), 8)} -> 0x${rs.hex((this.regs.read_port32(port)).to_u64(), 8)} (${t1})\n")
+    reconnected
+}
+
+pub fn XhciHost.reset_port(this: XhciHost, port: u64, progress: () -> ()) -> bool needs { hw.Hw } {
+    let status = this.regs.read_port32(port)
+    if status & os.drivers.usb.regs.XHCI_PORT_CCS == 0 {
+        os.utils.bootlog.log("USB: xHCI port ${port + 1}: disconnected before reset, PORTSC 0x${rs.hex((status).to_u64(), 8)} (${port_state(status)})\n")
+        return false
+    }
+    if status & os.drivers.usb.regs.XHCI_PORT_OCA != 0 {
+        os.utils.bootlog.log("USB: xHCI port ${port + 1}: over-current detected, PORTSC 0x${rs.hex((status).to_u64(), 8)} (${port_state(status)})\n")
+        return false
+    }
+    if status & os.drivers.usb.regs.XHCI_PORT_PR != 0 {
+        os.utils.bootlog.log("USB: xHCI port ${port + 1}: previous reset never completed, PORTSC 0x${rs.hex((status).to_u64(), 8)} (${port_state(status)})\n")
+        return false
+    }
+    if port_pls(status) == os.drivers.usb.regs.XHCI_PORT_PLS_HOT_RESET {
+        os.utils.bootlog.log("USB: xHCI port ${port + 1}: link stuck in hot reset, power cycling, PORTSC 0x${rs.hex((status).to_u64(), 8)} (${port_state(status)})\n")
+        if !this.power_cycle_port(port) {
+            return false
+        }
+        progress()
+        this.clear_port_changes(port)
+        status = this.regs.read_port32(port)
+        if status & os.drivers.usb.regs.XHCI_PORT_CCS == 0 {
+            os.utils.bootlog.log("USB: xHCI port ${port + 1}: disconnected after power cycle, PORTSC 0x${rs.hex((status).to_u64(), 8)} (${port_state(status)})\n")
+            return false
+        }
+    }
+    this.issue_reset(port, status, progress)
+}
+
+pub fn XhciHost.issue_reset(this: XhciHost, port: u64, status: u32, progress: () -> ()) -> bool needs { hw.Hw } {
+    let write = neutral_port(status) | os.drivers.usb.regs.XHCI_PORT_PR
+    os.utils.bootlog.log("USB: xHCI port ${port + 1}: reset write 0x${rs.hex((write).to_u64(), 8)} over PORTSC 0x${rs.hex((status).to_u64(), 8)} (${port_state(status)})\n")
+    this.regs.write_port32(port, write)
+    progress()
+    let started = os.utils.timer.uptime_ms()
+    let sampled = started
+    let seen = status
+    let complete = this.wait_for(PORT_RESET_TIMEOUT_MS, { => let now = os.utils.timer.uptime_ms()
+        if now.saturating_sub(sampled) < PORT_TRACE_STEP_MS {
+            return false
+        }
+        sampled = now
+        let current = this.regs.read_port32(port)
+        let previous = seen
+        seen = current
+        if current != previous {
+            os.utils.bootlog.log("USB: xHCI port ${port + 1}: reset trace +${now.saturating_sub(started)} ms, PORTSC 0x${rs.hex((previous).to_u64(), 8)} -> 0x${rs.hex((current).to_u64(), 8)} (${port_state(current)})\n")
+        }
+        seen != status && current & os.drivers.usb.regs.XHCI_PORT_PR == 0 && current & os.drivers.usb.regs.XHCI_PORT_PED != 0 })
+    let elapsed = os.utils.timer.uptime_ms().saturating_sub(started)
+    let status = this.regs.read_port32(port)
+    let t1 = if complete {
+        "complete"
+    } else {
+        "timeout"
+    }
+    os.utils.bootlog.log("USB: xHCI port ${port + 1}: reset ${t1} after ${elapsed} ms, PORTSC 0x${rs.hex((status).to_u64(), 8)} (${port_state(status)})\n")
+    this.clear_port_changes(port)
+    progress()
+    complete
+}
+
+pub fn XhciHost.port_speed(this: XhciHost, port: u64, status: u32) -> Option<os.drivers.usb.device.DeviceSpeed> needs { hw.Hw } {
+    let code = port_speed_code(status)
+    if this.port_revision(port) == .Some(os.drivers.usb.regs.XHCI_PROTOCOL_REVISION_USB3) && code != 0 && code != 4 {
+        os.utils.bootlog.log("USB: xHCI port ${port + 1}: USB 3.x port reports speed code ${code}, mapping by code\n")
+    }
+    match code {
+        1 => .Some(os.drivers.usb.device.DeviceSpeed.Full)
+        2 => .Some(os.drivers.usb.device.DeviceSpeed.Low)
+        3 => .Some(os.drivers.usb.device.DeviceSpeed.High)
+        4 => .Some(os.drivers.usb.device.DeviceSpeed.Super)
+        other => {
+            os.utils.bootlog.log("USB: xHCI port ${port + 1}: unknown device speed ${other}\n")
+            .None
+        }
+    }
+}
+
+pub fn XhciHost.prepare_port(this: XhciHost, port: u64, retry: bool, progress: () -> ()) -> Option<os.drivers.usb.device.DeviceSpeed> needs { hw.Hw } {
+    if !this.ensure_port_power(port) {
+        return .None
+    }
+    this.clear_port_changes(port)
+    if retry {
+        let _ = this.power_cycle_port(port)
+    }
+    if !this.resume_port(port) {
+        return .None
+    }
+    this.clear_port_changes(port)
+    if !this.reset_port(port, progress) {
+        return .None
+    }
+    os.drivers.usb.delay_ms(PORT_SETTLE_MS)
+    this.clear_port_changes(port)
+    let status = this.regs.read_port32(port)
+    if status & os.drivers.usb.regs.XHCI_PORT_CCS == 0 {
+        os.utils.bootlog.log("USB: xHCI port ${port + 1}: disconnected during reset, PORTSC 0x${rs.hex((status).to_u64(), 8)} (${port_state(status)})\n")
+        return .None
+    }
+    if status & os.drivers.usb.regs.XHCI_PORT_PED == 0 {
+        os.utils.bootlog.log("USB: xHCI port ${port + 1}: not enabled after reset, PORTSC 0x${rs.hex((status).to_u64(), 8)} (${port_state(status)})\n")
+        return .None
+    }
+    this.port_speed(port, status)
+}
+
+pub fn XhciHost.scan_ports(mut this: XhciHost, trace: bool, progress: () -> ()) needs { hw.Hw } {
+    this.power_ports()
+    let connected: u64 = if trace {
+        this.trace_ports()
+    } else {
+        this.connected_ports()
+    }
+    if connected == 0 {
+        return
+    }
+    let deadline = os.utils.timer.deadline_ms(PORT_SCAN_TOTAL_MS)
+    for port in 0..this.port_count.to_u64() {
+        if this.budget.expired() || os.utils.timer.timeout_elapsed(deadline) {
+            let t1 = if this.budget.expired() {
+                "host budget"
+            } else {
+                "total limit"
+            }
+            os.utils.bootlog.log("USB: xHCI ${rs.hex((this.location.0).to_u64(), 2)}:${rs.hex((this.location.1).to_u64(), 2)}.${this.location.2}: port scan stopped (${t1}), ${this.port_count.to_u64() - port} port(s) not scanned\n")
+            break
+        }
+        let status = this.regs.read_port32(port)
+        if status & os.drivers.usb.regs.XHCI_PORT_CCS == 0 {
+            this.claimed[port] = false
+            this.failures[port] = 0
+            continue
+        }
+        if this.claimed[port] {
+            continue
+        }
+        this.claim_port(port, progress)
+    }
+}
+
+pub fn XhciHost.record_failure(mut this: XhciHost, port: u64) needs { hw.Hw } {
+    let failures = this.failures[port].saturating_add(1)
+    this.failures[port] = failures
+    if failures >= PORT_ATTEMPTS {
+        os.utils.bootlog.log("USB: xHCI port ${port + 1}: giving up after ${failures} attempt(s)\n")
+    }
+}
+
+pub fn XhciHost.claim_port(mut this: XhciHost, port: u64, progress: () -> ()) needs { hw.Hw } {
+    let failures = this.failures[port]
+    if failures >= PORT_ATTEMPTS {
+        return
+    }
+    progress()
+    let .Some(speed) = this.prepare_port(port, failures > 0, progress) else {
+        os.utils.bootlog.log("USB: xHCI port ${port + 1}: attempt ${failures + 1} of ${PORT_ATTEMPTS} failed\n")
+        this.record_failure(port)
+        progress()
+        return
+    }
+    os.utils.bootlog.log("USB: xHCI port ${port + 1}: ${speed.name()}-speed device connected\n")
+    match as_host(mut this, { mut host => os.drivers.usb.enumerate.enumerate(mut host, speed, .None, port.to_u8() + 1) }) {
+        .Ok(_) => {
+            this.claimed[port] = true
+            this.failures[port] = 0
+            progress()
+        }
+        .Err(error) => {
+            let status = this.regs.read_port32(port)
+            os.utils.bootlog.log("USB: xHCI port ${port + 1}: attempt ${failures + 1} of ${PORT_ATTEMPTS} failed: ${error}, PORTSC 0x${rs.hex((status).to_u64(), 8)} (${port_state(status)})\n")
+            this.record_failure(port)
+            progress()
+        }
+    }
+}
+
+
+priv fn port_pls(status: u32) -> u32 {
+    status >> os.drivers.usb.regs.XHCI_PORT_PLS_SHIFT & os.drivers.usb.regs.XHCI_PORT_PLS_MASK
+}
+
+priv fn port_speed_code(status: u32) -> u32 {
+    status >> os.drivers.usb.regs.XHCI_PORT_SPEED_SHIFT & os.drivers.usb.regs.XHCI_PORT_SPEED_MASK
+}
+
+priv fn neutral_port(status: u32) -> u32 {
+    status & (os.drivers.usb.regs.XHCI_PORT_RO_MASK | os.drivers.usb.regs.XHCI_PORT_RWS_MASK)
+}
+
+priv fn protocol_label(revision: u8) -> str {
+    match revision {
+        os.drivers.usb.regs.XHCI_PROTOCOL_REVISION_USB2 => "USB 2.0"
+        os.drivers.usb.regs.XHCI_PROTOCOL_REVISION_USB3 => "USB 3.x"
+        _ => "USB unknown"
+    }
+}
+
+priv fn pls_label(status: u32) -> str {
+    match port_pls(status) {
+        0 => "u0"
+        1 => "u1"
+        2 => "u2"
+        3 => "u3"
+        4 => "disabled"
+        5 => "rx-detect"
+        6 => "inactive"
+        7 => "polling"
+        8 => "recovery"
+        9 => "hot-reset"
+        10 => "compliance"
+        11 => "test"
+        15 => "resume"
+        _ => "pls-unknown"
+    }
+}
+
+priv fn port_state(status: u32) -> str {
+    let flags: Vec<str> = Vec.new()
+    if status & os.drivers.usb.regs.XHCI_PORT_CCS != 0 {
+        flags.push("connected")
+    }
+    if status & os.drivers.usb.regs.XHCI_PORT_PED != 0 {
+        flags.push("enabled")
+    }
+    if status & os.drivers.usb.regs.XHCI_PORT_PP != 0 {
+        flags.push("powered")
+    }
+    if status & os.drivers.usb.regs.XHCI_PORT_PR != 0 {
+        flags.push("resetting")
+    }
+    if status & os.drivers.usb.regs.XHCI_PORT_CSC != 0 {
+        flags.push("connect-change")
+    }
+    if status & os.drivers.usb.regs.XHCI_PORT_PRC != 0 {
+        flags.push("reset-change")
+    }
+    if status & os.drivers.usb.regs.XHCI_PORT_PLC != 0 {
+        flags.push("link-change")
+    }
+    if status & os.drivers.usb.regs.XHCI_PORT_OCC != 0 {
+        flags.push("over-current")
+    }
+    flags.push(pls_label(status))
+    flags.push(match status >> os.drivers.usb.regs.XHCI_PORT_SPEED_SHIFT & os.drivers.usb.regs.XHCI_PORT_SPEED_MASK {
+        1 => "full-speed"
+        2 => "low-speed"
+        3 => "high-speed"
+        4 => "super-speed"
+        _ => "no-speed"
+    })
+    rs.join(flags, ", ")
+}
+
+priv fn transfer_result(event: Event, requested: u64) -> Result<u64, os.drivers.usb.error.UsbError> {
+    if completion_error(event.completion()) is .Some(error) {
+        return .Err(error)
+    }
+    let residual = std.num.min(event.residual(), requested)
+    .Ok(requested - residual)
+}
+
+pub struct Scratchpads {
+    pub count: u64
+    pub array: os.drivers.usb.dma.DmaMemory
+    pub pages: os.drivers.usb.dma.DmaMemory
+}
+
+pub fn Scratchpads.new(count: u64) -> Option<Scratchpads> needs { hw.Hw } {
+    .Some(Scratchpads {
+        count,
+        array: os.drivers.usb.dma.DmaMemory.new(rs.div_ceil_u64(count, 512))?,
+        pages: os.drivers.usb.dma.DmaMemory.new(count)?,
+    })
+}
+
+pub fn Scratchpads.program(this: Scratchpads, dcbaa: os.drivers.usb.dma.DmaMemory) needs { hw.Hw } {
+    for index in 0..this.count {
+        write_qword(this.array.page(0) + index * 8, this.pages.page(index))
+    }
+    write_qword(dcbaa.page(0), this.array.page(0))
+}
+
+
+pub fn init(controller: os.drivers.pci.UsbController, budget: os.drivers.usb.Budget, progress: () -> ()) -> Option<XhciHost> needs { hw.Hw } {
+    let regs = os.drivers.usb.regs.XhciRegs.new(controller.base)
+    let params1 = regs.read_cap32(os.drivers.usb.regs.XHCI_CAP_HCSPARAMS1)
+    let params2 = regs.read_cap32(os.drivers.usb.regs.XHCI_CAP_HCSPARAMS2)
+    let hccparams1 = regs.read_cap32(os.drivers.usb.regs.XHCI_CAP_HCCPARAMS1)
+    let max_slots = (params1 & os.drivers.usb.regs.XHCI_MAX_SLOTS_MASK).to_u8()
+    let port_count = (params1 >> os.drivers.usb.regs.XHCI_MAX_PORTS_SHIFT & os.drivers.usb.regs.XHCI_MAX_PORTS_MASK).to_u8()
+    let scratchpad_count = (params2 >> os.drivers.usb.regs.XHCI_SCRATCHPAD_SHIFT & os.drivers.usb.regs.XHCI_SCRATCHPAD_MASK).to_u64()
+    let context_size: u64 = if hccparams1 & os.drivers.usb.regs.XHCI_CSZ != 0 {
+        64
+    } else {
+        32
+    }
+    os.utils.bootlog.log("USB: xHCI ${controller.bus}:${rs.hex_upper((controller.device).to_u64(), 2)}.${controller.function} MMIO 0x${rs.hex(controller.base, 0)}, ${port_count} port(s), ${max_slots} slot(s), HCSPARAMS1 0x${rs.hex((params1).to_u64(), 8)}\n")
+    if max_slots == 0 || port_count == 0 {
+        os.utils.bootlog.log("USB: xHCI reports no usable ports or slots\n")
+        return .None
+    }
+    let dcbaa = os.drivers.usb.dma.DmaMemory.new(1)?
+    let command = TrbRing.new()?
+    let event = EventRing.new()?
+    let data = os.drivers.usb.dma.DmaMemory.new(2)?
+    let bulk = os.drivers.usb.dma.DmaMemory.new(BULK_BUFFER_PAGES)?
+    let scratchpads: Option<Scratchpads> = if scratchpad_count == 0 {
+        .None
+    } else {
+        .Some(Scratchpads.new(scratchpad_count)?)
+    }
+    let slots = [Slot.empty() for _ in 0..max_slots.to_u64() + 1]
+    let protocols = read_protocols(regs, hccparams1, port_count)
+    let t1 = if params1 & os.drivers.usb.regs.HC_S_PARAMS_PPC != 0 {
+        "per-port"
+    } else {
+        "always on"
+    }
+    os.utils.bootlog.log("USB: xHCI port power control: ${t1}\n")
+    let host = XhciHost {
+        regs,
+        max_slots,
+        port_count,
+        context_size,
+        dcbaa,
+        command,
+        event,
+        data,
+        bulk,
+        scratchpads,
+        slots,
+        quarantine: Vec.new(),
+        parked: Vec.new(),
+        pipes: Vec.new(),
+        devices: Vec.new(),
+        events: Vec.new(),
+        claimed: Vec.filled(port_count.to_u64(), false),
+        attach_reported: Vec.filled(port_count.to_u64(), false),
+        failures: Vec.filled(port_count.to_u64(), 0u8),
+        protocols,
+        location: (controller.bus, controller.device, controller.function),
+        budget,
+    }
+    host.legacy_handoff(hccparams1)
+    if !host.reset() {
+        os.utils.bootlog.log("USB: xHCI ${controller.bus}:${rs.hex_upper((controller.device).to_u64(), 2)}.${controller.function} disabled, reset did not complete\n")
+        return .None
+    }
+    host.scan_ports(true, progress)
+    .Some(host)
+}
+

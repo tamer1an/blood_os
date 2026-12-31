@@ -14,6 +14,10 @@ priv const ACCESS_LOGS: u32 = 4
 /// What actually stores the sectors.
 pub enum Medium {
     Memory(MemoryDisk)
+    Ata(os.drivers.ata.AtaDrive)
+    Ahci(os.drivers.ahci.AhciDrive)
+    Nvme(os.drivers.nvme.NvmeDrive)
+    Usb(os.drivers.usb.msc.UsbDrive)
 }
 
 /// A disk in RAM, for tests. `fail_after` counts writes down to a simulated power cut.
@@ -181,28 +185,49 @@ pub fn BlockDevice.write_sectors(this: BlockDevice, start_lba: u32, count: u32, 
 pub fn Medium.sectors(this: Medium) -> u32 {
     match this {
         .Memory(d) => (d.data.len() / SECTOR_SIZE).to_u32()
+        .Ata(d) => d.sectors()
+        .Ahci(d) => d.sectors()
+        .Nvme(d) => d.sectors()
+        .Usb(d) => d.sectors()
     }
 }
 
 pub fn Medium.is_removable(this: Medium) -> bool {
     match this {
-        .Memory(_) => false
+        .Usb(_) => true
+        _ => false
     }
 }
 
-pub fn Medium.is_online(this: Medium) -> bool {
+pub fn Medium.is_online(this: Medium) -> bool needs { hw.Hw } {
     match this {
-        .Memory(_) => true
+        .Usb(d) => d.is_online()
+        .Nvme(d) => !d.failed
+        _ => true
     }
 }
 
-pub fn Medium.sync(mut this: Medium) {
+pub fn Medium.sync(mut this: Medium) needs { hw.Hw } {
     this = match move this {
         .Memory(d) => .Memory(d)
+        // Every write to an ATA disk ends with a flush.
+        .Ata(d) => .Ata(d)
+        .Ahci(d) => {
+            d.sync()
+            .Ahci(d)
+        }
+        .Nvme(d) => {
+            d.sync()
+            .Nvme(d)
+        }
+        .Usb(d) => {
+            d.sync()
+            .Usb(d)
+        }
     }
 }
 
-priv fn Medium.read(mut this: Medium, lba: u32, _count: u32, mut buf_: [u8]) -> Result<(), os.fs.error.FsError> {
+priv fn Medium.read(mut this: Medium, lba: u32, count: u32, mut buf_: [u8]) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
     let result: Result<(), os.fs.error.FsError> = .Ok(())
     this = match move this {
         .Memory(d) => {
@@ -210,16 +235,48 @@ priv fn Medium.read(mut this: Medium, lba: u32, _count: u32, mut buf_: [u8]) -> 
             rs.copy(mut buf_, d.data[at..at + buf_.len()])
             .Memory(d)
         }
+        .Ata(d) => {
+            result = d.read_sectors(lba, count, mut buf_)
+            .Ata(d)
+        }
+        .Ahci(d) => {
+            result = d.read_sectors(lba, count, mut buf_)
+            .Ahci(d)
+        }
+        .Nvme(d) => {
+            result = d.read_sectors(lba, count, mut buf_)
+            .Nvme(d)
+        }
+        .Usb(d) => {
+            result = d.read_sectors(lba, count, mut buf_)
+            .Usb(d)
+        }
     }
     result
 }
 
-priv fn Medium.write(mut this: Medium, lba: u32, _count: u32, buf_: [u8]) -> Result<(), os.fs.error.FsError> {
+priv fn Medium.write(mut this: Medium, lba: u32, count: u32, buf_: [u8]) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
     let result: Result<(), os.fs.error.FsError> = .Ok(())
     this = match move this {
         .Memory(d) => {
             result = d.write(lba, buf_)
             .Memory(d)
+        }
+        .Ata(d) => {
+            result = d.write_sectors(lba, count, buf_)
+            .Ata(d)
+        }
+        .Ahci(d) => {
+            result = d.write_sectors(lba, count, buf_)
+            .Ahci(d)
+        }
+        .Nvme(d) => {
+            result = d.write_sectors(lba, count, buf_)
+            .Nvme(d)
+        }
+        .Usb(d) => {
+            result = d.write_sectors(lba, count, buf_)
+            .Usb(d)
         }
     }
     result
@@ -241,12 +298,26 @@ pub fn MemoryDisk.write(mut this: MemoryDisk, lba: u32, bytes: [u8]) -> Result<(
 }
 
 /// Every disk of the machine. `progress` runs between the slow steps.
-pub fn detect_devices(progress: () -> ()) -> Vec<BlockDevice> {
-    progress()
-    Vec.new()
+pub fn detect_devices(progress: () -> ()) -> Vec<BlockDevice> needs { hw.Hw } {
+    let devices: Vec<BlockDevice> = Vec.new()
+    for bus in ["ATA", "AHCI", "NVMe", "USB storage"] {
+        os.utils.bootlog.log("BLOCK: probing ${bus}\n")
+        progress()
+        let next = devices.len().to_u8()
+        let found = match bus {
+            "ATA" => os.drivers.ata.detect_drives()
+            "AHCI" => os.drivers.ahci.detect(next)
+            "NVMe" => os.drivers.nvme.detect(next)
+            _ => os.drivers.usb.msc.detect(next)
+        }
+        os.utils.bootlog.log("BLOCK: ${bus} -> ${found.len()} drive(s)\n")
+        devices.append_move(found)
+        progress()
+    }
+    devices
 }
 
 /// USB disks only, numbered from `base`.
-pub fn detect_removable(_base: u8) -> Vec<BlockDevice> {
-    Vec.new()
+pub fn detect_removable(base: u8) -> Vec<BlockDevice> needs { hw.Hw } {
+    os.drivers.usb.msc.detect(base)
 }

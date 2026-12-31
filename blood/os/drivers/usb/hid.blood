@@ -1,0 +1,755 @@
+namespace os.drivers.usb.hid
+
+priv const HID_CLASS: u8 = 0x03
+
+priv const HID_SUBCLASS_BOOT: u8 = 0x01
+
+priv const HID_PROTOCOL_KEYBOARD: u8 = 0x01
+
+priv const HID_PROTOCOL_MOUSE: u8 = 0x02
+
+priv const HID_PROTOCOL_BOOT: u16 = 0
+
+priv const HID_PROTOCOL_REPORT: u16 = 1
+
+priv const KEYBOARD_REPORT_BYTES: u64 = 8
+
+priv const MOUSE_REPORT_BYTES: u64 = 3
+
+priv const MOUSE_LOG_REPORTS: u8 = 3
+
+priv const REPORT_BUFFER_BYTES: u64 = 32
+
+priv const KEY_SLOTS: u64 = 6
+
+priv const QUEUE_LIMIT: u64 = 32
+
+priv const KEY_REPEAT_DELAY_MS: u64 = 500
+
+priv const KEY_REPEAT_PERIOD_MS: u64 = 40
+
+priv const KEYBOARD_IDLE_UNITS: u16 = 8
+
+priv const MODIFIER_CTRL_LEFT: u8 = 0x01
+
+priv const MODIFIER_CTRL_RIGHT: u8 = 0x10
+
+priv const MODIFIER_SHIFT: u8 = 0x02u8 | 0x20
+
+priv const MODIFIER_ALT: u8 = 0x04u8 | 0x40
+
+priv const USAGE_C: u8 = 0x06
+
+priv const USAGE_S: u8 = 0x16
+
+priv const USAGE_V: u8 = 0x19
+
+priv const USAGE_TAB: u8 = 0x2B
+
+priv const USAGE_CAPS_LOCK: u8 = 0x39
+
+priv const USAGE_SCROLL_LOCK: u8 = 0x47
+
+priv const USAGE_NUM_LOCK: u8 = 0x53
+
+priv const LED_REPORT_BYTES: u64 = 1
+
+priv const MAX_LED_FAILURES: u8 = 3
+
+pub struct Keyboard {
+    pub key: os.drivers.usb.device.DeviceKey
+    pub host: u64
+    pub target: os.drivers.usb.device.UsbTarget
+    pub interface: u8
+    pub address: u8
+    pub vendor_id: u16
+    pub product_id: u16
+    pub pipe: u8
+    pub toggle: bool
+    pub modifiers: u8
+    pub keys: [u8; 6]
+    pub queue: Vec<os.drivers.keys.Key>
+    pub repeat_usage: u8
+    pub repeat_since: u64
+    pub repeat_last: u64
+    pub sent_leds: Option<u8>
+    pub led_target: Option<u8>
+    pub led_failures: u8
+    pub started: bool
+    pub errored: bool
+    pub logged: u8
+}
+
+pub struct Mouse {
+    pub key: os.drivers.usb.device.DeviceKey
+    pub host: u64
+    pub address: u8
+    pub vendor_id: u16
+    pub product_id: u16
+    pub pipe: u8
+    pub toggle: bool
+    pub buttons: u8
+    pub started: bool
+    pub errored: bool
+    pub reports: Option<os.drivers.hid_core.ReportSet>
+    pub state: os.drivers.hid_core.PointerState
+    pub logged: u8
+}
+
+pub const KEYBOARDS: hw.Lock<Vec<Keyboard>> = hw.Lock<Vec<Keyboard>> { slot: 36, key: std.hot.box_key<Vec<Keyboard>>() }
+
+pub const MICE: hw.Lock<Vec<Mouse>> = hw.Lock<Vec<Mouse>> { slot: 37, key: std.hot.box_key<Vec<Mouse>>() }
+
+pub fn attached() -> bool needs { hw.Hw } {
+    !KEYBOARDS.with({ mut g => g.is_empty() })
+}
+
+pub fn shift_held() -> bool needs { hw.Hw } {
+    KEYBOARDS.with({ mut g => rs.any(g, { keyboard => keyboard.modifiers & MODIFIER_SHIFT != 0 }) })
+}
+
+pub const KEY_REPORTS: hw.AtomicU64 = hw.AtomicU64 { slot: 38 }
+
+pub const MOUSE_REPORTS: hw.AtomicU64 = hw.AtomicU64 { slot: 39 }
+
+pub fn counts() -> (u64, u64) needs { hw.Hw } {
+    (KEYBOARDS.with({ mut g => g.len() }), MICE.with({ mut g => g.len() }))
+}
+
+pub fn reports() -> (u64, u64) needs { hw.Hw } {
+    (KEY_REPORTS.load(), MOUSE_REPORTS.load())
+}
+
+priv fn knows(key: os.drivers.usb.device.DeviceKey) -> bool needs { hw.Hw } {
+    KEYBOARDS.with({ mut g => rs.any(g, { keyboard => keyboard.key == key }) }) || MICE.with({ mut g => rs.any(g, { mouse => mouse.key == key }) })
+}
+
+pub fn detach(mut hosts: [os.drivers.usb.host.UsbHost], keys: [os.drivers.usb.device.DeviceKey]) needs { hw.Hw } {
+    if keys.is_empty() {
+        return
+    }
+    let removed: Vec<(u64, u8)> = Vec.new()
+    KEYBOARDS.with({ mut g => g.retain({ keyboard =>
+        let gone = rs.has(keys, keyboard.key)
+        if gone {
+            removed.push((keyboard.host, keyboard.pipe))
+            os.utils.bootlog.log("USB: HID keyboard addr ${keyboard.address} (vid 0x${rs.hex((keyboard.vendor_id).to_u64(), 4)} pid 0x${rs.hex((keyboard.product_id).to_u64(), 4)}): detached\n")
+        }
+        !gone
+    }) })
+    MICE.with({ mut g => g.retain({ mouse =>
+        let gone = rs.has(keys, mouse.key)
+        if gone {
+            removed.push((mouse.host, mouse.pipe))
+            os.utils.bootlog.log("USB: HID mouse addr ${mouse.address} (vid 0x${rs.hex((mouse.vendor_id).to_u64(), 4)} pid 0x${rs.hex((mouse.product_id).to_u64(), 4)}): detached\n")
+        }
+        !gone
+    }) })
+    for (host_index, pipe) in removed {
+        if host_index < hosts.len() {
+            hosts[host_index].close_pipe(pipe)
+        }
+    }
+}
+
+pub fn sync(mut hosts: [os.drivers.usb.host.UsbHost]) -> bool needs { hw.Hw } {
+    let missing: Vec<os.drivers.usb.device.DeviceKey> = Vec.new()
+    {
+        let (keyboards_lease, keyboards) = KEYBOARDS.lock()
+        defer KEYBOARDS.unlock(move keyboards_lease, move keyboards)
+        for keyboard in keyboards {
+            if !present(hosts, keyboard.host, keyboard.key) {
+                missing.push(keyboard.key)
+            }
+        }
+        let (mice_lease, mice) = MICE.lock()
+        defer MICE.unlock(move mice_lease, move mice)
+        for mouse in mice {
+            if !present(hosts, mouse.host, mouse.key) {
+                missing.push(mouse.key)
+            }
+        }
+    }
+    let removed = !missing.is_empty()
+    detach(mut hosts, missing)
+    removed
+}
+
+priv fn present(hosts: [os.drivers.usb.host.UsbHost], host_index: u64, key: os.drivers.usb.device.DeviceKey) -> bool needs { hw.Hw } {
+    rs.at(hosts, host_index).map_or(false, { move host =>
+        let location = host.location()
+        let v1 = host.devices()
+        rs.any(v1, { device => os.drivers.usb.device.DeviceKey.new(location, device) == key })
+    })
+}
+
+pub fn probe(mut hosts: [os.drivers.usb.host.UsbHost], budget: os.drivers.usb.Budget, progress: () -> ()) needs { hw.Hw } {
+    for host_index in 0..hosts.len() {
+        let devices: Vec<os.drivers.usb.device.UsbDevice> = hosts[host_index].devices().clone()
+        for device in devices {
+            if budget.expired() {
+                os.utils.bootlog.log("USB: HID probe budget exhausted\n")
+                return
+            }
+            attach(mut hosts, host_index, device)
+            progress()
+        }
+    }
+}
+
+pub fn poll(mut hosts: [os.drivers.usb.host.UsbHost]) -> Option<os.drivers.keys.Key> needs { hw.Hw } {
+    let (keyboards_lease, keyboards) = KEYBOARDS.lock()
+    defer KEYBOARDS.unlock(move keyboards_lease, move keyboards)
+    for keyboard in mut keyboards {
+        if keyboard.host >= hosts.len() {
+            continue
+        }
+        keyboard.service_(mut hosts[keyboard.host])
+    }
+    for keyboard in mut keyboards {
+        if rs.pop_front(mut keyboard.queue) is .Some(key) {
+            return .Some(key)
+        }
+    }
+    .None
+}
+
+pub fn poll_mouse(mut hosts: [os.drivers.usb.host.UsbHost], screen_w: i32, screen_h: i32) -> os.drivers.input.MouseBatch needs { hw.Hw } {
+    let batch = os.drivers.input.MouseBatch.new()
+    let (mice_lease, mice) = MICE.lock()
+    defer MICE.unlock(move mice_lease, move mice)
+    for mouse in mut mice {
+        if mouse.host >= hosts.len() {
+            continue
+        }
+        mouse.service_(mut hosts[mouse.host], mut batch, screen_w, screen_h)
+    }
+    batch
+}
+
+priv fn attach(
+    mut hosts: [os.drivers.usb.host.UsbHost],
+    host_index: u64,
+    device: os.drivers.usb.device.UsbDevice,
+) needs { hw.Hw } {
+    let key = os.drivers.usb.device.DeviceKey.new(hosts[host_index].location(), device)
+    if knows(key) {
+        return
+    }
+    let target = os.drivers.usb.device.UsbTarget.of(device)
+    let raw: Vec<u8> = match os.drivers.usb.descriptor.read_config(mut hosts[host_index], target) {
+        .Ok(raw) => raw
+        .Err(error) => {
+            os.utils.bootlog.log("USB: HID at addr ${device.address}: configuration descriptor unavailable (${error})\n")
+            return
+        }
+    }
+    let interfaces = os.drivers.usb.descriptor.parse_interfaces(raw)
+    let descriptor_count = interfaces.len()
+    let interface_count = count_interfaces(interfaces)
+    let keyboard: Option<os.drivers.usb.descriptor.InterfaceDescriptor> = .None
+    let mouse: Option<os.drivers.usb.descriptor.InterfaceDescriptor> = .None
+    let hid_interfaces: i32 = 0
+    for interface in interfaces {
+        if interface.class != HID_CLASS {
+            continue
+        }
+        hid_interfaces += 1
+        let role = hid_role(interface)
+        let take: bool = false
+        let outcome: str = match role {
+            HidRole.Keyboard if keyboard.is_none() => {
+                if rs.any(interface.endpoints, keyboard_endpoint) {
+                    take = true
+                    "taken"
+                } else {
+                    "skipped: no interrupt IN endpoint"
+                }
+            }
+            HidRole.Keyboard => "skipped: keyboard already taken"
+            HidRole.Mouse if mouse.is_none() => {
+                if rs.any(interface.endpoints, mouse_endpoint) {
+                    take = true
+                    "taken"
+                } else {
+                    "skipped: no interrupt IN endpoint"
+                }
+            }
+            HidRole.Mouse => "skipped: mouse already taken"
+            HidRole.Boot => "skipped: boot protocol not supported"
+            HidRole.NonBoot => "skipped: not supported"
+        }
+        os.utils.bootlog.log("USB: HID at addr ${device.address}: iface ${interface.number} 0x${rs.hex((interface.class).to_u64(), 2)}/0x${rs.hex((interface.subclass).to_u64(), 2)}/0x${rs.hex((interface.protocol).to_u64(), 2)} ${role_label(role)}, ${outcome}\n")
+        if take {
+            match role {
+                HidRole.Keyboard => { keyboard = .Some(interface.clone()) }
+                HidRole.Mouse => { mouse = .Some(interface.clone()) }
+                _ => {}
+            }
+        }
+    }
+    if hid_interfaces == 0 {
+        os.utils.bootlog.log("USB: HID at addr ${device.address}: ${interface_count} interface(s), ${descriptor_count} descriptor(s), none of class 0x${rs.hex((HID_CLASS).to_u64(), 2)}\n")
+    }
+    if keyboard is .Some(interface) {
+        attach_keyboard(mut hosts[host_index], key, host_index, target, device.address, device.vendor_id, device.product_id, move interface)
+    }
+    if mouse is .Some(interface) {
+        attach_mouse(mut hosts[host_index], key, host_index, target, device.address, device.vendor_id, device.product_id, move interface)
+    }
+}
+
+priv fn attach_keyboard(
+    mut host: os.drivers.usb.host.UsbHost,
+    key: os.drivers.usb.device.DeviceKey,
+    host_index: u64,
+    target: os.drivers.usb.device.UsbTarget,
+    address: u8,
+    vendor_id: u16,
+    product_id: u16,
+    move interface: os.drivers.usb.descriptor.InterfaceDescriptor,
+) needs { hw.Hw } {
+    let .Some(endpoint) = rs.find(interface.endpoints, { endpoint => keyboard_endpoint(endpoint) }) else {
+        return
+    }
+    let setup = os.drivers.usb.protocol.SetupPacket.class_out_interface(os.drivers.usb.protocol.REQUEST_SET_PROTOCOL, HID_PROTOCOL_BOOT, interface.number.to_u16())
+    if host.control_write(target, setup) is .Err(error) {
+        os.utils.bootlog.log("USB: HID keyboard at addr ${address} (vid 0x${rs.hex((vendor_id).to_u64(), 4)} pid 0x${rs.hex((product_id).to_u64(), 4)}): boot protocol failed: ${error}\n")
+        return
+    }
+    let idle = host.control_write(target, os.drivers.usb.protocol.SetupPacket.class_out_interface(os.drivers.usb.protocol.REQUEST_SET_IDLE, KEYBOARD_IDLE_UNITS << 8, interface.number.to_u16()))
+    let idle_now: [u8; 1] = [0u8; 1]
+    let idle_read = host.control_read(target, os.drivers.usb.protocol.SetupPacket.class_in_interface(os.drivers.usb.protocol.REQUEST_GET_IDLE, 0, interface.number.to_u16(), 1), mut idle_now)
+    let t1 = if idle_read.is_ok() {
+        "${idle_now[0]}"
+    } else {
+        "failed".clone()
+    }
+    os.utils.bootlog.log("USB: HID keyboard at addr ${address} (vid 0x${rs.hex((vendor_id).to_u64(), 4)} pid 0x${rs.hex((product_id).to_u64(), 4)}): SET_PROTOCOL=ok, SET_IDLE=${setup_result(idle)} (${KEYBOARD_IDLE_UNITS.to_u32() * 4} ms), GET_IDLE=${t1}\n")
+    let .Some(pipe) = host.open_interrupt(target, endpoint.address, endpoint.max_packet, endpoint.interval) else {
+        os.utils.bootlog.log("USB: HID keyboard at addr ${address} (vid 0x${rs.hex((vendor_id).to_u64(), 4)} pid 0x${rs.hex((product_id).to_u64(), 4)}): no free interrupt pipe\n")
+        return
+    }
+    os.utils.bootlog.log("USB: HID keyboard at addr ${address} (vid 0x${rs.hex((vendor_id).to_u64(), 4)} pid 0x${rs.hex((product_id).to_u64(), 4)}): endpoint 0x${rs.hex((endpoint.address).to_u64(), 2)}, ${KEYBOARD_REPORT_BYTES} byte report, max packet ${endpoint.max_packet}, ${endpoint.interval} ms interval\n")
+    let keyboard = Keyboard {
+        key,
+        host: host_index,
+        target,
+        interface: interface.number,
+        address,
+        vendor_id,
+        product_id,
+        pipe,
+        toggle: false,
+        modifiers: 0,
+        keys: [0; 6],
+        queue: Vec.new(),
+        repeat_usage: 0,
+        repeat_since: 0,
+        repeat_last: 0,
+        sent_leds: .None,
+        led_target: .None,
+        led_failures: 0,
+        started: false,
+        errored: false,
+        logged: 0,
+    }
+    keyboard.sync_leds(mut host)
+    hw.push(KEYBOARDS, keyboard)
+}
+
+priv fn attach_mouse(
+    mut host: os.drivers.usb.host.UsbHost,
+    key: os.drivers.usb.device.DeviceKey,
+    host_index: u64,
+    target: os.drivers.usb.device.UsbTarget,
+    address: u8,
+    vendor_id: u16,
+    product_id: u16,
+    move interface: os.drivers.usb.descriptor.InterfaceDescriptor,
+) needs { hw.Hw } {
+    let .Some(endpoint) = rs.find(interface.endpoints, { endpoint => mouse_endpoint(endpoint) }) else {
+        return
+    }
+    let reports = read_mouse_descriptor(mut host, target, interface)
+    let report_bytes: u64 = reports.map({ move set => set.max_input_bytes() }).unwrap_or(MOUSE_REPORT_BYTES)
+    let protocol_value: u16 = if reports.is_some() {
+        HID_PROTOCOL_REPORT
+    } else {
+        HID_PROTOCOL_BOOT
+    }
+    let protocol = host.control_write(target, os.drivers.usb.protocol.SetupPacket.class_out_interface(os.drivers.usb.protocol.REQUEST_SET_PROTOCOL, protocol_value, interface.number.to_u16()))
+    let idle = host.control_write(target, os.drivers.usb.protocol.SetupPacket.class_out_interface(os.drivers.usb.protocol.REQUEST_SET_IDLE, 0, interface.number.to_u16()))
+    if reports is .Some(set) {
+        let v1 = set.layouts()
+        let wheel = rs.any(v1, { layout => layout.wheel.is_some() })
+        os.utils.bootlog.log("USB: HID mouse at addr ${address} (vid 0x${rs.hex((vendor_id).to_u64(), 4)} pid 0x${rs.hex((product_id).to_u64(), 4)}): report descriptor ok, ${set.layouts().len()} report(s), ${report_bytes} byte report, wheel ${wheel}, SET_PROTOCOL(report)=${setup_result(protocol)}, SET_IDLE=${setup_result(idle)}\n")
+    } else {
+        os.utils.bootlog.log("USB: HID mouse at addr ${address} (vid 0x${rs.hex((vendor_id).to_u64(), 4)} pid 0x${rs.hex((product_id).to_u64(), 4)}): SET_PROTOCOL=${setup_result(protocol)}, SET_IDLE=${setup_result(idle)}\n")
+    }
+    let .Some(pipe) = host.open_interrupt(target, endpoint.address, endpoint.max_packet, endpoint.interval) else {
+        os.utils.bootlog.log("USB: HID mouse at addr ${address} (vid 0x${rs.hex((vendor_id).to_u64(), 4)} pid 0x${rs.hex((product_id).to_u64(), 4)}): no free interrupt pipe\n")
+        return
+    }
+    os.utils.bootlog.log("USB: HID mouse at addr ${address} (vid 0x${rs.hex((vendor_id).to_u64(), 4)} pid 0x${rs.hex((product_id).to_u64(), 4)}): endpoint 0x${rs.hex((endpoint.address).to_u64(), 2)}, ${report_bytes} byte report, max packet ${endpoint.max_packet}, ${endpoint.interval} ms interval\n")
+    MICE.with({ mut g => g.push(Mouse {
+        key,
+        host: host_index,
+        address,
+        vendor_id,
+        product_id,
+        pipe,
+        toggle: false,
+        buttons: 0,
+        started: false,
+        errored: false,
+        reports,
+        state: os.drivers.hid_core.PointerState.new(),
+        logged: 0,
+    }) })
+}
+
+priv fn read_mouse_descriptor(
+    mut host: os.drivers.usb.host.UsbHost,
+    target: os.drivers.usb.device.UsbTarget,
+    interface: os.drivers.usb.descriptor.InterfaceDescriptor,
+) -> Option<os.drivers.hid_core.ReportSet> needs { hw.Hw } {
+    let requested = interface.report_descriptor_len.to_u64()
+    if requested == 0 || requested > os.drivers.hid_core.MAX_REPORT_DESCRIPTOR {
+        os.utils.bootlog.log("USB: HID mouse at addr ${target.address}: report descriptor length ${requested} unavailable\n")
+        return .None
+    }
+    let length = std.num.min(requested, host.max_transfer())
+    if length == 0 {
+        return .None
+    }
+    let raw: Vec<u8> = Vec.filled(length, 0u8)
+    if host.control_read(target, os.drivers.usb.protocol.SetupPacket.get_descriptor(os.drivers.usb.protocol.DESCRIPTOR_HID_REPORT, interface.number, length.to_u16()), mut raw) is .Err(error) {
+        os.utils.bootlog.log("USB: HID mouse at addr ${target.address}: report descriptor read failed (${error})\n")
+        return .None
+    }
+    let reports = os.drivers.hid_core.parse(raw)
+    if !reports.has_pointer() {
+        os.utils.bootlog.log("USB: HID mouse at addr ${target.address}: report descriptor has no pointer\n")
+        return .None
+    }
+    if reports.max_input_bytes() > REPORT_BUFFER_BYTES {
+        os.utils.bootlog.log("USB: HID mouse at addr ${target.address}: report ${reports.max_input_bytes()} bytes exceeds ${REPORT_BUFFER_BYTES} byte buffer\n")
+        return .None
+    }
+    .Some(reports)
+}
+
+priv fn setup_result(result: Result<(), os.drivers.usb.error.UsbError>) -> str {
+    if result.is_ok() {
+        "ok"
+    } else {
+        "failed"
+    }
+}
+
+priv fn keyboard_endpoint(endpoint: os.drivers.usb.descriptor.EndpointDescriptor) -> bool {
+    endpoint.address & os.drivers.usb.protocol.ENDPOINT_DIR_IN != 0 && endpoint.transfer_type == os.drivers.usb.protocol.ENDPOINT_TRANSFER_INTERRUPT && endpoint.max_packet >= KEYBOARD_REPORT_BYTES.to_u16()
+}
+
+priv fn mouse_endpoint(endpoint: os.drivers.usb.descriptor.EndpointDescriptor) -> bool {
+    endpoint.address & os.drivers.usb.protocol.ENDPOINT_DIR_IN != 0 && endpoint.transfer_type == os.drivers.usb.protocol.ENDPOINT_TRANSFER_INTERRUPT && endpoint.max_packet >= MOUSE_REPORT_BYTES.to_u16()
+}
+
+@derive(Copy, Eq)
+pub enum HidRole {
+    Keyboard
+    Mouse
+    Boot
+    NonBoot
+}
+
+priv fn hid_role(interface: os.drivers.usb.descriptor.InterfaceDescriptor) -> HidRole {
+    if interface.subclass != HID_SUBCLASS_BOOT {
+        return HidRole.NonBoot
+    }
+    match interface.protocol {
+        HID_PROTOCOL_KEYBOARD => HidRole.Keyboard
+        HID_PROTOCOL_MOUSE => HidRole.Mouse
+        _ => HidRole.Boot
+    }
+}
+
+priv fn role_label(role: HidRole) -> str {
+    match role {
+        HidRole.Keyboard => "boot keyboard"
+        HidRole.Mouse => "boot mouse"
+        HidRole.Boot => "boot, unknown protocol"
+        HidRole.NonBoot => "non-boot HID"
+    }
+}
+
+priv fn count_interfaces(interfaces: [os.drivers.usb.descriptor.InterfaceDescriptor]) -> u64 {
+    let count: u64 = 0
+    let previous: Option<u8> = .None
+    for interface in interfaces {
+        if previous != .Some(interface.number) {
+            count += 1
+            previous = .Some(interface.number)
+        }
+    }
+    count
+}
+
+pub fn Keyboard.service_(mut this: Keyboard, mut host: os.drivers.usb.host.UsbHost) needs { hw.Hw } {
+    let buffer: [u8; 32] = [0u8; 32]
+    let reports: [[u8; 8]; 16] = [[0u8; 8]; 16]
+    let count: u64 = 0
+    let pipe = this.pipe
+    let result = host.interrupt_drain(pipe, mut this.toggle, mut buffer, { report =>
+        if report.len() < KEYBOARD_REPORT_BYTES {
+            return
+        }
+        if count < os.drivers.usb.host.INTERRUPT_DRAIN_LIMIT {
+            rs.copy(mut reports[count], report[..KEYBOARD_REPORT_BYTES])
+            count += 1
+        }
+    })
+    if result is .Err(error) {
+        if !this.errored {
+            this.errored = true
+            os.utils.bootlog.log("USB: HID keyboard addr ${this.address} (vid 0x${rs.hex((this.vendor_id).to_u64(), 4)} pid 0x${rs.hex((this.product_id).to_u64(), 4)}): drain error ${error}\n")
+        }
+    } else {
+        this.errored = false
+    }
+    let _ = KEY_REPORTS.fetch_add(count)
+    for i1 in 0..std.num.min(reports.len(), count) {
+        let report = reports[i1]
+        this.apply(report)
+    }
+    this.repeat()
+    this.sync_leds(mut host)
+}
+
+pub fn Keyboard.sync_leds(mut this: Keyboard, mut host: os.drivers.usb.host.UsbHost) needs { hw.Hw } {
+    let want = os.drivers.led_state.usb_byte()
+    if this.sent_leds == .Some(want) {
+        return
+    }
+    if this.led_target != .Some(want) {
+        this.led_target = .Some(want)
+        this.led_failures = 0
+    }
+    if this.led_failures >= MAX_LED_FAILURES {
+        return
+    }
+    let setup = os.drivers.usb.protocol.SetupPacket.set_report(this.interface.to_u16(), LED_REPORT_BYTES.to_u16())
+    match host.control_write_data(this.target, setup, [want]) {
+        .Ok(()) => {
+            this.sent_leds = .Some(want)
+            this.led_failures = 0
+            os.utils.bootlog.log("USB: HID keyboard addr ${this.address} (vid 0x${rs.hex((this.vendor_id).to_u64(), 4)} pid 0x${rs.hex((this.product_id).to_u64(), 4)}): LEDs 0x${rs.hex((want).to_u64(), 2)}\n")
+        }
+        .Err(error) => {
+            this.led_failures += 1
+            if this.led_failures == MAX_LED_FAILURES {
+                os.utils.bootlog.log("USB: HID keyboard addr ${this.address} (vid 0x${rs.hex((this.vendor_id).to_u64(), 4)} pid 0x${rs.hex((this.product_id).to_u64(), 4)}): LEDs 0x${rs.hex((want).to_u64(), 2)} not accepted: ${error}\n")
+            }
+        }
+    }
+}
+
+pub fn Keyboard.apply(mut this: Keyboard, report: [u8; 8]) needs { hw.Hw } {
+    let now = os.utils.timer.uptime_ms()
+    if this.logged < 6 {
+        this.logged += 1
+        os.utils.bootlog.log("USB: HID report addr ${this.address} (vid 0x${rs.hex((this.vendor_id).to_u64(), 4)}): ${rs.hex((report[0]).to_u64(), 2)} ${rs.hex((report[1]).to_u64(), 2)} ${rs.hex((report[2]).to_u64(), 2)} ${rs.hex((report[3]).to_u64(), 2)} ${rs.hex((report[4]).to_u64(), 2)} ${rs.hex((report[5]).to_u64(), 2)} ${rs.hex((report[6]).to_u64(), 2)} ${rs.hex((report[7]).to_u64(), 2)}\n")
+    }
+    let previous = this.modifiers
+    this.modifiers = report[0]
+    let alt_shift = report[0] & MODIFIER_ALT != 0 && report[0] & MODIFIER_SHIFT != 0
+    let alt_shift_before = previous & MODIFIER_ALT != 0 && previous & MODIFIER_SHIFT != 0
+    if alt_shift && !alt_shift_before {
+        let _ = os.drivers.keymap.cycle_layout()
+        this.push(os.drivers.keys.Key.Layout)
+    }
+    let ctrl = report[0] & (MODIFIER_CTRL_LEFT | MODIFIER_CTRL_RIGHT) != 0
+    let alt = report[0] & MODIFIER_ALT != 0
+    let current: [u8; 6] = [0u8; 6]
+    rs.copy(mut current, report[2..KEYBOARD_REPORT_BYTES])
+    if !this.started {
+        os.utils.bootlog.log("USB: HID keyboard addr ${this.address} (vid 0x${rs.hex((this.vendor_id).to_u64(), 4)} pid 0x${rs.hex((this.product_id).to_u64(), 4)}): first report received\n")
+    }
+    for usage in current {
+        if usage == 0 || rs.has(this.keys, usage) {
+            continue
+        }
+        let key: Option<os.drivers.keys.Key> = if ctrl {
+            match usage {
+                USAGE_C => .Some(os.drivers.keys.Key.Copy)
+                USAGE_S => .Some(os.drivers.keys.Key.Save)
+                USAGE_V => .Some(os.drivers.keys.Key.Paste)
+                0x52 => .Some(os.drivers.keys.Key.PageUp)
+                0x51 => .Some(os.drivers.keys.Key.PageDown)
+                _ => .None
+            }
+        } else if alt && usage == USAGE_TAB {
+            .None
+        } else {
+            match usage {
+                USAGE_CAPS_LOCK => {
+                    os.drivers.led_state.toggle_caps()
+                    .None
+                }
+                USAGE_NUM_LOCK => {
+                    os.drivers.led_state.toggle_num()
+                    .None
+                }
+                USAGE_SCROLL_LOCK => {
+                    os.drivers.led_state.toggle_scroll()
+                    .None
+                }
+                _ => key_for_usage(usage, this.modifiers & MODIFIER_SHIFT != 0, os.drivers.led_state.caps())
+            }
+        }
+        if key is .Some(key) {
+            this.push(key)
+            this.repeat_usage = usage
+            this.repeat_since = now
+            this.repeat_last = now
+        }
+    }
+    if this.repeat_usage != 0 && !rs.has(current, this.repeat_usage) {
+        this.repeat_usage = 0
+    }
+    this.started = true
+    this.keys = current
+}
+
+pub fn Keyboard.repeat(mut this: Keyboard) needs { hw.Hw } {
+    let usage = this.repeat_usage
+    if usage == 0 || !rs.has(this.keys, usage) {
+        return
+    }
+    let now = os.utils.timer.uptime_ms()
+    if now.saturating_sub(this.repeat_since) < KEY_REPEAT_DELAY_MS || now.saturating_sub(this.repeat_last) < KEY_REPEAT_PERIOD_MS {
+        return
+    }
+    this.repeat_last = now
+    if key_for_usage(usage, this.modifiers & MODIFIER_SHIFT != 0, os.drivers.led_state.caps()) is .Some(key) {
+        this.push(key)
+    }
+}
+
+pub fn Keyboard.push(mut this: Keyboard, key: os.drivers.keys.Key) {
+    if this.queue.len() < QUEUE_LIMIT {
+        this.queue.push(key)
+    }
+}
+
+
+pub fn Mouse.service_(
+    mut this: Mouse,
+    mut host: os.drivers.usb.host.UsbHost,
+    mut batch: os.drivers.input.MouseBatch,
+    screen_w: i32,
+    screen_h: i32,
+) needs { hw.Hw } {
+    let pipe = this.pipe
+    let address = this.address
+    let vendor_id = this.vendor_id
+    let product_id = this.product_id
+    let started = this.started
+    let before = batch.reports
+    let buffer: [u8; 32] = [0u8; 32]
+    let reports = this.reports.clone()
+    let state = this.state
+    let logged = this.logged
+    let buttons = this.buttons
+    let toggle = this.toggle
+    let result = host.interrupt_drain(pipe, mut toggle, mut buffer, { report =>
+        if reports is .Some(set) {
+            let delta = set.decode(report, screen_w, screen_h, mut state)
+            batch.buttons |= delta.buttons
+            buttons = state.buttons()
+            batch.push_motion(delta.dx, delta.dy, delta.wheel)
+        } else if report.len() >= MOUSE_REPORT_BYTES {
+            batch.push_boot_report(report)
+            buttons = report[0] & os.drivers.input.BUTTON_MASK
+        }
+        if logged < MOUSE_LOG_REPORTS && (reports.is_some() || report.len() >= MOUSE_REPORT_BYTES) {
+            logged += 1
+            let count = std.num.min(report.len(), 8)
+            let bytes: str = rs.empty_str()
+            for index in 0..count {
+                if index > 0 {
+                    bytes.push_scalar(' ')
+                }
+                bytes.push(rs.hex((report[index]).to_u64(), 2))
+            }
+            os.utils.bootlog.log("USB: HID mouse report addr ${address} (${report.len()} byte(s)): ${bytes}\n")
+        }
+    })
+    this.state = state
+    this.logged = logged
+    this.buttons = buttons
+    this.toggle = toggle
+    if result is .Err(error) {
+        if !this.errored {
+            this.errored = true
+            os.utils.bootlog.log("USB: HID mouse addr ${address} (vid 0x${rs.hex((vendor_id).to_u64(), 4)} pid 0x${rs.hex((product_id).to_u64(), 4)}): drain error ${error}\n")
+        }
+    } else {
+        this.errored = false
+    }
+    let _ = MOUSE_REPORTS.fetch_add((batch.reports - before).to_u64())
+    batch.buttons |= this.buttons
+    if !started && batch.reports > before {
+        os.utils.bootlog.log("USB: HID mouse addr ${address} (vid 0x${rs.hex((vendor_id).to_u64(), 4)} pid 0x${rs.hex((product_id).to_u64(), 4)}): first report received\n")
+        this.started = true
+    }
+}
+
+
+priv fn numpad_usage(usage: u8) -> Option<os.drivers.keys.Numpad> {
+    .Some(match usage {
+        0x54 => os.drivers.keys.Numpad.Slash
+        0x55 => os.drivers.keys.Numpad.Star
+        0x56 => os.drivers.keys.Numpad.Minus
+        0x57 => os.drivers.keys.Numpad.Plus
+        0x58 => os.drivers.keys.Numpad.Enter
+        0x59 => os.drivers.keys.Numpad.Num1
+        0x5A => os.drivers.keys.Numpad.Num2
+        0x5B => os.drivers.keys.Numpad.Num3
+        0x5C => os.drivers.keys.Numpad.Num4
+        0x5D => os.drivers.keys.Numpad.Num5
+        0x5E => os.drivers.keys.Numpad.Num6
+        0x5F => os.drivers.keys.Numpad.Num7
+        0x60 => os.drivers.keys.Numpad.Num8
+        0x61 => os.drivers.keys.Numpad.Num9
+        0x62 => os.drivers.keys.Numpad.Num0
+        0x63 => os.drivers.keys.Numpad.Dot
+        _ => return .None
+    })
+}
+
+priv fn key_for_usage(usage: u8, shift: bool, caps: bool) -> Option<os.drivers.keys.Key> needs { hw.Hw } {
+    .Some(match usage {
+        0x28 => os.drivers.keys.Key.Enter
+        0x29 => os.drivers.keys.Key.Escape
+        0x2A => os.drivers.keys.Key.Backspace
+        0x2B => os.drivers.keys.Key.Tab
+        v if v >= 0x54 && v <= 0x63 => return os.drivers.keys.numpad_key(numpad_usage(usage)?, os.drivers.led_state.num())
+        0x4F => os.drivers.keys.Key.Right
+        0x50 => os.drivers.keys.Key.Left
+        0x51 => os.drivers.keys.Key.Down
+        0x52 => os.drivers.keys.Key.Up
+        0x4A => os.drivers.keys.Key.Home
+        0x4D => os.drivers.keys.Key.End
+        0x4B => os.drivers.keys.Key.PageUp
+        0x4E => os.drivers.keys.Key.PageDown
+        0x4C => os.drivers.keys.Key.Delete
+        0x44 => os.drivers.keys.Key.F11
+        other => {
+            let physical = os.drivers.keymap.hid_physical(other)?
+            os.drivers.keys.Key.Char(os.drivers.keymap.char_for(os.drivers.keymap.layout(), physical, shift, caps))
+        }
+    })
+}
+

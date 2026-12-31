@@ -1,0 +1,80 @@
+/// The interrupt descriptor table. Every gate points at a stub in `blood/rt/entry.S`; only vectors
+/// somebody handles are present, so a stray one ends in a visible fault.
+namespace os.interrupts.idt
+
+priv const BYTES: u64 = 4096
+
+priv const GATE_KERNEL: u64 = 0x8E
+
+/// Callable with `int` from user programs.
+priv const GATE_USER: u64 = 0xEE
+
+priv const STUB_BYTES: u64 = 16
+
+pub const SYSCALL_VECTOR: u64 = 0x80
+
+pub const TABLE: hw.AtomicU64 = hw.AtomicU64 { slot: 3042 }
+
+priv fn gate(target: u64, ist: u8, kind: u64) -> (u64, u64) {
+    let low = target & 0xFFFF | os.interrupts.gdt.KERNEL_CODE.to_u64() << 16 | ist.to_u64() << 32 | kind << 40 | (target >> 16 & 0xFFFF) << 48
+    (low, target >> 32)
+}
+
+priv fn set(table: u64, vector: u64, ist: u8, kind: u64) needs { hw.Hw } {
+    let (low, high) = gate(hw.Hw.symbol(hw.SYM_VECTOR_STUBS) + vector * STUB_BYTES, ist, kind)
+    hw.Hw.w64(table + vector * 16 + 8, high)
+    hw.Hw.w64(table + vector * 16, low)
+}
+
+pub fn init() -> bool needs { hw.Hw } {
+    let .Some(table) = os.memory.allocate_zeroed_frame() else {
+        return false
+    }
+    for vector in 0..32 {
+        let ist: u8 = match vector {
+            2 => os.interrupts.gdt.IST_NMI
+            8 => os.interrupts.gdt.IST_DOUBLE_FAULT
+            18 => os.interrupts.gdt.IST_MACHINE_CHECK
+            _ => 0
+        }
+        if os.interrupts.exceptions.known(vector) {
+            set(table, vector, ist, GATE_KERNEL)
+        }
+    }
+    set(table, SYSCALL_VECTOR, 0, GATE_USER)
+    for vector in 32..256 {
+        if os.interrupts.dispatch.handler(vector).is_some() {
+            set(table, vector, 0, GATE_KERNEL)
+        }
+    }
+    TABLE.store(table)
+    load()
+}
+
+/// Points this CPU at the shared table.
+pub fn load() -> bool needs { hw.Hw } {
+    let table = TABLE.load()
+    if table == 0 {
+        return false
+    }
+    hw.Hw.load_idt(table, (BYTES - 1).to_u16())
+    true
+}
+
+/// Opens the gate of a vector registered after `init`.
+pub fn install(vector: u64) needs { hw.Hw } {
+    let table = TABLE.load()
+    if table != 0 {
+        set(table, vector, 0, GATE_KERNEL)
+    }
+}
+
+pub fn range() -> os.memory.paging.KptiRange needs { hw.Hw } {
+    os.memory.paging.KptiRange { start: TABLE.load(), len: BYTES, writable: false, executable: false }
+}
+
+test "a gate splits its target address in three" {
+    let (low, high) = gate(0x1122_3344_5566_7788, 2, GATE_KERNEL)
+    assert low == 0x5566_8E02_0008_7788
+    assert high == 0x1122_3344
+}

@@ -1,0 +1,236 @@
+namespace os.drivers.ps2
+
+pub const KEYBOARD_IRQ: u8 = 1
+
+pub const MOUSE_IRQ: u8 = 12
+
+pub const CMD_ENABLE_KEYBOARD: u8 = 0xAE
+
+pub const CMD_ENABLE_AUX: u8 = 0xA8
+
+priv const CTRL_STATUS: u16 = 0x64
+
+priv const CTRL_DATA: u16 = 0x60
+
+priv const KEYBOARD_VECTOR: u64 = 0x41
+
+priv const MOUSE_VECTOR: u64 = 0x44
+
+priv const QUEUE_LIMIT: u64 = 128
+
+priv const DRAIN_LIMIT: u64 = 32
+
+priv const READ_TIMEOUT_MS: u64 = 80
+
+priv const WRITE_SPINS: u64 = 20_000
+
+priv const STATUS_OUTPUT_FULL: u8 = 0x01
+
+priv const STATUS_AUX: u8 = 0x20
+
+priv const CMD_READ_CONFIG: u8 = 0x20
+
+priv const CMD_WRITE_CONFIG: u8 = 0x60
+
+priv const CMD_WRITE_AUX: u8 = 0xD4
+
+priv const CONFIG_IRQ1: u8 = 0x01
+
+priv const CONFIG_IRQ12: u8 = 0x02
+
+priv const CONFIG_KBD_CLOCK_OFF: u8 = 0x10
+
+priv const CONFIG_AUX_CLOCK_OFF: u8 = 0x20
+
+priv const CONFIG_TRANSLATE: u8 = 0x40
+
+pub struct Router {
+    pub keyboard: Vec<u8>
+    pub mouse: Vec<u8>
+}
+
+pub const ROUTER: hw.Lock<Router> = hw.Lock<Router> { slot: 29, key: std.hot.box_key<Router>() }
+
+pub fn init_irq() needs { hw.Hw } {
+    if hw.Hw.inb(CTRL_STATUS) == 0xFF {
+        return
+    }
+    drain()
+    let _ = os.drivers.keyboard.probe()
+    let mouse = os.drivers.ps2_mouse.probe()
+    if mouse {
+        os.drivers.ps2_mouse.initialize()
+    }
+    if !os.interrupts.ioapic.init() {
+        os.utils.bootlog.log("KEYBOARD: IOAPIC unavailable, polling mode\n")
+        configure(false, false)
+        return
+    }
+    let keyboard_irq: bool = if os.interrupts.dispatch.register(KEYBOARD_VECTOR, "ps2-keyboard", .Ps2) {
+        os.interrupts.idt.install(KEYBOARD_VECTOR)
+        true
+    } else {
+        os.utils.bootlog.log("KEYBOARD: vector busy, polling mode\n")
+        false
+    }
+    let mouse_irq: bool = if mouse && os.interrupts.dispatch.register(MOUSE_VECTOR, "ps2-mouse", .Ps2) {
+        os.interrupts.idt.install(MOUSE_VECTOR)
+        true
+    } else {
+        false
+    }
+    configure(keyboard_irq, mouse_irq)
+    if keyboard_irq {
+        let _ = os.interrupts.ioapic.redirect(KEYBOARD_IRQ, KEYBOARD_VECTOR.to_u8())
+        os.utils.bootlog.log("KEYBOARD: IRQ1 -> vector 0x41, interrupt mode\n")
+    }
+    if mouse_irq {
+        let _ = os.interrupts.ioapic.redirect(MOUSE_IRQ, MOUSE_VECTOR.to_u8())
+        os.utils.bootlog.log("MOUSE: IRQ12 -> vector 0x44, interrupt mode\n")
+    }
+}
+
+pub fn write_command(command: u8) -> bool needs { hw.Hw } {
+    for _ in 0..WRITE_SPINS {
+        if hw.Hw.inb(CTRL_STATUS) & 2 == 0 {
+            hw.Hw.outb(CTRL_STATUS, command)
+            return true
+        }
+    }
+    false
+}
+
+pub fn write_data(value: u8) -> bool needs { hw.Hw } {
+    for _ in 0..WRITE_SPINS {
+        if hw.Hw.inb(CTRL_STATUS) & 2 == 0 {
+            hw.Hw.outb(CTRL_DATA, value)
+            return true
+        }
+    }
+    false
+}
+
+pub fn write_aux(value: u8) -> bool needs { hw.Hw } {
+    write_command(CMD_WRITE_AUX) && write_data(value)
+}
+
+pub fn read_byte(deadline: u64) -> Option<u8> needs { hw.Hw } {
+    loop {
+        if os.utils.timer.timeout_elapsed(deadline) {
+            return .None
+        }
+        let status: u8 = hw.Hw.inb(CTRL_STATUS)
+        if status == 0xFF {
+            return .None
+        }
+        if status & STATUS_OUTPUT_FULL != 0 {
+            return .Some(hw.Hw.inb(CTRL_DATA))
+        }
+    }
+}
+
+pub fn read_device_byte(deadline: u64, mouse: bool) -> Option<u8> needs { hw.Hw } {
+    loop {
+        if os.utils.timer.timeout_elapsed(deadline) {
+            return .None
+        }
+        let status: u8 = hw.Hw.inb(CTRL_STATUS)
+        if status == 0xFF {
+            return .None
+        }
+        if status & STATUS_OUTPUT_FULL == 0 {
+            continue
+        }
+        let byte: u8 = hw.Hw.inb(CTRL_DATA)
+        if (status & STATUS_AUX != 0) == mouse {
+            return .Some(byte)
+        }
+    }
+}
+
+pub fn drain() needs { hw.Hw } {
+    hw.quiet({ => ROUTER.with({ mut router =>
+        for _ in 0..DRAIN_LIMIT {
+            let status: u8 = hw.Hw.inb(CTRL_STATUS)
+            if status == 0xFF || status & STATUS_OUTPUT_FULL == 0 {
+                break
+            }
+            let byte: u8 = hw.Hw.inb(CTRL_DATA)
+            if status & STATUS_AUX != 0 {
+                push_bounded(mut router.mouse, byte)
+            } else {
+                push_bounded(mut router.keyboard, byte)
+            }
+        }
+    }) })
+}
+
+pub fn take_keyboard_byte() -> Option<u8> needs { hw.Hw } {
+    hw.quiet({ => ROUTER.with({ mut g => rs.pop_front(mut g.keyboard) }) })
+}
+
+pub fn poll_byte() -> Option<(u8, bool)> needs { hw.Hw } {
+    let status: u8 = hw.Hw.inb(CTRL_STATUS)
+    if status == 0xFF || status & STATUS_OUTPUT_FULL == 0 {
+        return .None
+    }
+    let byte: u8 = hw.Hw.inb(CTRL_DATA)
+    .Some((byte, status & STATUS_AUX != 0))
+}
+
+pub fn restore_keyboard_byte(byte: u8) needs { hw.Hw } {
+    hw.quiet({ => ROUTER.with({ mut g => push_bounded(mut g.keyboard, byte) }) })
+}
+
+pub fn restore_mouse_byte(byte: u8) needs { hw.Hw } {
+    hw.quiet({ => ROUTER.with({ mut g => push_bounded(mut g.mouse, byte) }) })
+}
+
+priv fn push_bounded(mut queue: Vec<u8>, byte: u8) {
+    if queue.len() >= QUEUE_LIMIT {
+        let _ = rs.pop_front(mut queue)
+    }
+    queue.push(byte)
+}
+
+pub fn take_mouse_byte() -> Option<u8> needs { hw.Hw } {
+    hw.quiet({ => ROUTER.with({ mut g => rs.pop_front(mut g.mouse) }) })
+}
+
+pub fn flush_keyboard() needs { hw.Hw } {
+    hw.quiet({ => ROUTER.with({ mut g => g.keyboard.clear() }) })
+}
+
+pub fn flush_mouse() needs { hw.Hw } {
+    hw.quiet({ => ROUTER.with({ mut g => g.mouse.clear() }) })
+}
+
+priv fn configure(keyboard_irq: bool, mouse_irq: bool) needs { hw.Hw } {
+    drain()
+    let deadline = os.utils.timer.deadline_ms(READ_TIMEOUT_MS)
+    if !write_command(CMD_READ_CONFIG) {
+        return
+    }
+    let .Some(config) = read_byte(deadline) else {
+        return
+    }
+    let config = (config | CONFIG_TRANSLATE) & ~(CONFIG_KBD_CLOCK_OFF | CONFIG_AUX_CLOCK_OFF)
+    config = if keyboard_irq {
+        config | CONFIG_IRQ1
+    } else {
+        config & ~CONFIG_IRQ1
+    }
+    config = if mouse_irq {
+        config | CONFIG_IRQ12
+    } else {
+        config & ~CONFIG_IRQ12
+    }
+    if write_command(CMD_WRITE_CONFIG) {
+        let _ = write_data(config)
+    }
+}
+
+pub fn on_interrupt() needs { hw.Hw } {
+    drain()
+}
+

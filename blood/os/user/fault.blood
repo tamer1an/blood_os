@@ -1,0 +1,108 @@
+namespace os.user.fault
+
+pub const KIND_DIVIDE_ERROR: u64 = 1
+
+pub const KIND_OVERFLOW: u64 = 2
+
+pub const KIND_BOUND_RANGE: u64 = 3
+
+pub const KIND_INVALID_OPCODE: u64 = 4
+
+pub const KIND_DEVICE_NOT_AVAILABLE: u64 = 5
+
+pub const KIND_X87_FPE: u64 = 6
+
+pub const KIND_SIMD_FPE: u64 = 7
+
+pub const KIND_VIRTUALIZATION: u64 = 8
+
+pub const KIND_HV_INJECTION: u64 = 9
+
+pub const KIND_INVALID_TSS: u64 = 10
+
+pub const KIND_SEGMENT_NOT_PRESENT: u64 = 11
+
+pub const KIND_STACK_SEGMENT_FAULT: u64 = 12
+
+pub const KIND_GENERAL_PROTECTION: u64 = 13
+
+pub const KIND_ALIGNMENT_CHECK: u64 = 14
+
+pub const KIND_CP_PROTECTION: u64 = 15
+
+pub const KIND_VMM_COMMUNICATION: u64 = 16
+
+pub const KIND_SECURITY_EXCEPTION: u64 = 17
+
+pub const KIND_PAGE_FAULT: u64 = 18
+
+@derive(Copy)
+pub struct Fault {
+    pub kind: u64
+    pub error: u64
+    pub rip: u64
+    pub address: u64
+}
+
+pub const KIND: hw.AtomicsU64 = hw.AtomicsU64 { slot: 347, len: 32 }
+
+pub const ERROR: hw.AtomicsU64 = hw.AtomicsU64 { slot: 379, len: 32 }
+
+pub const RIP: hw.AtomicsU64 = hw.AtomicsU64 { slot: 411, len: 32 }
+
+pub const ADDRESS: hw.AtomicsU64 = hw.AtomicsU64 { slot: 443, len: 32 }
+
+pub fn reset() needs { hw.Hw } {
+    let index = os.cpu_.current()
+    KIND.at(index).store(0)
+    ERROR.at(index).store(0)
+    RIP.at(index).store(0)
+    ADDRESS.at(index).store(0)
+}
+
+pub fn last() -> Option<Fault> needs { hw.Hw } {
+    let index = os.cpu_.current()
+    let kind = KIND.at(index).load()
+    if kind == 0 {
+        return .None
+    }
+    .Some(Fault {
+        kind,
+        error: ERROR.at(index).load(),
+        rip: RIP.at(index).load(),
+        address: ADDRESS.at(index).load(),
+    })
+}
+
+pub fn name(kind: u64) -> str {
+    match kind {
+        KIND_DIVIDE_ERROR => os.interrupts.exceptions.EXC_DIVIDE_ERROR
+        KIND_OVERFLOW => os.interrupts.exceptions.EXC_OVERFLOW
+        KIND_BOUND_RANGE => os.interrupts.exceptions.EXC_BOUND_RANGE
+        KIND_INVALID_OPCODE => os.interrupts.exceptions.EXC_INVALID_OPCODE
+        KIND_DEVICE_NOT_AVAILABLE => os.interrupts.exceptions.EXC_DEVICE_NOT_AVAILABLE
+        KIND_X87_FPE => os.interrupts.exceptions.EXC_X87_FPE
+        KIND_SIMD_FPE => os.interrupts.exceptions.EXC_SIMD_FPE
+        KIND_VIRTUALIZATION => os.interrupts.exceptions.EXC_VIRTUALIZATION
+        KIND_HV_INJECTION => os.interrupts.exceptions.EXC_HV_INJECTION
+        KIND_INVALID_TSS => os.interrupts.exceptions.EXC_INVALID_TSS
+        KIND_SEGMENT_NOT_PRESENT => os.interrupts.exceptions.EXC_SEGMENT_NOT_PRESENT
+        KIND_STACK_SEGMENT_FAULT => os.interrupts.exceptions.EXC_STACK_SEGMENT_FAULT
+        KIND_GENERAL_PROTECTION => os.interrupts.exceptions.EXC_GPF
+        KIND_ALIGNMENT_CHECK => os.interrupts.exceptions.EXC_ALIGNMENT_CHECK
+        KIND_CP_PROTECTION => os.interrupts.exceptions.EXC_CP_PROTECTION
+        KIND_VMM_COMMUNICATION => os.interrupts.exceptions.EXC_VMM_COMMUNICATION
+        KIND_SECURITY_EXCEPTION => os.interrupts.exceptions.EXC_SECURITY_EXCEPTION
+        KIND_PAGE_FAULT => os.interrupts.exceptions.EXC_PAGE_FAULT
+        _ => "unknown fault"
+    }
+}
+
+/// Notes why the program on this CPU is being ended.
+pub fn record(kind: u64, error: u64, rip: u64, address: u64) needs { hw.Hw } {
+    let index = os.cpu_.current()
+    KIND.at(index).store(kind)
+    ERROR.at(index).store(error)
+    RIP.at(index).store(rip)
+    ADDRESS.at(index).store(address)
+}

@@ -1,0 +1,515 @@
+namespace os.utils.acpi
+
+priv const RSDP_SIGNATURE: u32 = rs.u32_le(b"RSD ")
+
+priv const XSDT_SIGNATURE: u32 = rs.u32_le(b"XSDT")
+
+priv const RSDT_SIGNATURE: u32 = rs.u32_le(b"RSDT")
+
+priv const DSDT_SIGNATURE: u32 = rs.u32_le(b"DSDT")
+
+priv const SSDT_SIGNATURE: u32 = rs.u32_le(b"SSDT")
+
+priv const FADT_SIGNATURE: u32 = rs.u32_le(b"FACP")
+
+priv const PNP0C50_MARKER: [u8; 4] = [0x50u8, 0x0C, 0xD0, 0x41]
+
+priv const ACPI0C50_MARKER: [u8; 4] = [0x50u8, 0x0C, 0x70, 0x04]
+
+priv const HID_OVER_I2C: str = "PNP0C50"
+
+priv const HIDI2C_DSM_GUID: [u8; 16] = [
+    0xF7u8, 0xF6, 0xDF, 0x3C, 0x67, 0x42, 0x55, 0x45, 0xAD, 0x05, 0xB3,
+    0x0A, 0x3D, 0x89, 0x38, 0xDE,
+]
+
+priv const DSM_BODY_BYTES: u64 = 48
+
+priv const ADDRESS_FIRST: u16 = 0x08
+
+priv const ADDRESS_LAST: u16 = 0x77
+
+pub const RSDP_HINT: hw.AtomicU64 = hw.AtomicU64 { slot: 1095 }
+
+pub fn read_table_u8(addr: u64, offset: u64) -> u8 needs { hw.Hw } {
+    hw.Hw.r8(addr + offset)
+}
+
+pub fn read_table_u16(addr: u64, offset: u64) -> u16 needs { hw.Hw } {
+    hw.Hw.r16(addr + offset)
+}
+
+pub fn read_table_u32(addr: u64, offset: u64) -> u32 needs { hw.Hw } {
+    hw.Hw.r32(addr + offset)
+}
+
+pub fn read_table_u64(addr: u64, offset: u64) -> u64 needs { hw.Hw } {
+    hw.Hw.r64(addr + offset)
+}
+
+priv fn valid_table_address(address: u64, length: u64) -> bool needs { hw.Hw } {
+    if !os.utils.acpi_table.valid_entry_address(address, length) {
+        return false
+    }
+    let .Some(end) = (try address.checked_add(length)).ok() else {
+        return false
+    }
+    let limit = os.memory.physical_limit()
+    limit != 0 && end <= limit
+}
+
+pub fn set_rsdp(addr: u64) needs { hw.Hw } {
+    RSDP_HINT.store(addr)
+}
+
+pub fn rsdp() -> Option<u64> needs { hw.Hw } {
+    let hint = RSDP_HINT.load()
+    if hint != 0 && valid_rsdp(hint) {
+        return .Some(hint)
+    }
+    find_rsdp()
+}
+
+priv fn find_rsdp() -> Option<u64> needs { hw.Hw } {
+    let ebda_segment = hw.Hw.r16(0x40E).to_u64()
+    let ebda_start = ebda_segment << 4
+    rs.or(scan_rsdp(ebda_start, ebda_start + 1024), scan_rsdp(0xE0000, 0x100000))
+}
+
+priv fn scan_rsdp(start: u64, end: u64) -> Option<u64> needs { hw.Hw } {
+    let addr = start
+    while addr + 36 <= end {
+        if valid_rsdp(addr) {
+            return .Some(addr)
+        }
+        addr += 16
+    }
+    .None
+}
+
+priv fn valid_rsdp(addr: u64) -> bool needs { hw.Hw } {
+    if read_table_u32(addr, 0) != RSDP_SIGNATURE {
+        return false
+    }
+    let revision = read_table_u8(addr, 15)
+    let len: i32 = if revision >= 2 {
+        36
+    } else {
+        20
+    }
+    let sum: u8 = 0
+    for i in 0..len {
+        sum = sum.wrapping_add(read_table_u8(addr, i.to_u64()))
+    }
+    sum == 0
+}
+
+pub fn find_table(rsdp: u64, signature: u32) -> Option<u64> needs { hw.Hw } {
+    if read_table_u8(rsdp, 15) >= 2 {
+        let xsdt = read_table_u64(rsdp, 24)
+        if valid_table_address(xsdt, os.utils.acpi_table.HEADER_BYTES) {
+            if find_in_sdt(xsdt, true, signature) is .Some(table) {
+                return .Some(table)
+            }
+        }
+    }
+    let rsdt = read_table_u32(rsdp, 16).to_u64()
+    if valid_table_address(rsdt, os.utils.acpi_table.HEADER_BYTES) {
+        return find_in_sdt(rsdt, false, signature)
+    }
+    .None
+}
+
+pub fn table_length(raw: u32, minimum: u64) -> Option<u64> {
+    os.utils.acpi_table.bounded_length(raw, minimum)
+}
+
+priv fn find_in_sdt(addr: u64, extended: bool, signature: u32) -> Option<u64> needs { hw.Hw } {
+    if !valid_table_address(addr, os.utils.acpi_table.HEADER_BYTES) {
+        return .None
+    }
+    let expected: u32 = if extended {
+        XSDT_SIGNATURE
+    } else {
+        RSDT_SIGNATURE
+    }
+    if read_table_u32(addr, 0) != expected {
+        return .None
+    }
+    let len = os.utils.acpi_table.bounded_length(read_table_u32(addr, 4), os.utils.acpi_table.HEADER_BYTES)?
+    if !valid_table_address(addr, len) {
+        return .None
+    }
+    let entry_size: u64 = if extended {
+        8
+    } else {
+        4
+    }
+    let offset = os.utils.acpi_table.HEADER_BYTES
+    while (rs.some_and((try offset.checked_add(entry_size)).ok(), { end => end <= len })) {
+        let entry: u64 = if extended {
+            read_table_u64(addr, offset)
+        } else {
+            read_table_u32(addr, offset).to_u64()
+        }
+        if valid_table_address(entry, os.utils.acpi_table.HEADER_BYTES) && read_table_u32(entry, 0) == signature {
+            return .Some(entry)
+        }
+        offset += entry_size
+    }
+    .None
+}
+
+pub struct DefinitionBlock {
+    pub signature: u32
+    pub address: u64
+    pub length: u64
+}
+
+priv fn fadt_dsdt() -> Option<DefinitionBlock> needs { hw.Hw } {
+    let rsdp = rsdp()?
+    let fadt = find_table(rsdp, FADT_SIGNATURE)?
+    let length = os.utils.acpi_table.bounded_length(read_table_u32(fadt, 4), os.utils.acpi_table.HEADER_BYTES)?
+    if !valid_table_address(fadt, length) {
+        return .None
+    }
+    let header = std.num.min(length, os.utils.acpi_fadt.FADT_EXTENDED_LENGTH)
+    let bytes: Vec<u8> = Vec.with_capacity(header)
+    for index in 0..header {
+        bytes.push(read_table_u8(fadt, index))
+    }
+    let address = os.utils.acpi_fadt.dsdt_address(bytes)?
+    if !valid_table_address(address, os.utils.acpi_table.HEADER_BYTES) {
+        return .None
+    }
+    let length = os.utils.acpi_table.bounded_length(read_table_u32(address, 4), os.utils.acpi_table.HEADER_BYTES)?
+    if !valid_table_address(address, length) || read_table_u32(address, 0) != DSDT_SIGNATURE {
+        return .None
+    }
+    .Some(DefinitionBlock { signature: DSDT_SIGNATURE, address, length })
+}
+
+pub fn definition_blocks() -> Vec<DefinitionBlock> needs { hw.Hw } {
+    let .Some(rsdp) = rsdp() else {
+        return Vec.new()
+    }
+    let extended = read_table_u8(rsdp, 15) >= 2 && read_table_u64(rsdp, 24) != 0
+    let root: u64 = if extended {
+        read_table_u64(rsdp, 24)
+    } else {
+        read_table_u32(rsdp, 16).to_u64()
+    }
+    if !valid_table_address(root, os.utils.acpi_table.HEADER_BYTES) || read_table_u32(root, 0) != (if extended {
+        XSDT_SIGNATURE
+    } else {
+        RSDT_SIGNATURE
+    }) {
+        return Vec.new()
+    }
+    let blocks: Vec<DefinitionBlock> = Vec.new()
+    if fadt_dsdt() is .Some(dsdt) {
+        blocks.push(move dsdt)
+    }
+    let .Some(total) = os.utils.acpi_table.bounded_length(read_table_u32(root, 4), os.utils.acpi_table.HEADER_BYTES) else {
+        return Vec.new()
+    }
+    if !valid_table_address(root, total) {
+        return Vec.new()
+    }
+    let entry_size: u64 = if extended {
+        8
+    } else {
+        4
+    }
+    let offset = os.utils.acpi_table.HEADER_BYTES
+    while (rs.some_and((try offset.checked_add(entry_size)).ok(), { end => end <= total })) {
+        let entry: u64 = if extended {
+            read_table_u64(root, offset)
+        } else {
+            read_table_u32(root, offset).to_u64()
+        }
+        if valid_table_address(entry, os.utils.acpi_table.HEADER_BYTES) {
+            let signature = read_table_u32(entry, 0)
+            if os.utils.acpi_table.bounded_length(read_table_u32(entry, 4), os.utils.acpi_table.HEADER_BYTES) is .Some(length) {
+                if (signature == DSDT_SIGNATURE || signature == SSDT_SIGNATURE) && valid_table_address(entry, length) && (!rs.any(blocks, { block => block.address == entry })) {
+                    blocks.push(DefinitionBlock { signature, address: entry, length })
+                }
+            }
+        }
+        offset += entry_size
+    }
+    blocks
+}
+
+priv fn contains(haystack: [u8], needle: [u8]) -> bool {
+    rs.any_true([((haystack[i1..i1 + (needle.len())])) == needle for i1 in 0..(haystack.len() + 1).saturating_sub((needle.len()))])
+}
+
+priv fn log_hidi2c_dsm(namespace_: os.utils.aml.Namespace, block: u64, signature: u32, bytes: [u8]) needs { hw.Hw } {
+    let cursor: u64 = 0u64
+    while cursor + HIDI2C_DSM_GUID.len() <= bytes.len() {
+        let .Some(index) = rs.position([bytes[cursor..][i1..i1 + (HIDI2C_DSM_GUID.len())] for i1 in 0..(bytes[cursor..].len() + 1).saturating_sub((HIDI2C_DSM_GUID.len()))], { window => window == HIDI2C_DSM_GUID }) else {
+            break
+        }
+        let offset = cursor + index
+        if namespace_.method_at(block, offset) is .Some(method) {
+            let end = std.num.min(method.end, bytes.len())
+            let start = std.num.min(method.start, end)
+            let body: [u8] = bytes[start..end]
+            let shown: [u8] = body[..std.num.min(body.len(), DSM_BODY_BYTES)]
+            os.utils.bootlog.log("ACPI: HIDI2C _DSM at ${method.path} in ${signature_name(signature)} offset 0x${rs.hex(offset, 0)}, body ${body.len()} B: ${rs.hex_bytes(shown)}\n")
+        }
+        cursor = offset + 1
+    }
+}
+
+pub fn s5_types() -> Option<(u64, u64)> needs { hw.Hw } {
+    let blocks = definition_blocks()
+    if blocks.is_empty() {
+        return .None
+    }
+    let namespace_ = os.utils.aml.Namespace.new()
+    for block_index in 0..blocks.len() {
+        let block = blocks[block_index]
+        let bytes = hw.bytes(block.address, block.length)
+        namespace_.parse_block(block_index, bytes)
+    }
+    namespace_.sleep_types()
+}
+
+pub struct I2cSource {
+    pub device: str
+    pub controller: Option<str>
+    pub adr: Option<u32>
+    pub memory: Vec<(u64, u64)>
+    pub addresses: Vec<u8>
+}
+
+pub fn I2cSource.location(this: I2cSource) -> Option<(u8, u8)> {
+    let adr = this.adr?
+    let device = (adr >> 16 & 0xFF).to_u8()
+    let function = adr & 0xFFFF
+    if function > 7 {
+        return .None
+    }
+    .Some((device, function.to_u8()))
+}
+
+
+pub struct I2cHidInfo {
+    pub sources: Vec<I2cSource>
+    pub addresses: Vec<u8>
+}
+
+pub fn I2cHidInfo.empty() -> I2cHidInfo {
+    I2cHidInfo { sources: Vec.new(), addresses: Vec.new() }
+}
+
+
+pub struct FoundBus {
+    pub block: u64
+    pub offset: u64
+    pub signature: u32
+    pub address: u16
+    pub speed: u32
+    pub source: str
+}
+
+pub fn FoundBus.usable(this: FoundBus) -> bool {
+    (this.address >= ADDRESS_FIRST && this.address <= ADDRESS_LAST)
+}
+
+
+pub fn log_i2c_hid_devices() -> I2cHidInfo needs { hw.Hw } {
+    let blocks = definition_blocks()
+    if blocks.is_empty() {
+        return I2cHidInfo.empty()
+    }
+    let total_bytes: u64 = 0u64
+    let ssdt_count: u64 = 0u64
+    let pnp0c50: u64 = 0u64
+    let acpi0c50: u64 = 0u64
+    let addresses: Vec<u8> = Vec.new()
+    let buses: Vec<FoundBus> = Vec.new()
+    let namespace_ = os.utils.aml.Namespace.new()
+    for block_index in 0..blocks.len() {
+        let block = blocks[block_index]
+        total_bytes += block.length
+        if block.signature == SSDT_SIGNATURE {
+            ssdt_count += 1
+        }
+        let bytes = hw.bytes(block.address, block.length)
+        namespace_.parse_block(block_index, bytes)
+        log_hidi2c_dsm(namespace_, block_index, block.signature, bytes)
+        if contains(bytes, PNP0C50_MARKER) || contains(bytes, b"PNP0C50") {
+            pnp0c50 += 1
+        }
+        if contains(bytes, ACPI0C50_MARKER) || contains(bytes, b"ACPI0C50") {
+            acpi0c50 += 1
+        }
+        for index in 0..bytes.len() {
+            let .Some(bus) = os.utils.acpi_i2c.parse(bytes, index) else {
+                continue
+            }
+            let found = FoundBus {
+                block: block_index,
+                offset: index,
+                signature: block.signature,
+                address: bus.address,
+                speed: bus.speed,
+                source: bus.source.clone(),
+            }
+            if found.usable() && !rs.has(addresses, bus.address.to_u8()) {
+                addresses.push(bus.address.to_u8())
+            }
+            buses.push(move found)
+        }
+    }
+    os.utils.bootlog.log("ACPI: definition blocks ${blocks.len()}, DSDT/SSDT ${total_bytes} B, SSDTs ${ssdt_count}\n")
+    os.utils.bootlog.log("ACPI: HID over I2C markers PNP0C50 ${pnp0c50}, ACPI0C50 ${acpi0c50}, I2C serial bus ${buses.len()}, usable addresses ${addresses.len()}\n")
+    for bus in buses {
+        let owner = namespace_.device_at(bus.block, bus.offset)
+        let t1 = match owner {
+            .Some(span) => "\"${span.path}\""
+            .None => "unknown"
+        }
+        let t2 = if bus.usable() {
+            ""
+        } else {
+            " (not usable as 7-bit master address)"
+        }
+        os.utils.bootlog.log("ACPI: I2C serial bus in ${signature_name(bus.signature)} at 0x${rs.hex(bus.offset, 0)}: address 0x${rs.hex((bus.address).to_u64(), 2)}, speed ${bus.speed}, source \"${bus.source}\", device ${t1}${t2}\n")
+    }
+    let info = I2cHidInfo.empty()
+    let controllers: Vec<str> = Vec.new()
+    let v3 = namespace_.nodes()
+    for node in v3 {
+        if !node.has_id(HID_OVER_I2C) {
+            continue
+        }
+        let controller = namespace_.nearest_with_adr(node.path)
+        let memory = if controller is .Some(item) && item.crs is .Some(crs) { os.utils.aml.memory_ranges(crs) } else { Vec<(u64, u64)>.new() }
+        let owned: Vec<u8> = Vec.new()
+        let owned_count: u64 = 0u64
+        for bus in buses {
+            let .Some(span) = namespace_.device_at(bus.block, bus.offset) else {
+                continue
+            }
+            if !os.utils.aml.path_eq(span.path, node.path) {
+                continue
+            }
+            if controller is .Some(item) {
+                if !os.utils.aml.path_eq(bus.source, item.path) {
+                    continue
+                }
+            }
+            owned_count += 1
+            let value = bus.address.to_u8()
+            if bus.usable() && !rs.has(owned, value) {
+                owned.push(value)
+            }
+        }
+        if owned.is_empty() {
+            if node.crs is .Some(crs) && serial_address(crs) is .Some(value) {
+                owned.push(value)
+            }
+        }
+        if controller is .Some(item) {
+            if (!rs.any(controllers, { path => path == item.path })) {
+                controllers.push(item.path.clone())
+                os.utils.bootlog.log("ACPI: I2C controller \"${item.path}\" HID ${log_id(item.hid)}, ${log_adr(item.adr)}, memory ${memory.len()} range(s)\n")
+            }
+        }
+        let t4 = match controller {
+            .Some(item) => "\"${item.path}\""
+            .None => "unknown"
+        }
+        let t5 = if node.crs_method {
+            ", _CRS method"
+        } else {
+            ""
+        }
+        os.utils.bootlog.log("ACPI: I2C HID \"${node.path}\" HID ${log_id(node.hid)}, CID ${node.cid.len()}, ${log_addresses(owned, node.crs_method)}, controller ${t4}, ${owned_count} descriptor(s)${t5}\n")
+        info.sources.push(I2cSource {
+            device: node.path.clone(),
+            controller: controller.map({ move item => item.path.clone() }),
+            adr: controller.and_then({ move item => item.adr }).map({ move value => value.to_u32() }),
+            memory,
+            addresses: owned,
+        })
+    }
+    if info.sources.is_empty() {
+        os.utils.bootlog.log("ACPI: namespace nodes ${namespace_.nodes().len()}, no HID over I2C source\n")
+    } else {
+        os.utils.bootlog.log("ACPI: namespace nodes ${namespace_.nodes().len()}, HID over I2C sources ${info.sources.len()}, addresses ${addresses.len()}\n")
+    }
+    info.addresses = addresses
+    info
+}
+
+priv fn serial_address(resources: [u8]) -> Option<u8> {
+    for index in 0..resources.len() {
+        let .Some(bus) = os.utils.acpi_i2c.parse(resources, index) else {
+            continue
+        }
+        if (bus.address >= ADDRESS_FIRST && bus.address <= ADDRESS_LAST) {
+            return .Some(bus.address.to_u8())
+        }
+    }
+    .None
+}
+
+priv fn log_id(id: Option<str>) -> str {
+    match id {
+        .Some(value) => "\"${value}\""
+        .None => "none"
+    }
+}
+
+priv fn log_adr(adr: Option<u64>) -> str {
+    match adr {
+        .Some(value) => {
+            let value = value.to_u32()
+            let device = value >> 16 & 0xFF
+            let function = value & 0xFFFF
+            if function <= 7 {
+                "_ADR 0x${rs.hex((value).to_u64(), 8)} -> ${rs.hex_upper((device).to_u64(), 2)}.${function}"
+            } else {
+                "_ADR 0x${rs.hex((value).to_u64(), 8)}"
+            }
+        }
+        .None => "_ADR none"
+    }
+}
+
+priv fn log_addresses(addresses: [u8], method: bool) -> str {
+    if addresses.is_empty() {
+        if method {
+            return "address unknown (_CRS is a method)"
+        }
+        return "address unknown"
+    }
+    if addresses.len() == 1 {
+        return "address 0x${rs.hex((addresses[0]).to_u64(), 2)}"
+    }
+    let text = "addresses "
+    for index in 0..addresses.len() {
+        let address = addresses[index]
+        if index > 0 {
+            text.push(", ")
+        }
+        text.push("0x${rs.hex((address).to_u64(), 2)}")
+    }
+    text
+}
+
+priv fn signature_name(signature: u32) -> str {
+    if signature == DSDT_SIGNATURE {
+        "DSDT"
+    } else if signature == SSDT_SIGNATURE {
+        "SSDT"
+    } else {
+        "ACPI"
+    }
+}
+

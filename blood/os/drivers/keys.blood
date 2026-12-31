@@ -1,0 +1,119 @@
+namespace os.drivers.keys
+
+@derive(Copy, Eq)
+pub enum Key {
+    Char(u32)
+    Backspace
+    Enter
+    Up
+    Down
+    Left
+    Right
+    Home
+    End
+    PageUp
+    PageDown
+    Delete
+    Escape
+    Tab
+    Save
+    Layout
+    Copy
+    Paste
+    F11
+}
+
+pub struct EncodedKey {
+    pub bytes: [u8; 8]
+    pub len: u64
+}
+
+pub fn EncodedKey.as_bytes(this: EncodedKey) -> [u8] {
+    this.bytes[..this.len]
+}
+
+
+pub fn Key.encode(this: Key) -> Option<EncodedKey> {
+    let bytes: [u8; 8] = [0u8; 8]
+    let source: [u8] = match this {
+        Key.Char(character) => {
+            let text = rs.bytes_of(std.text.from_scalar(character))
+            rs.copy(mut bytes[..text.len()], text)
+            return .Some(EncodedKey { bytes, len: text.len() })
+        }
+        Key.Backspace => [0x7Fu8]
+        Key.Enter => b"\x0a"
+        Key.Up => b"\x1b[A"
+        Key.Down => b"\x1b[B"
+        Key.Right => b"\x1b[C"
+        Key.Left => b"\x1b[D"
+        Key.Home => b"\x1b[H"
+        Key.End => b"\x1b[F"
+        Key.PageUp => b"\x1b[5~"
+        Key.PageDown => b"\x1b[6~"
+        Key.Delete => b"\x1b[3~"
+        Key.Escape => b"\x1b"
+        Key.Tab => b"\x09"
+        Key.Save | Key.Layout | Key.Copy | Key.Paste | Key.F11 => return .None
+    }
+    let len = source.len()
+    rs.copy(mut bytes[..len], source)
+    .Some(EncodedKey { bytes, len })
+}
+
+
+@derive(Copy, Eq)
+pub enum Numpad {
+    Num0
+    Num1
+    Num2
+    Num3
+    Num4
+    Num5
+    Num6
+    Num7
+    Num8
+    Num9
+    Dot
+    Slash
+    Star
+    Minus
+    Plus
+    Enter
+}
+
+pub fn numpad_key(pad: Numpad, num_lock: bool) -> Option<Key> {
+    let character: u32 = match pad {
+        Numpad.Num0 => '0'
+        Numpad.Num1 => '1'
+        Numpad.Num2 => '2'
+        Numpad.Num3 => '3'
+        Numpad.Num4 => '4'
+        Numpad.Num5 => '5'
+        Numpad.Num6 => '6'
+        Numpad.Num7 => '7'
+        Numpad.Num8 => '8'
+        Numpad.Num9 => '9'
+        Numpad.Dot => '.'
+        Numpad.Slash => '/'
+        Numpad.Star => '*'
+        Numpad.Minus => '-'
+        Numpad.Plus => '+'
+        Numpad.Enter => return .Some(Key.Enter)
+    }
+    let operator: bool = (pad is Numpad.Slash | Numpad.Star | Numpad.Minus | Numpad.Plus)
+    if num_lock || operator {
+        return .Some(Key.Char(character))
+    }
+    match pad {
+        Numpad.Num8 => .Some(Key.Up)
+        Numpad.Num2 => .Some(Key.Down)
+        Numpad.Num4 => .Some(Key.Left)
+        Numpad.Num6 => .Some(Key.Right)
+        Numpad.Num7 => .Some(Key.Home)
+        Numpad.Num1 => .Some(Key.End)
+        Numpad.Dot => .Some(Key.Delete)
+        _ => .None
+    }
+}
+

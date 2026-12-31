@@ -1,0 +1,49 @@
+namespace os.drivers.usb.pool
+
+pub struct AddressPool {
+    pub used: [bool; 128]
+    pub limit: u8
+}
+
+pub fn AddressPool.new(limit: u8) -> AddressPool {
+    AddressPool {
+        used: [false; 128],
+        limit: if limit > 127 {
+            127
+        } else {
+            limit
+        },
+    }
+}
+
+pub fn AddressPool.allocate(mut this: AddressPool) -> Option<u8> {
+    let address: u8 = 1u8
+    while address <= this.limit {
+        if !this.used[address.to_u64()] {
+            this.used[address.to_u64()] = true
+            return .Some(address)
+        }
+        address += 1
+    }
+    .None
+}
+
+pub fn AddressPool.release(mut this: AddressPool, address: u8) {
+    if address != 0 && address <= this.limit {
+        this.used[address.to_u64()] = false
+    }
+}
+
+
+pub fn open_slot<T>(mut slots: Vec<T>, limit: u64, free: (T) -> bool, move value: T) -> Option<u8> {
+    if rs.position(slots, free) is .Some(index) {
+        slots[index] = value
+        return .Some(index.to_u8())
+    }
+    if slots.len() >= limit {
+        return .None
+    }
+    slots.push(move value)
+    .Some((slots.len() - 1).to_u8())
+}
+

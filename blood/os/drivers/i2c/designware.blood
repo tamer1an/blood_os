@@ -1,0 +1,349 @@
+namespace os.drivers.i2c.designware
+
+priv const IC_CON: u64 = 0x00
+
+priv const IC_TAR: u64 = 0x04
+
+priv const IC_DATA_CMD: u64 = 0x10
+
+priv const IC_SS_SCL_HCNT: u64 = 0x14
+
+priv const IC_SS_SCL_LCNT: u64 = 0x18
+
+priv const IC_FS_SCL_HCNT: u64 = 0x1C
+
+priv const IC_FS_SCL_LCNT: u64 = 0x20
+
+priv const IC_INTR_MASK: u64 = 0x30
+
+priv const IC_RAW_INTR_STAT: u64 = 0x34
+
+priv const IC_RX_TL: u64 = 0x38
+
+priv const IC_TX_TL: u64 = 0x3C
+
+priv const IC_CLR_RX_UNDER: u64 = 0x44
+
+priv const IC_CLR_RX_OVER: u64 = 0x48
+
+priv const IC_CLR_TX_OVER: u64 = 0x4C
+
+priv const IC_CLR_TX_ABRT: u64 = 0x54
+
+priv const IC_CLR_STOP_DET: u64 = 0x60
+
+priv const IC_CLR_START_DET: u64 = 0x64
+
+priv const IC_ENABLE: u64 = 0x6C
+
+priv const IC_STATUS: u64 = 0x70
+
+priv const IC_TXFLR: u64 = 0x74
+
+priv const IC_RXFLR: u64 = 0x78
+
+priv const IC_TX_ABRT_SOURCE: u64 = 0x80
+
+priv const IC_DMA_CR: u64 = 0x88
+
+priv const IC_ENABLE_STATUS: u64 = 0x9C
+
+priv const IC_COMP_PARAM_1: u64 = 0xF4
+
+priv const IC_COMP_VERSION: u64 = 0xF8
+
+priv const IC_COMP_TYPE: u64 = 0xFC
+
+priv const COMP_TYPE_DESIGNWARE: u32 = os.drivers.i2c.DESIGNWARE_COMPONENT
+
+priv const CON_MASTER: u32 = 0x0001
+
+priv const CON_SPEED_STANDARD: u32 = 0x0002
+
+priv const CON_SPEED_FAST: u32 = 0x0004
+
+priv const CON_SPEED_MASK: u32 = 0x0006
+
+priv const CON_10BIT_MASTER: u32 = 0x0010
+
+priv const CON_RESTART_ENABLE: u32 = 0x0020
+
+priv const CON_SLAVE_DISABLE: u32 = 0x0040
+
+priv const ENABLE_ENABLE: u32 = 0x0001
+
+priv const ENABLE_ABORT: u32 = 0x0002
+
+priv const STATUS_ACTIVITY: u32 = 0x0001
+
+priv const STATUS_TFNF: u32 = 0x0002
+
+priv const STATUS_RFNE: u32 = 0x0008
+
+priv const STATUS_MST_ACTIVITY: u32 = 0x0020
+
+priv const STATUS_BUSY: u32 = STATUS_ACTIVITY | STATUS_MST_ACTIVITY
+
+priv const RAW_TX_ABRT: u32 = 0x0040
+
+priv const RAW_STOP_DET: u32 = 0x0200
+
+priv const DATA_CMD_READ: u32 = 0x0100
+
+priv const DATA_CMD_STOP: u32 = 0x0200
+
+priv const DATA_CMD_RESTART: u32 = 0x0400
+
+priv const DISABLE_TIMEOUT_MS: u64 = 50
+
+priv const IDLE_TIMEOUT_MS: u64 = 50
+
+priv const TRANSACTION_BASE_MS: u64 = 100
+
+priv const TRANSACTION_PER_BYTE_MS: u64 = 1
+
+priv const SPIN_LIMIT: u32 = 4_000_000
+
+pub struct DesignWareI2c {
+    pub base: u64
+    pub rx_depth: u32
+}
+
+pub fn DesignWareI2c.new(base: u64) -> Result<DesignWareI2c, os.drivers.i2c.I2cError> needs { hw.Hw } {
+    let base = base
+    let comp: u32 = hw.Hw.r32(base + IC_COMP_TYPE)
+    if comp != COMP_TYPE_DESIGNWARE {
+        return .Err(os.drivers.i2c.I2cError.NotDesignWare)
+    }
+    let version: u32 = hw.Hw.r32(base + IC_COMP_VERSION)
+    let params: u32 = hw.Hw.r32(base + IC_COMP_PARAM_1)
+    let tx_depth = (params >> 16 & 0xFF) + 1
+    let rx_depth = (params >> 8 & 0xFF) + 1
+    let con: u32 = hw.Hw.r32(base + IC_CON)
+    let ss_h: u32 = hw.Hw.r32(base + IC_SS_SCL_HCNT)
+    let ss_l: u32 = hw.Hw.r32(base + IC_SS_SCL_LCNT)
+    let fs_h: u32 = hw.Hw.r32(base + IC_FS_SCL_HCNT)
+    let fs_l: u32 = hw.Hw.r32(base + IC_FS_SCL_LCNT)
+    let standard_ready = ss_h != 0 && ss_l != 0
+    let fast_ready = fs_h != 0 && fs_l != 0
+    let speed = con & CON_SPEED_MASK
+    let chosen: u32 = if speed == CON_SPEED_STANDARD && standard_ready {
+        CON_SPEED_STANDARD
+    } else if speed == CON_SPEED_FAST && fast_ready {
+        CON_SPEED_FAST
+    } else if standard_ready {
+        CON_SPEED_STANDARD
+    } else if fast_ready {
+        CON_SPEED_FAST
+    } else {
+        return .Err(os.drivers.i2c.I2cError.Unclocked)
+    }
+    let configured = con & ~(CON_SPEED_MASK | CON_10BIT_MASTER) | chosen | CON_MASTER | CON_RESTART_ENABLE | CON_SLAVE_DISABLE
+    let bus = DesignWareI2c { base, rx_depth }
+    bus.disable()?
+    bus.write_reg(IC_CON, configured)
+    bus.write_reg(IC_INTR_MASK, 0)
+    bus.write_reg(IC_RX_TL, 0)
+    bus.write_reg(IC_TX_TL, 0)
+    bus.write_reg(IC_DMA_CR, 0)
+    bus.clear()
+    bus.enable()
+    let t1 = if chosen == CON_SPEED_FAST {
+        "fast"
+    } else {
+        "standard"
+    }
+    os.utils.bootlog.log("I2C: DesignWare at 0x${rs.hex(base, 0)}, version 0x${rs.hex((version).to_u64(), 8)}, con 0x${rs.hex((configured).to_u64(), 4)}, speed ${t1}, ss ${ss_h}/${ss_l}, fs ${fs_h}/${fs_l}, fifo tx ${tx_depth}/rx ${rx_depth}\n")
+    .Ok(bus)
+}
+
+pub fn DesignWareI2c.write_reg(mut this: DesignWareI2c, offset: u64, value: u32) needs { hw.Hw } {
+    {
+        hw.Hw.w32(this.base + offset, value)
+    }
+    hw.Hw.mfence()
+}
+
+pub fn DesignWareI2c.read_reg(this: DesignWareI2c, offset: u64) -> u32 needs { hw.Hw } {
+    let value: u32 = hw.Hw.r32(this.base + offset)
+    hw.Hw.mfence()
+    value
+}
+
+pub fn DesignWareI2c.clear(mut this: DesignWareI2c) needs { hw.Hw } {
+    let _ = this.read_reg(IC_CLR_RX_UNDER)
+    let _ = this.read_reg(IC_CLR_RX_OVER)
+    let _ = this.read_reg(IC_CLR_TX_OVER)
+    let _ = this.read_reg(IC_CLR_TX_ABRT)
+    let _ = this.read_reg(IC_CLR_STOP_DET)
+    let _ = this.read_reg(IC_CLR_START_DET)
+}
+
+pub fn DesignWareI2c.drain_rx(mut this: DesignWareI2c) needs { hw.Hw } {
+    let guard: u32 = 0u32
+    while this.read_reg(IC_STATUS) & STATUS_RFNE != 0 && guard < this.rx_depth {
+        let _ = this.read_reg(IC_DATA_CMD)
+        guard = guard.saturating_add(1)
+    }
+}
+
+pub fn DesignWareI2c.disable(mut this: DesignWareI2c) -> Result<(), os.drivers.i2c.I2cError> needs { hw.Hw } {
+    this.write_reg(IC_ENABLE, 0)
+    let deadline = os.utils.timer.deadline_ms(DISABLE_TIMEOUT_MS)
+    if (wait_until(deadline, { => this.read_reg(IC_ENABLE_STATUS) & 1 == 0 })) {
+        .Ok(())
+    } else {
+        .Err(os.drivers.i2c.I2cError.Busy)
+    }
+}
+
+pub fn DesignWareI2c.enable(mut this: DesignWareI2c) needs { hw.Hw } {
+    this.write_reg(IC_ENABLE, ENABLE_ENABLE)
+    let deadline = os.utils.timer.deadline_ms(DISABLE_TIMEOUT_MS)
+    if (!wait_until(deadline, { => this.read_reg(IC_ENABLE_STATUS) & 1 != 0 })) {
+        os.utils.bootlog.log("I2C: controller enable status did not settle\n")
+    }
+}
+
+pub fn DesignWareI2c.wait_idle(mut this: DesignWareI2c) -> Result<(), os.drivers.i2c.I2cError> needs { hw.Hw } {
+    let deadline = os.utils.timer.deadline_ms(IDLE_TIMEOUT_MS)
+    if (wait_until(deadline, { => this.read_reg(IC_STATUS) & STATUS_BUSY == 0 })) {
+        .Ok(())
+    } else {
+        .Err(os.drivers.i2c.I2cError.Busy)
+    }
+}
+
+pub fn DesignWareI2c.recover(mut this: DesignWareI2c) needs { hw.Hw } {
+    if this.read_reg(IC_STATUS) & STATUS_MST_ACTIVITY != 0 {
+        this.write_reg(IC_ENABLE, ENABLE_ENABLE | ENABLE_ABORT)
+        let deadline = os.utils.timer.deadline_ms(DISABLE_TIMEOUT_MS)
+        let _ = wait_until(deadline, { => this.read_reg(IC_STATUS) & STATUS_MST_ACTIVITY == 0 })
+    }
+    let _ = this.disable()
+    this.drain_rx()
+    this.clear()
+    this.enable()
+}
+
+pub fn DesignWareI2c.snapshot(this: DesignWareI2c) -> os.drivers.i2c.I2cState needs { hw.Hw } {
+    os.drivers.i2c.I2cState {
+        status: this.read_reg(IC_STATUS),
+        enable: this.read_reg(IC_ENABLE_STATUS),
+        raw: this.read_reg(IC_RAW_INTR_STAT),
+        abort: this.read_reg(IC_TX_ABRT_SOURCE),
+        txflr: this.read_reg(IC_TXFLR),
+        rxflr: this.read_reg(IC_RXFLR),
+    }
+}
+
+pub fn DesignWareI2c.report_state(this: DesignWareI2c, reason: str, total: u64, received: u64) needs { hw.Hw } {
+    os.utils.bootlog.log("I2C: transfer ${reason}, ${total} B queued, ${received} B received, ${this.snapshot()}\n")
+}
+
+pub fn DesignWareI2c.transfer(mut this: DesignWareI2c, address: u8, write: [u8], mut read: [u8]) -> Result<(), os.drivers.i2c.I2cError> needs { hw.Hw } {
+    if address > 0x7F || write.is_empty() && read.is_empty() {
+        return .Err(os.drivers.i2c.I2cError.Invalid)
+    }
+    if this.wait_idle().is_err() {
+        this.recover()
+        if this.wait_idle().is_err() {
+            this.report_state("bus stuck", 0, 0)
+            return .Err(os.drivers.i2c.I2cError.Busy)
+        }
+    }
+    this.drain_rx()
+    this.clear()
+    this.write_reg(IC_TAR, address.to_u32())
+    let total = write.len() + read.len()
+    let deadline = os.utils.timer.deadline_ms(transaction_budget(total))
+    let issued: u64 = 0u64
+    let received: u64 = 0u64
+    let spins: u32 = 0u32
+    loop {
+        let raw = this.read_reg(IC_RAW_INTR_STAT)
+        if raw & RAW_TX_ABRT != 0 {
+            let source = this.read_reg(IC_TX_ABRT_SOURCE)
+            this.clear()
+            this.recover()
+            return .Err(os.drivers.i2c.I2cError.Abort(source))
+        }
+        let status = this.read_reg(IC_STATUS)
+        if issued < total && status & STATUS_TFNF != 0 {
+            let reading = issued >= write.len()
+            let room = os.drivers.i2c.pipeline.read_room(this.rx_depth, this.read_reg(IC_RXFLR))
+            let ready = !reading || os.drivers.i2c.pipeline.may_issue_read(room, issued.saturating_sub(write.len()).saturating_sub(received), read.len().saturating_sub(received))
+            if ready {
+                let command: u32 = if reading {
+                    DATA_CMD_READ
+                } else {
+                    write[issued].to_u32()
+                }
+                if issued == write.len() && !write.is_empty() {
+                    command |= DATA_CMD_RESTART
+                }
+                if issued + 1 == total {
+                    command |= DATA_CMD_STOP
+                }
+                this.write_reg(IC_DATA_CMD, command)
+                issued += 1
+            }
+        }
+        while received < read.len() && this.read_reg(IC_STATUS) & STATUS_RFNE != 0 {
+            read[received] = this.read_reg(IC_DATA_CMD).to_u8()
+            received += 1
+        }
+        let stop = raw & RAW_STOP_DET != 0
+        if os.drivers.i2c.pipeline.transfer_complete(issued, total, received, read.len(), stop) {
+            this.clear()
+            return .Ok(())
+        }
+        if os.drivers.i2c.pipeline.transfer_short(issued, total, received, read.len(), stop) {
+            this.report_state("short read", total, received)
+            this.recover()
+            return .Err(os.drivers.i2c.I2cError.Timeout)
+        }
+        if os.utils.timer.timeout_elapsed(deadline) || spins >= SPIN_LIMIT {
+            this.report_state("timeout", total, received)
+            this.recover()
+            return .Err(os.drivers.i2c.I2cError.Timeout)
+        }
+        spins = spins.saturating_add(1)
+        hw.Hw.pause()
+    }
+}
+
+
+pub fn DesignWareI2c.write(mut this: DesignWareI2c, address: u8, data: [u8]) -> Result<(), os.drivers.i2c.I2cError> needs { hw.Hw } {
+    let nothing: [u8; 1] = [0u8]
+    this.transfer(address, data, mut nothing[..0])
+}
+
+pub fn DesignWareI2c.read(mut this: DesignWareI2c, address: u8, mut read: [u8]) -> Result<(), os.drivers.i2c.I2cError> needs { hw.Hw } {
+    this.transfer(address, [], mut read)
+}
+
+pub fn DesignWareI2c.write_read(mut this: DesignWareI2c, address: u8, data: [u8], mut read: [u8]) -> Result<(), os.drivers.i2c.I2cError> needs { hw.Hw } {
+    this.transfer(address, data, mut read)
+}
+
+pub fn DesignWareI2c.state(this: DesignWareI2c) -> Option<os.drivers.i2c.I2cState> needs { hw.Hw } {
+    .Some(this.snapshot())
+}
+
+priv fn transaction_budget(total: u64) -> u64 {
+    TRANSACTION_BASE_MS + total * TRANSACTION_PER_BYTE_MS
+}
+
+priv fn wait_until(deadline: u64, check: () -> bool) -> bool needs { hw.Hw } {
+    let spins: u32 = 0u32
+    while !check() {
+        if os.utils.timer.timeout_elapsed(deadline) || spins >= SPIN_LIMIT {
+            return false
+        }
+        spins = spins.saturating_add(1)
+        hw.Hw.pause()
+    }
+    true
+}
+

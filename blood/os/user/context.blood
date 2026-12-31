@@ -1,0 +1,92 @@
+/// A user program's registers, in the order `hw_user_resume` reads them.
+namespace os.user.context
+
+@derive(Copy)
+pub struct UserContext {
+    pub rax: u64
+    pub rbx: u64
+    pub rcx: u64
+    pub rdx: u64
+    pub rsi: u64
+    pub rdi: u64
+    pub rbp: u64
+    pub r8: u64
+    pub r9: u64
+    pub r10: u64
+    pub r11: u64
+    pub r12: u64
+    pub r13: u64
+    pub r14: u64
+    pub r15: u64
+    pub rip: u64
+    pub cs: u64
+    pub rflags: u64
+    pub rsp: u64
+    pub ss: u64
+}
+
+pub const CONTEXT_BYTES: u64 = 160
+
+/// Where the vector and error code sit in the frame the entry code builds; the CPU's own five
+/// quadwords follow them.
+pub const FRAME_VECTOR: u64 = 120
+
+pub const FRAME_ERROR: u64 = 128
+
+pub const FRAME_IRET: u64 = 136
+
+pub fn UserContext.new(rip: u64, rsp: u64, rflags: u64, cs: u64, ss: u64) -> UserContext {
+    UserContext { rax: 0, rbx: 0, rcx: 0, rdx: 0, rsi: 0, rdi: 0, rbp: 0, r8: 0, r9: 0, r10: 0, r11: 0, r12: 0, r13: 0, r14: 0, r15: 0, rip, cs, rflags, rsp, ss }
+}
+
+priv fn read(general: u64, iret: u64) -> UserContext needs { hw.Hw } {
+    UserContext {
+        rax: hw.Hw.r64(general),
+        rbx: hw.Hw.r64(general + 8),
+        rcx: hw.Hw.r64(general + 16),
+        rdx: hw.Hw.r64(general + 24),
+        rsi: hw.Hw.r64(general + 32),
+        rdi: hw.Hw.r64(general + 40),
+        rbp: hw.Hw.r64(general + 48),
+        r8: hw.Hw.r64(general + 56),
+        r9: hw.Hw.r64(general + 64),
+        r10: hw.Hw.r64(general + 72),
+        r11: hw.Hw.r64(general + 80),
+        r12: hw.Hw.r64(general + 88),
+        r13: hw.Hw.r64(general + 96),
+        r14: hw.Hw.r64(general + 104),
+        r15: hw.Hw.r64(general + 112),
+        rip: hw.Hw.r64(iret),
+        cs: hw.Hw.r64(iret + 8),
+        rflags: hw.Hw.r64(iret + 16),
+        rsp: hw.Hw.r64(iret + 24),
+        ss: hw.Hw.r64(iret + 32),
+    }
+}
+
+/// The registers in an entry frame.
+pub fn from_frame(frame: u64) -> UserContext needs { hw.Hw } {
+    read(frame, frame + FRAME_IRET)
+}
+
+/// Writes the 20 quadwords at `addr`, without the vector and error an entry frame has.
+pub fn UserContext.store(this: UserContext, addr: u64) needs { hw.Hw } {
+    let words: [u64; 20] = [this.rax, this.rbx, this.rcx, this.rdx, this.rsi, this.rdi, this.rbp, this.r8, this.r9, this.r10, this.r11, this.r12, this.r13, this.r14, this.r15, this.rip, this.cs, this.rflags, this.rsp, this.ss]
+    for i in 0..20 {
+        hw.Hw.w64(addr + i * 8, words[i])
+    }
+}
+
+test "a stored context reads back in the same order" {
+    provide { hw.Hw } {
+        let addr = hw.Hw.dma_alloc(CONTEXT_BYTES, 16)
+        let c = UserContext.new(1, 2, 3, 4, 5)
+        c.rax = 6
+        c.r15 = 7
+        c.store(addr)
+        let back = read(addr, addr + 120)
+        assert back.rip == 1 && back.rsp == 2 && back.rflags == 3 && back.cs == 4 && back.ss == 5
+        assert back.rax == 6 && back.r15 == 7
+        hw.Hw.dma_free(addr)
+    }
+}

@@ -1,0 +1,457 @@
+/// The frame buffer and what is drawn into it.
+namespace os.drivers.display
+
+priv const PIXEL_BYTES: u64 = 4
+
+priv const MIN_WORD_PIXEL_BITS: u32 = 24
+
+@derive(Copy, Eq, Show)
+pub struct ChannelMask {
+    pub shift: u8
+    pub bits: u8
+}
+
+pub fn ChannelMask.new(mask: u32) -> ChannelMask {
+    if mask == 0 {
+        return ChannelMask { shift: 0, bits: 0 }
+    }
+    let shift = mask.trailing_zeros()
+    let bits = (~(mask >> shift)).trailing_zeros()
+    if shift + bits > 32 {
+        return ChannelMask { shift: 0, bits: 0 }
+    }
+    ChannelMask { shift: shift.to_u8(), bits: bits.to_u8() }
+}
+
+pub fn ChannelMask.is_valid(this: ChannelMask) -> bool {
+    this.bits > 0
+}
+
+pub fn ChannelMask.encode(this: ChannelMask, value: u8) -> u32 {
+    if this.bits == 0 {
+        return 0
+    }
+    let max: u32 = if this.bits >= 32 {
+        std.u32.MAX
+    } else {
+        (1u32 << this.bits.to_u32()) - 1
+    }
+    let scaled = ((value.to_u64() * max.to_u64() + 127) / 255).to_u32()
+    scaled << this.shift.to_u32()
+}
+
+
+@derive(Copy, Eq, Show)
+pub enum KernelPixelFormat {
+    Rgb
+    Bgr
+    Masked { red: ChannelMask, green: ChannelMask, blue: ChannelMask }
+}
+
+pub fn KernelPixelFormat.from_masks(red: u32, green: u32, blue: u32) -> KernelPixelFormat {
+    KernelPixelFormat.Masked {
+        red: ChannelMask.new(red),
+        green: ChannelMask.new(green),
+        blue: ChannelMask.new(blue),
+    }
+}
+
+pub fn KernelPixelFormat.is_supported(this: KernelPixelFormat) -> bool {
+    match this {
+        KernelPixelFormat.Masked { red, green, blue } => {
+            let total = red.bits.to_u32() + green.bits.to_u32() + blue.bits.to_u32()
+            red.is_valid() && green.is_valid() && blue.is_valid() && total >= MIN_WORD_PIXEL_BITS
+        }
+        _ => true
+    }
+}
+
+pub fn KernelPixelFormat.label(this: KernelPixelFormat) -> str {
+    match this {
+        KernelPixelFormat.Rgb => "RGB"
+        KernelPixelFormat.Bgr => "BGR"
+        KernelPixelFormat.Masked { .. } => "bitmask"
+    }
+}
+
+pub fn KernelPixelFormat.decode_word(this: KernelPixelFormat, word: u32) -> common.palette.Rgb {
+    match this {
+        KernelPixelFormat.Rgb => common.palette.rgb(word.to_u8(), (word >> 8).to_u8(), (word >> 16).to_u8())
+        KernelPixelFormat.Bgr => common.palette.rgb((word >> 16).to_u8(), (word >> 8).to_u8(), word.to_u8())
+        KernelPixelFormat.Masked { red, green, blue } => common.palette.rgb(os.boot_gfx.unpack_channel(word, red.shift, red.bits), os.boot_gfx.unpack_channel(word, green.shift, green.bits), os.boot_gfx.unpack_channel(word, blue.shift, blue.bits))
+    }
+}
+
+
+@derive(Copy, Show)
+pub struct FrameBufferConfig {
+    pub base: u64
+    pub size: u64
+    pub width: u64
+    pub height: u64
+    pub stride: u64
+    pub format: KernelPixelFormat
+}
+
+pub fn FrameBufferConfig.frame_bytes(this: FrameBufferConfig) -> u64 {
+    this.stride.saturating_mul(this.height).saturating_mul(PIXEL_BYTES)
+}
+
+pub fn FrameBufferConfig.pixel_word(this: FrameBufferConfig, color: common.palette.Rgb) -> u32 {
+    let (r, g, b) = (color.r, color.g, color.b)
+    match this.format {
+        KernelPixelFormat.Rgb => r.to_u32() | g.to_u32() << 8 | b.to_u32() << 16
+        KernelPixelFormat.Bgr => b.to_u32() | g.to_u32() << 8 | r.to_u32() << 16
+        KernelPixelFormat.Masked { red, green, blue } => {
+            red.encode(r) | green.encode(g) | blue.encode(b)
+        }
+    }
+}
+
+
+priv const CYAN_X: i32 = 840
+
+priv const CYAN_Y: i32 = 220
+
+priv const BLUE_X: i32 = 140
+
+priv const BLUE_Y: i32 = 900
+
+priv const GLOW_R2: u32 = 1u32 << 18
+
+priv const CYAN_STRENGTH: u32 = 46
+
+priv const BLUE_STRENGTH: u32 = 58
+
+priv const GLOW_TABLE_SIDE: u64 = 64
+
+priv fn glow_alpha_shift(distance: u32, limit: u32, strength: u32) -> u32 {
+    if distance >= limit {
+        0
+    } else {
+        (limit - distance) * strength >> 18
+    }
+}
+
+priv fn mix_const(base: u8, glow: u8, alpha: u32) -> u8 {
+    let value = base.to_u32() * (255 - alpha) + glow.to_u32() * alpha
+    ((value + 127) / 255).to_u8()
+}
+
+/// Every mix of the two glows, ready to store.
+priv fn build_glow_table(format: KernelPixelFormat) -> [u32; 4096] {
+    let base = common.palette.BACKGROUND
+    let table: [u32; 4096] = [0u32; 4096]
+    let cyan: u64 = 0u64
+    while cyan < GLOW_TABLE_SIDE {
+        let blue: u64 = 0u64
+        while blue < GLOW_TABLE_SIDE {
+            let r = mix_const(base.r, common.palette.GLOW_CYAN.r, cyan.to_u32())
+            let g = mix_const(base.g, common.palette.GLOW_CYAN.g, cyan.to_u32())
+            let b = mix_const(base.b, common.palette.GLOW_CYAN.b, cyan.to_u32())
+            r = mix_const(r, common.palette.GLOW_BLUE.r, blue.to_u32())
+            g = mix_const(g, common.palette.GLOW_BLUE.g, blue.to_u32())
+            b = mix_const(b, common.palette.GLOW_BLUE.b, blue.to_u32())
+            table[cyan * GLOW_TABLE_SIDE + blue] = glow_word(r.to_u32() | g.to_u32() << 8 | b.to_u32() << 16, format)
+            blue += 1
+        }
+        cyan += 1
+    }
+    table
+}
+
+priv fn glow_word(packed: u32, format: KernelPixelFormat) -> u32 {
+    match format {
+        KernelPixelFormat.Rgb => packed
+        KernelPixelFormat.Bgr => {
+            (packed & 0x0000_00FF) << 16 | packed & 0x0000_FF00 | (packed & 0x00FF_0000) >> 16
+        }
+        KernelPixelFormat.Masked { red, green, blue } => {
+            red.encode(packed.to_u8()) | green.encode((packed >> 8 & 0xFF).to_u8()) | blue.encode((packed >> 16 & 0xFF).to_u8())
+        }
+    }
+}
+
+/// The screen. Drawing goes to `target` - the copy in ordinary memory when there is one - and
+/// reaches the screen with a flush. `background` holds the finished background picture, or is 0.
+@derive(Copy)
+pub struct KernelDisplay {
+    pub fb: FrameBufferConfig
+    pub target: u64
+    pub background: u64
+}
+
+pub fn KernelDisplay.new(fb: FrameBufferConfig, backbuffer: u64, background: u64) -> KernelDisplay {
+    KernelDisplay { fb, target: if backbuffer == 0 { fb.base } else { backbuffer }, background }
+}
+
+/// Draws straight to the screen, for when nothing else can be trusted any more.
+pub fn KernelDisplay.direct(fb: FrameBufferConfig) -> KernelDisplay {
+    KernelDisplay { fb, target: fb.base, background: 0 }
+}
+
+pub fn KernelDisplay.width(this: KernelDisplay) -> i32 {
+    this.fb.width.to_i32()
+}
+
+pub fn KernelDisplay.height(this: KernelDisplay) -> i32 {
+    this.fb.height.to_i32()
+}
+
+/// Byte offset of a pixel that is known to be on the screen.
+priv fn KernelDisplay.offset(this: KernelDisplay, x: u64, y: u64) -> u64 {
+    (y * this.fb.stride + x) * PIXEL_BYTES
+}
+
+/// The part of a rectangle that is on the screen.
+priv fn KernelDisplay.clip(this: KernelDisplay, x: i32, y: i32, w: i32, h: i32) -> Option<(u64, u64, u64, u64)> {
+    let x0 = std.num.max(x, 0)
+    let y0 = std.num.max(y, 0)
+    let x1 = std.num.min(x.saturating_add(w), this.width())
+    let y1 = std.num.min(y.saturating_add(h), this.height())
+    if x1 <= x0 || y1 <= y0 {
+        return .None
+    }
+    .Some((x0.to_u64(), y0.to_u64(), (x1 - x0).to_u64(), (y1 - y0).to_u64()))
+}
+
+/// `len` pixels of one row, cut to the screen.
+pub fn KernelDisplay.span(this: KernelDisplay, x: i32, y: i32, len: i32, word: u32) needs { hw.Hw } {
+    let x0 = std.num.max(x, 0)
+    let x1 = std.num.min(x.saturating_add(len), this.width())
+    if y >= 0 && y < this.height() && x0 < x1 {
+        hw.Hw.fill32(this.target + this.offset(x0.to_u64(), y.to_u64()), word, (x1 - x0).to_u64())
+    }
+}
+
+pub fn KernelDisplay.fill_rect(this: KernelDisplay, x: i32, y: i32, w: i32, h: i32, color: common.palette.Rgb) needs { hw.Hw } {
+    if this.clip(x, y, w, h) is .Some((x0, y0, cols, rows)) {
+        let word = this.fb.pixel_word(color)
+        for row in y0..y0 + rows {
+            hw.Hw.fill32(this.target + this.offset(x0, row), word, cols)
+        }
+    }
+}
+
+/// Paints the background of the active theme into `background`; call after the theme changed.
+pub fn KernelDisplay.prepare_background(this: KernelDisplay) needs { hw.Hw } {
+    if this.background != 0 {
+        this.paint_background(this.background, 0, 0, this.fb.width, this.fb.height)
+    }
+}
+
+pub fn KernelDisplay.fill_background(this: KernelDisplay) needs { hw.Hw } {
+    this.fill_background_rect(0, 0, this.width(), this.height())
+}
+
+pub fn KernelDisplay.fill_background_rect(this: KernelDisplay, x: i32, y: i32, w: i32, h: i32) needs { hw.Hw } {
+    let .Some((x0, y0, cols, rows)) = this.clip(x, y, w, h) else {
+        return
+    }
+    if this.background == 0 {
+        this.paint_background(this.target, x0, y0, cols, rows)
+        return
+    }
+    for row in y0..y0 + rows {
+        let at = this.offset(x0, row)
+        hw.Hw.mem_copy(this.target + at, this.background + at, cols * PIXEL_BYTES)
+    }
+}
+
+priv fn KernelDisplay.paint_background(this: KernelDisplay, to: u64, x: u64, y: u64, w: u64, h: u64) needs { hw.Hw } {
+    let palette = os.terminal.theme.active()
+    if !palette.gradient {
+        let word = this.fb.pixel_word(palette.background)
+        for row in y..y + h {
+            hw.Hw.fill32(to + this.offset(x, row), word, w)
+        }
+        return
+    }
+    let table = build_glow_table(this.fb.format)
+    let scale_x = (1024u64 << 16) / std.num.max(this.fb.width, 1)
+    let scale_y = (1024u64 << 16) / std.num.max(this.fb.height, 1)
+    for cy in y..y + h {
+        let ny = (cy * scale_y >> 16).to_i32()
+        let dy_cyan_sq = ((ny - CYAN_Y) * (ny - CYAN_Y)).to_u32()
+        let dy_blue_sq = ((ny - BLUE_Y) * (ny - BLUE_Y)).to_u32()
+        let at = this.offset(x, cy)
+        for cx in x..x + w {
+            let nx = (cx * scale_x >> 16).to_i32()
+            let cyan = glow_alpha_shift(((nx - CYAN_X) * (nx - CYAN_X)).to_u32() + dy_cyan_sq, GLOW_R2, CYAN_STRENGTH).to_u64()
+            let blue = glow_alpha_shift(((nx - BLUE_X) * (nx - BLUE_X)).to_u32() + dy_blue_sq, GLOW_R2, BLUE_STRENGTH).to_u64()
+            hw.Hw.w32(to + at, table[cyan * GLOW_TABLE_SIDE + blue])
+            at += PIXEL_BYTES
+        }
+    }
+}
+
+priv fn KernelDisplay.mix(this: KernelDisplay, x: i32, y: i32, color: common.palette.Rgb, alpha: u8, f: (u8, u8, u8) -> u8) needs { hw.Hw } {
+    if alpha == 0 || x < 0 || y < 0 || x >= this.width() || y >= this.height() {
+        return
+    }
+    let at = this.target + this.offset(x.to_u64(), y.to_u64())
+    let under = this.fb.format.decode_word(hw.Hw.r32(at))
+    hw.Hw.w32(at, this.fb.pixel_word(common.palette.rgb(f(under.r, color.r, alpha), f(under.g, color.g, alpha), f(under.b, color.b, alpha))))
+}
+
+pub fn KernelDisplay.blend_pixel(this: KernelDisplay, x: i32, y: i32, color: common.palette.Rgb, alpha: u8) needs { hw.Hw } {
+    this.mix(x, y, color, alpha, { a, b, c => os.boot_gfx.blend_u8(a, b, c) })
+}
+
+pub fn KernelDisplay.add_pixel(this: KernelDisplay, x: i32, y: i32, color: common.palette.Rgb, alpha: u8) needs { hw.Hw } {
+    this.mix(x, y, color, alpha, { a, b, c => os.boot_gfx.add_u8(a, b, c) })
+}
+
+/// Shows a rectangle of the copy in memory.
+pub fn KernelDisplay.flush_rect(this: KernelDisplay, x: i32, y: i32, w: i32, h: i32) needs { hw.Hw } {
+    if this.target == this.fb.base {
+        return
+    }
+    if this.clip(x, y, w, h) is .Some((x0, y0, cols, rows)) {
+        for row in y0..y0 + rows {
+            let at = this.offset(x0, row)
+            hw.Hw.mem_copy(this.fb.base + at, this.target + at, cols * PIXEL_BYTES)
+        }
+    }
+}
+
+pub fn KernelDisplay.flush_all(this: KernelDisplay) needs { hw.Hw } {
+    this.flush_rect(0, 0, this.width(), this.height())
+}
+
+/// What a rectangle looks like now; `restore_rect` puts it back.
+pub struct Saved {
+    pub x: u64
+    pub y: u64
+    pub w: u64
+    pub h: u64
+    pub bytes: Vec<u8>
+}
+
+pub fn KernelDisplay.save_rect(this: KernelDisplay, x: i32, y: i32, w: i32, h: i32) -> Option<Saved> needs { hw.Hw } {
+    let (x0, y0, cols, rows) = this.clip(x, y, w, h)?
+    let line = cols * PIXEL_BYTES
+    let bytes: Vec<u8> = Vec.filled(line * rows, 0u8)
+    for row in 0..rows {
+        hw.Hw.mem_get(this.target + this.offset(x0, y0 + row), mut bytes[row * line..(row + 1) * line])
+    }
+    .Some(Saved { x: x0, y: y0, w: cols, h: rows, bytes })
+}
+
+pub fn KernelDisplay.restore_rect(this: KernelDisplay, saved: Saved) needs { hw.Hw } {
+    let line = saved.w * PIXEL_BYTES
+    for row in 0..saved.h {
+        hw.Hw.mem_put(this.target + this.offset(saved.x, saved.y + row), saved.bytes[row * line..(row + 1) * line])
+    }
+}
+
+/// A frame of `t` pixels just inside the rectangle.
+pub fn KernelDisplay.stroke_rect(this: KernelDisplay, x: i32, y: i32, w: i32, h: i32, t: i32, color: common.palette.Rgb) needs { hw.Hw } {
+    this.fill_rect(x, y, w, t, color)
+    this.fill_rect(x, y + h - t, w, t, color)
+    this.fill_rect(x, y + t, t, h - 2 * t, color)
+    this.fill_rect(x + w - t, y + t, t, h - 2 * t, color)
+}
+
+/// How far row `row` of a corner with radius `r` is moved in, for rows counted from the edge.
+priv fn inset(r: i32, row: i32) -> i32 {
+    // Distances are doubled, so that pixel centres are whole numbers.
+    let dy = 2 * (r - row) - 1
+    let dx = common.math.isqrt((4 * r * r - dy * dy).to_u32()).to_i32()
+    r - (dx + 1) / 2
+}
+
+/// A filled rectangle with round corners.
+pub fn KernelDisplay.fill_round(this: KernelDisplay, x: i32, y: i32, w: i32, h: i32, radius: i32, color: common.palette.Rgb) needs { hw.Hw } {
+    let r = std.num.clamp(radius, 0, std.num.min(w, h) / 2)
+    let word = this.fb.pixel_word(color)
+    for row in 0..r {
+        let cut = inset(r, row)
+        this.span(x + cut, y + row, w - 2 * cut, word)
+        this.span(x + cut, y + h - 1 - row, w - 2 * cut, word)
+    }
+    this.fill_rect(x, y + r, w, h - 2 * r, color)
+}
+
+/// Its outline, `t` pixels wide, drawn inwards.
+pub fn KernelDisplay.stroke_round(this: KernelDisplay, x: i32, y: i32, w: i32, h: i32, radius: i32, t: i32, color: common.palette.Rgb) needs { hw.Hw } {
+    let r = std.num.clamp(radius, 0, std.num.min(w, h) / 2)
+    let inner = std.num.max(r - t, 0)
+    let word = this.fb.pixel_word(color)
+    for row in 0..h {
+        let edge = std.num.min(row, h - 1 - row)
+        let out = if edge < r { inset(r, edge) } else { 0 }
+        if edge < t {
+            this.span(x + out, y + row, w - 2 * out, word)
+            continue
+        }
+        let hole = t + (if edge - t < inner { inset(inner, edge - t) } else { 0 })
+        this.span(x + out, y + row, hole - out, word)
+        this.span(x + w - hole, y + row, hole - out, word)
+    }
+}
+
+pub fn KernelDisplay.fill_circle(this: KernelDisplay, x: i32, y: i32, diameter: i32, color: common.palette.Rgb) needs { hw.Hw } {
+    this.fill_round(x, y, diameter, diameter, diameter, color)
+    if diameter % 2 == 1 && diameter > 1 {
+        this.fill_rect(x, y + diameter / 2, diameter, 1, color)
+    }
+}
+
+pub fn KernelDisplay.stroke_circle(this: KernelDisplay, x: i32, y: i32, diameter: i32, t: i32, color: common.palette.Rgb) needs { hw.Hw } {
+    this.stroke_round(x, y, diameter, diameter, diameter, t, color)
+}
+
+/// A straight line of `t` pixels width between two points, both included.
+pub fn KernelDisplay.line(this: KernelDisplay, x0: i32, y0: i32, x1: i32, y1: i32, t: i32, color: common.palette.Rgb) needs { hw.Hw } {
+    let dx = rs.abs_i32(x1 - x0)
+    let dy = rs.abs_i32(y1 - y0)
+    let steps = std.num.max(dx, dy)
+    let half = (t - 1) / 2
+    for i in 0..steps + 1 {
+        let x = if steps == 0 { x0 } else { x0 + (2 * (x1 - x0) * i + (if x1 < x0 { -steps } else { steps })) / (2 * steps) }
+        let y = if steps == 0 { y0 } else { y0 + (2 * (y1 - y0) * i + (if y1 < y0 { -steps } else { steps })) / (2 * steps) }
+        // Thickness goes across the main direction.
+        if dx >= dy {
+            this.fill_rect(x, y - half, 1, t, color)
+        } else {
+            this.fill_rect(x - half, y, t, 1, color)
+        }
+    }
+}
+
+test "drawing outside the screen changes nothing" {
+    provide { hw.Hw } {
+        let addr = hw.Hw.dma_alloc(16 * 8 * 4 + 64, 64)
+        hw.Hw.w32(addr + 16 * 8 * 4, 0xABCD)
+        let d = KernelDisplay.direct(FrameBufferConfig { base: addr, size: 16 * 8 * 4, width: 16, height: 8, stride: 16, format: .Bgr })
+        let white = common.palette.rgb(255, 255, 255)
+        d.fill_rect(-5, -5, 7, 7, white)
+        assert hw.Hw.r32(addr) == 0xFF_FFFF && hw.Hw.r32(addr + 8) == 0 && hw.Hw.r32(addr + 2 * 64) == 0
+        d.fill_rect(14, 6, std.i32.MAX, std.i32.MAX, white)
+        d.fill_rect(100, 100, 5, 5, white)
+        d.fill_rect(0, 0, -3, 4, white)
+        d.fill_round(-3, 2, 30, 30, 9, white)
+        d.line(-10, -10, 40, 30, 3, white)
+        d.stroke_circle(10, 3, 12, 2, white)
+        d.blend_pixel(16, 7, white, 9)
+        assert d.save_rect(16, 0, 4, 4).is_none()
+        assert hw.Hw.r32(addr + 16 * 8 * 4) == 0xABCD
+        hw.Hw.dma_free(addr)
+    }
+}
+
+test "a saved rectangle comes back" {
+    provide { hw.Hw } {
+        let addr = hw.Hw.dma_alloc(16 * 8 * 4, 64)
+        let d = KernelDisplay.direct(FrameBufferConfig { base: addr, size: 16 * 8 * 4, width: 16, height: 8, stride: 16, format: .Rgb })
+        let before = hw.bytes(addr, 16 * 8 * 4)
+        let saved = rs.unwrap(d.save_rect(12, 5, 9, 9))
+        d.fill_circle(9, 2, 9, common.palette.rgb(1, 2, 3))
+        d.restore_rect(saved)
+        d.fill_rect(0, 0, 12, 8, common.palette.rgb(0, 0, 0))
+        d.fill_rect(12, 0, 4, 5, common.palette.rgb(0, 0, 0))
+        assert hw.bytes(addr, 16 * 8 * 4) == before
+        hw.Hw.dma_free(addr)
+    }
+}

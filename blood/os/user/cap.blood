@@ -1,0 +1,47 @@
+namespace os.user.cap
+
+pub const CAP_SYS_BOOT: u64 = 1
+
+pub const CAP_SYS_RAWIO: u64 = 2
+
+pub const CAP_SYS_MOUNT: u64 = 4
+
+pub const CAP_SYS_TIME: u64 = 8
+
+pub const CAP_KILL: u64 = 16
+
+pub const CAP_SYS_PTRACE: u64 = 32
+
+pub const CAP_SYS_TTY_CONFIG: u64 = 64
+
+@derive(Copy, Eq, Show)
+pub struct CapSet {
+    pub f0: u64
+}
+
+pub const CapSet.KNOWN: u64 = CAP_SYS_BOOT | CAP_SYS_RAWIO | CAP_SYS_MOUNT | CAP_SYS_TIME | CAP_KILL | CAP_SYS_PTRACE | CAP_SYS_TTY_CONFIG
+pub fn CapSet.all_() -> CapSet {
+    CapSet { f0: CapSet.KNOWN }
+}
+
+pub fn CapSet.from_bits(bits: u64) -> CapSet {
+    CapSet { f0: bits & CapSet.KNOWN }
+}
+
+pub fn CapSet.bits(this: CapSet) -> u64 {
+    this.f0
+}
+
+pub fn CapSet.contains(this: CapSet, capability: u64) -> bool {
+    capability != 0 && this.f0 & capability == capability
+}
+
+pub fn CapSet.drop_bits(mut this: CapSet, mask: u64) -> bool {
+    if mask & ~CapSet.KNOWN != 0 {
+        return false
+    }
+    this.f0 &= ~mask
+    true
+}
+
+

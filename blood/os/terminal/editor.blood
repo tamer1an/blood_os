@@ -1,0 +1,352 @@
+namespace os.terminal.editor
+
+pub const EDITOR_MAX_BYTES: u64 = 256u64 * 1024
+
+priv const TAB_SPACES: u64 = 4
+
+@derive(Copy, Eq, Show)
+pub enum EditorError {
+    TooLarge
+    Binary
+}
+
+@derive(Show)
+pub struct Editor {
+    pub path: str
+    pub lines: Vec<str>
+    pub row: u64
+    pub col: u64
+    pub scroll: u64
+    pub bytes: u64
+    pub modified: bool
+}
+
+pub fn Editor.from_bytes(move path: str, data: [u8]) -> Result<Editor, EditorError> {
+    if data.len() > EDITOR_MAX_BYTES {
+        return .Err(EditorError.TooLarge)
+    }
+    let text: str = rs.from_utf8(data).map_err({ move _ => EditorError.Binary })?
+    let normalized: str = std.text.with_capacity(text.len())
+    let after_cr = false
+    for ch in rs.str_chars(text) {
+        if ch == '\n' && after_cr {
+            after_cr = false
+            continue
+        }
+        after_cr = ch == '\r'
+        match ch {
+            '\r' => normalized.push_scalar('\n')
+            '\t' => {
+                for _ in 0..TAB_SPACES {
+                    normalized.push_scalar(' ')
+                }
+            }
+            '\n' => normalized.push_scalar('\n')
+            ch if rs.char_is_control(ch) => return .Err(EditorError.Binary)
+            ch => normalized.push_scalar(ch)
+        }
+    }
+    if normalized.len() > EDITOR_MAX_BYTES {
+        return .Err(EditorError.TooLarge)
+    }
+    let v3 = rs.str_split(normalized, "\n")
+    let lines: Vec<str> = [x1.clone() for x1 in v3]
+    if lines.is_empty() {
+        lines.push(rs.empty_str())
+    }
+    let bytes = normalized.len()
+    .Ok(Editor { path, lines, row: 0, col: 0, scroll: 0, bytes, modified: false })
+}
+
+pub fn Editor.to_bytes(this: Editor) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(this.bytes)
+    for index in 0..this.lines.len() {
+        let line = this.lines[index]
+        if index > 0 {
+            out.push('\n')
+        }
+        out.push_bytes(line)
+    }
+    out
+}
+
+pub fn Editor.path(this: Editor) -> str {
+    this.path.clone()
+}
+
+pub fn Editor.modified(this: Editor) -> bool {
+    this.modified
+}
+
+pub fn Editor.mark_saved(mut this: Editor) {
+    this.modified = false
+}
+
+pub fn Editor.row(this: Editor) -> u64 {
+    this.row
+}
+
+pub fn Editor.col(this: Editor) -> u64 {
+    this.col
+}
+
+pub fn Editor.scroll(this: Editor) -> u64 {
+    this.scroll
+}
+
+pub fn Editor.line_count(this: Editor) -> u64 {
+    this.lines.len()
+}
+
+pub fn Editor.line(this: Editor, index: u64) -> str {
+    rs.at(this.lines, index) ?? rs.empty_str()
+}
+
+pub fn Editor.insert_char(mut this: Editor, ch: u32) -> bool {
+    if rs.char_is_control(ch) {
+        return false
+    }
+    if this.bytes + rs.char_len_utf8(ch) > EDITOR_MAX_BYTES {
+        return false
+    }
+    if !os.terminal.line_edit.insert(mut this.lines[this.row], mut this.col, ch, std.u64.MAX) {
+        return false
+    }
+    this.bytes += rs.char_len_utf8(ch)
+    this.modified = true
+    true
+}
+
+pub fn Editor.insert_spaces(mut this: Editor, count: u64) -> bool {
+    let inserted: bool = false
+    for _ in 0..count {
+        if !this.insert_char(' ') {
+            break
+        }
+        inserted = true
+    }
+    inserted
+}
+
+pub fn Editor.insert_text(mut this: Editor, text: str) -> bool {
+    let room = EDITOR_MAX_BYTES.saturating_sub(this.bytes)
+    if room == 0 {
+        return false
+    }
+    let normalized = normalize_paste(text, room)
+    if normalized.is_empty() {
+        return false
+    }
+    this.bytes += normalized.len()
+    this.modified = true
+    let v1 = rs.str_split(normalized, "\n")
+    let first = v1[0].clone()
+    let rest: Vec<str> = [part.clone() for part in v1[1..]]
+    let tail = rs.str_split_off(mut this.lines[this.row], this.col)
+    this.lines[this.row].push(first)
+    this.col = this.lines[this.row].len()
+    if rest.is_empty() {
+        this.lines[this.row].push(tail)
+        return true
+    }
+    let inserted: Vec<str> = Vec.with_capacity(rest.len())
+    for index in 0..rest.len() {
+        let part = rest[index]
+        let value = part.clone()
+        if index + 1 == rest.len() {
+            value.push(tail)
+        }
+        inserted.push(move value)
+    }
+    let insert_at = this.row + 1
+    this.row += rest.len()
+    this.col = rs.map_or(rs.last(rest), 0, { part => part.len() })
+    rs.splice_in(mut this.lines, insert_at, move inserted)
+    true
+}
+
+pub fn Editor.newline(mut this: Editor) -> bool {
+    if this.bytes + 1 > EDITOR_MAX_BYTES {
+        return false
+    }
+    let tail = rs.str_split_off(mut this.lines[this.row], this.col)
+    rs.insert(mut this.lines, this.row + 1, move tail)
+    this.row += 1
+    this.col = 0
+    this.bytes += 1
+    this.modified = true
+    true
+}
+
+pub fn Editor.backspace(mut this: Editor) -> bool {
+    let before = this.lines[this.row].len()
+    if os.terminal.line_edit.backspace(mut this.lines[this.row], mut this.col) {
+        this.bytes -= before - this.lines[this.row].len()
+        this.modified = true
+        return true
+    }
+    if this.row == 0 {
+        return false
+    }
+    let line = rs.remove(mut this.lines, this.row)
+    this.row -= 1
+    this.col = this.lines[this.row].len()
+    this.lines[this.row].push(line)
+    this.bytes -= 1
+    this.modified = true
+    true
+}
+
+pub fn Editor.delete(mut this: Editor) -> bool {
+    let before = this.lines[this.row].len()
+    if os.terminal.line_edit.delete(mut this.lines[this.row], mut this.col) {
+        this.bytes -= before - this.lines[this.row].len()
+        this.modified = true
+        return true
+    }
+    if this.row + 1 >= this.lines.len() {
+        return false
+    }
+    let next = rs.remove(mut this.lines, this.row + 1)
+    this.lines[this.row].push(next)
+    this.bytes -= 1
+    this.modified = true
+    true
+}
+
+pub fn Editor.left(mut this: Editor) -> bool {
+    if this.col > 0 {
+        this.col = os.terminal.line_edit.prev_boundary(this.lines[this.row], this.col)
+        return true
+    }
+    if this.row == 0 {
+        return false
+    }
+    this.row -= 1
+    this.col = this.lines[this.row].len()
+    true
+}
+
+pub fn Editor.right(mut this: Editor) -> bool {
+    if this.col < this.lines[this.row].len() {
+        this.col = os.terminal.line_edit.next_boundary(this.lines[this.row], this.col)
+        return true
+    }
+    if this.row + 1 >= this.lines.len() {
+        return false
+    }
+    this.row += 1
+    this.col = 0
+    true
+}
+
+pub fn Editor.home(mut this: Editor) -> bool {
+    if this.col == 0 {
+        return false
+    }
+    this.col = 0
+    true
+}
+
+pub fn Editor.end(mut this: Editor) -> bool {
+    let end = this.lines[this.row].len()
+    if this.col == end {
+        return false
+    }
+    this.col = end
+    true
+}
+
+pub fn Editor.up(mut this: Editor) -> bool {
+    if this.row == 0 {
+        return false
+    }
+    this.move_row(this.row - 1)
+}
+
+pub fn Editor.down(mut this: Editor) -> bool {
+    if this.row + 1 >= this.lines.len() {
+        return false
+    }
+    this.move_row(this.row + 1)
+}
+
+pub fn Editor.move_row(mut this: Editor, row: u64) -> bool {
+    let column = char_count(this.lines[this.row], this.col)
+    this.row = row
+    this.col = byte_at_char(this.lines[this.row], column)
+    true
+}
+
+pub fn Editor.click(mut this: Editor, row: u64, x: i32, width: (u32) -> i32) -> bool {
+    let row = std.num.min(row, this.lines.len().saturating_sub(1))
+    let line: str = this.lines[row]
+    let col = os.terminal.line_edit.cursor_at_x(line, 0, line.len(), x, width)
+    let changed = row != this.row || col != this.col
+    this.row = row
+    this.col = col
+    changed
+}
+
+pub fn Editor.ensure_visible(mut this: Editor, rows: u64) -> bool {
+    let rows = std.num.max(rows, 1)
+    let previous = this.scroll
+    if this.row < this.scroll {
+        this.scroll = this.row
+    } else if this.row >= this.scroll + rows {
+        this.scroll = this.row + 1 - rows
+    }
+    let max_scroll = this.lines.len().saturating_sub(rows)
+    if this.scroll > max_scroll {
+        this.scroll = max_scroll
+    }
+    this.scroll != previous
+}
+
+pub fn Editor.bytes(this: Editor) -> u64 {
+    this.bytes
+}
+
+
+priv fn char_count(text: str, byte: u64) -> u64 {
+    let v1 = rs.str_chars(text[..std.num.min(byte, text.len())])
+    v1.len()
+}
+
+priv fn byte_at_char(text: str, index: u64) -> u64 {
+    let v1 = rs.str_char_indices(text)
+    if index < v1.len() { v1[index].0 } else { text.len() }
+}
+
+priv fn normalize_paste(text: str, room: u64) -> str {
+    let out: str = rs.empty_str()
+    let prev_cr: bool = false
+    let v1 = rs.str_chars(text)
+    for ch in v1 {
+        if ch == '\n' && prev_cr {
+            prev_cr = false
+            continue
+        }
+        prev_cr = ch == '\r'
+        let cost: u64 = match ch {
+            '\r' | '\n' => 1
+            '\t' => TAB_SPACES
+            c if rs.char_is_control(c) => continue
+            c => rs.char_len_utf8(c)
+        }
+        if out.len() + cost > room {
+            break
+        }
+        match ch {
+            '\r' | '\n' => out.push_scalar('\n')
+            '\t' => {
+                for _ in 0..TAB_SPACES {
+                    out.push_scalar(' ')
+                }
+            }
+            c => out.push_scalar(c)
+        }
+    }
+    out
+}
+

@@ -1,0 +1,79 @@
+/// Bytes on their way from the keyboard to the running program.
+namespace os.services.input
+
+priv const INPUT_LIMIT: u64 = 4096
+
+pub const INPUT: hw.Lock<Vec<u8>> = hw.Lock<Vec<u8>> { slot: 243, key: std.hot.box_key<Vec<u8>>() }
+
+pub const KEYS_SEEN: hw.AtomicU64 = hw.AtomicU64 { slot: 3050 }
+
+/// Bytes past the limit are dropped.
+pub fn push_bytes(bytes: [u8]) needs { hw.Hw } {
+    INPUT.with({ mut buffer => buffer.push_bytes(bytes[..std.num.min(INPUT_LIMIT.saturating_sub(buffer.len()), bytes.len())]) })
+}
+
+/// Moves one finished line, or as much of it as fits, to `out`. 0 while no line is finished.
+pub fn read_line(mut out: [u8]) -> u64 needs { hw.Hw } {
+    INPUT.with({ mut buffer => take_line(mut buffer, mut out) })
+}
+
+priv fn take_line(mut buffer: Vec<u8>, mut out: [u8]) -> u64 {
+    let .Some(index) = rs.position(buffer, { byte => byte == '\n' }) else {
+        return 0
+    }
+    let count = std.num.min(out.len(), index + 1)
+    rs.copy(mut out[..count], buffer[..count])
+    let _ = rs.drain(mut buffer, 0, count)
+    count
+}
+
+pub fn replace_line(text: str) needs { hw.Hw } {
+    reset()
+    push_bytes(text)
+}
+
+pub fn reset() needs { hw.Hw } {
+    INPUT.with({ mut buffer => buffer.clear() })
+}
+
+pub fn push_key(key: os.drivers.keys.Key) needs { hw.Hw } {
+    if key == .Backspace {
+        INPUT.with({ mut buffer => erase_last(mut buffer) })
+        return
+    }
+    if key.encode() is .Some(encoded) {
+        let bytes: Vec<u8> = rs.vec_of(encoded.as_bytes())
+        let count = KEYS_SEEN.fetch_add(1)
+        if count < 16 {
+            os.utils.bootlog.log("INPUT: session key ${count + 1} (${bytes.len()} byte(s))\n")
+        }
+        push_bytes(bytes)
+    }
+}
+
+/// Removes the last character of the unfinished line, all bytes of it.
+priv fn erase_last(mut buffer: Vec<u8>) {
+    while !buffer.is_empty() && buffer[buffer.len() - 1] != '\n' {
+        let byte = rs.remove(mut buffer, buffer.len() - 1)
+        if byte & 0xC0 != 0x80 {
+            break
+        }
+    }
+}
+
+test "a line comes out in pieces and nothing after it does" {
+    let buffer: Vec<u8> = rs.vec_of(b"abc\x0ade")
+    let out: [u8; 3] = [0u8; 3]
+    assert take_line(mut buffer, mut out) == 3 && out[2] == 'c'
+    assert take_line(mut buffer, mut out) == 1 && out[0] == '\n'
+    assert take_line(mut buffer, mut out) == 0
+    assert buffer == b"de"
+}
+
+test "backspace removes a whole character but not the line before" {
+    let buffer: Vec<u8> = rs.vec_of(b"x\x0a")
+    buffer.push_bytes("\u{457}")
+    erase_last(mut buffer)
+    erase_last(mut buffer)
+    assert buffer == b"x\x0a"
+}

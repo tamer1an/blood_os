@@ -1,0 +1,518 @@
+namespace os.drivers.i2c_hid
+
+priv const DESCRIPTOR_REGISTERS: [u16; 4] = [0x0001u16, 0x0003, 0x0020, 0x0010]
+
+priv const DESCRIPTOR_BYTES: u64 = 30
+
+priv const DESCRIPTOR_ATTEMPTS: u8 = 2
+
+priv const DESCRIPTOR_RETRY_TICKS: u64 = 1
+
+priv const RESET_RESPONSE_BYTES: u64 = 2
+
+priv const ADDRESS_FIRST: u8 = 0x08
+
+priv const ADDRESS_LAST: u8 = 0x77
+
+priv const OPCODE_RESET: u8 = 0x01
+
+priv const OPCODE_SET_POWER: u8 = 0x08
+
+priv const POWER_ON: u8 = 0x00
+
+priv const POWER_ON_TICKS: u64 = 6
+
+priv const RESET_TIMEOUT_MS: u64 = 1_000
+
+priv const RESET_SPINS: u32 = 200
+
+priv const REPORT_RETRIES: u8 = 3
+
+priv const CONTROLLER_BUDGET_MS: u64 = 700
+
+priv const TOTAL_BUDGET_MS: u64 = 5_000
+
+priv const INPUT_CACHE_BYTES: u64 = 128
+
+priv const MAX_INPUT_BYTES: u64 = 8_192
+
+priv const MAX_FAILURES: u8 = 50
+
+priv const MAX_FAILURE_REPORTS: u8 = 3
+
+priv const POLL_INTERVAL_MS: u64 = 10
+
+pub const DEVICES: hw.Lock<Vec<Device>> = hw.Lock<Vec<Device>> { slot: 18, key: std.hot.box_key<Vec<Device>>() }
+
+pub const PRESENT: hw.AtomicBool = hw.AtomicBool { slot: 19 }
+
+pub const COUNT: hw.AtomicU64 = hw.AtomicU64 { slot: 20 }
+
+pub const LAST_POLL_MS: hw.AtomicU64 = hw.AtomicU64 { slot: 21 }
+
+pub const BUTTONS: hw.AtomicU8 = hw.AtomicU8 { slot: 22 }
+
+pub const REPORTS: hw.AtomicU64 = hw.AtomicU64 { slot: 23 }
+
+pub struct Device {
+    pub bus: os.drivers.i2c.designware.DesignWareI2c
+    pub location: (u8, u8, u8)
+    pub address: u8
+    pub reports: os.drivers.hid_core.ReportSet
+    pub buffer: Vec<u8>
+    pub state: os.drivers.hid_core.PointerState
+    pub screen: (i32, i32)
+    pub last_input: [u8; 128]
+    pub last_input_len: u64
+    pub started: bool
+    pub truncated: bool
+    pub failures: u8
+    pub failure_reports: u8
+    pub dead: bool
+}
+
+pub struct Ready {
+    pub reports: os.drivers.hid_core.ReportSet
+    pub buffer_len: u64
+}
+
+pub fn Device.label(this: Device) -> (u8, u8, u8) {
+    this.location
+}
+
+pub fn Device.poll(mut this: Device) -> os.drivers.input.MouseBatch needs { hw.Hw } {
+    let batch = os.drivers.input.MouseBatch.new()
+    batch.buttons = this.state.buttons()
+    if this.dead {
+        return batch
+    }
+    if this.bus.read(this.address, mut this.buffer) is .Err(error) {
+        this.failures = this.failures.saturating_add(1)
+        if this.failures == 1 && this.failure_reports < MAX_FAILURE_REPORTS {
+            this.failure_reports += 1
+            let (bus, device, function) = this.label()
+            os.utils.bootlog.log("I2C: ${bus}:${rs.hex_upper((device).to_u64(), 2)}.${function} address 0x${rs.hex((this.address).to_u64(), 2)} input read failed (${error}, report ${this.failure_reports} of ${MAX_FAILURE_REPORTS})\n")
+        }
+        if this.failures >= MAX_FAILURES {
+            this.dead = true
+            this.state.reset()
+            let (bus, device, function) = this.label()
+            os.utils.bootlog.log("I2C: ${bus}:${rs.hex_upper((device).to_u64(), 2)}.${function} address 0x${rs.hex((this.address).to_u64(), 2)} disabled after ${this.failures} failures\n")
+        }
+        return batch
+    }
+    this.failures = 0
+    if this.buffer.len() < 2 {
+        return batch
+    }
+    let length = std.bytes.load_u16_le(this.buffer, 0).to_u64()
+    if length <= 2 {
+        return batch
+    }
+    let total = this.buffer.len()
+    if length > total && !this.truncated {
+        this.truncated = true
+        let (bus, device, function) = this.label()
+        os.utils.bootlog.log("I2C: ${bus}:${rs.hex_upper((device).to_u64(), 2)}.${function} address 0x${rs.hex((this.address).to_u64(), 2)} report ${length} bytes exceeds ${total}\n")
+    }
+    let payload_len = std.num.min(length.saturating_sub(2), total - 2)
+    if payload_len == 0 {
+        return batch
+    }
+    let duplicate = payload_len == this.last_input_len && payload_len <= INPUT_CACHE_BYTES && this.buffer[2..2 + payload_len] == this.last_input[..payload_len]
+    if duplicate {
+        return batch
+    }
+    if payload_len <= INPUT_CACHE_BYTES {
+        rs.copy(mut this.last_input[..payload_len], this.buffer[2..2 + payload_len])
+        this.last_input_len = payload_len
+    } else {
+        this.last_input_len = 0
+    }
+    let screen = this.screen
+    let delta = this.reports.decode(this.buffer[2..2 + payload_len], screen.0, screen.1, mut this.state)
+    batch.buttons = this.state.buttons()
+    if delta.moved {
+        batch.push_motion(delta.dx, delta.dy, delta.wheel)
+    }
+    if !this.started {
+        this.started = true
+        let (bus, device, function) = this.label()
+        os.utils.bootlog.log("I2C: ${bus}:${rs.hex_upper((device).to_u64(), 2)}.${function} address 0x${rs.hex((this.address).to_u64(), 2)} first report (${payload_len} byte(s))\n")
+    }
+    batch
+}
+
+pub fn Device.flush(mut this: Device) {
+    this.state.reset()
+    this.last_input_len = 0
+}
+
+
+pub fn init(screen_w: i32, screen_h: i32, acpi_info: os.utils.acpi.I2cHidInfo, progress: () -> ()) -> u64 needs { hw.Hw } {
+    let started = os.utils.timer.uptime_ms()
+    os.utils.bootlog.log("I2C: scan start\n")
+    progress()
+    let controllers = os.drivers.pci.find_i2c_controllers(acpi_info.sources, progress)
+    let acpi_candidates = candidate_addresses(acpi_info.addresses, false)
+    let full_candidates = candidate_addresses(acpi_info.addresses, true)
+    os.utils.bootlog.log("I2C: init, ${controllers.len()} controller(s), ${acpi_candidates.len()} ACPI candidate(s)\n")
+    progress()
+    let overall = os.utils.timer.deadline_ms(TOTAL_BUDGET_MS)
+    let devices = probe_controllers(controllers, acpi_candidates, full_candidates, false, (screen_w, screen_h), overall, progress)
+    if devices.is_empty() && !controllers.is_empty() {
+        if acpi_candidates.is_empty() {
+            os.utils.bootlog.log("I2C: no ACPI address candidates, fallback address scan\n")
+            devices = probe_controllers(controllers, acpi_candidates, full_candidates, true, (screen_w, screen_h), overall, progress)
+        } else {
+            os.utils.bootlog.log("I2C: ACPI address candidates did not yield a HID device\n")
+        }
+    }
+    let count = devices.len()
+    DEVICES.set(move devices)
+    COUNT.store(count)
+    PRESENT.store(count > 0)
+    let elapsed = os.utils.timer.uptime_ms().wrapping_sub(started)
+    os.utils.bootlog.log("I2C: digest | pointer device(s) ${count}, ${elapsed} ms\n")
+    progress()
+    count
+}
+
+priv fn probe_controllers(
+    controllers: [os.drivers.pci.I2cController],
+    acpi_candidates: [u8],
+    full_candidates: [u8],
+    full: bool,
+    screen: (i32, i32),
+    overall: u64,
+    progress: () -> (),
+) -> Vec<Device> needs { hw.Hw } {
+    let devices: Vec<Device> = Vec.new()
+    for controller in controllers {
+        if os.utils.timer.timeout_elapsed(overall) {
+            os.utils.bootlog.log("I2C: probe budget exhausted\n")
+            break
+        }
+        let candidates: [u8] = if full {
+            full_candidates
+        } else if !controller.addresses.is_empty() {
+            controller.addresses
+        } else {
+            acpi_candidates
+        }
+        if candidates.is_empty() {
+            continue
+        }
+        let location: (u8, u8, u8) = (controller.bus, controller.device, controller.function)
+        let bus = match os.drivers.i2c.open(controller) {
+            .Ok(bus) => bus
+            .Err(error) => {
+                os.utils.bootlog.log("I2C: ${location.0}:${rs.hex_upper((location.1).to_u64(), 2)}.${location.2} open failed (${error})\n")
+                progress()
+                continue
+            }
+        }
+        let deadline = std.num.min(os.utils.timer.deadline_ms(CONTROLLER_BUDGET_MS), overall)
+        match probe_controller(move bus, location, screen, candidates, deadline) {
+            .Some(device) => devices.push(move device)
+            .None => os.utils.bootlog.log("I2C: ${location.0}:${rs.hex_upper((location.1).to_u64(), 2)}.${location.2} no HID pointer found\n")
+        }
+        progress()
+    }
+    devices
+}
+
+priv fn candidate_addresses(acpi_addresses: [u8], full: bool) -> Vec<u8> {
+    let candidates: Vec<u8> = Vec.new()
+    for address in acpi_addresses {
+        if (address >= ADDRESS_FIRST && address <= ADDRESS_LAST) && !rs.has(candidates, address) {
+            candidates.push(address)
+        }
+    }
+    if full {
+        for address in ADDRESS_FIRST..=ADDRESS_LAST {
+            if !rs.has(candidates, address) {
+                candidates.push(address)
+            }
+        }
+    }
+    candidates
+}
+
+priv fn probe_controller(
+    move bus0: os.drivers.i2c.designware.DesignWareI2c,
+    location: (u8, u8, u8),
+    screen: (i32, i32),
+    candidates: [u8],
+    deadline: u64,
+) -> Option<Device> needs { hw.Hw } {
+    let bus: os.drivers.i2c.designware.DesignWareI2c = bus0
+    for address in candidates {
+        if os.utils.timer.timeout_elapsed(deadline) {
+            os.utils.bootlog.log("I2C: ${location.0}:${rs.hex_upper((location.1).to_u64(), 2)}.${location.2} probe budget exhausted at address 0x${rs.hex((address).to_u64(), 2)}\n")
+            return .None
+        }
+        let .Some((descriptor, register)) = locate_descriptor(mut bus, location, address, deadline) else {
+            continue
+        }
+        os.utils.bootlog.log("I2C: ${location.0}:${rs.hex_upper((location.1).to_u64(), 2)}.${location.2} HID device at 0x${rs.hex((address).to_u64(), 2)}, descriptor 0x${rs.hex((register).to_u64(), 4)}: bcd 0x${rs.hex((descriptor.version).to_u64(), 4)}, version 0x${rs.hex((descriptor.version_id).to_u64(), 4)}, vendor 0x${rs.hex((descriptor.vendor_id).to_u64(), 4)}, product 0x${rs.hex((descriptor.product_id).to_u64(), 4)}, report 0x${rs.hex((descriptor.report_register).to_u64(), 4)}/${descriptor.report_length} B, input 0x${rs.hex((descriptor.input_register).to_u64(), 4)}/${descriptor.max_input} B, output 0x${rs.hex((descriptor.output_register).to_u64(), 4)}/${descriptor.max_output} B, command 0x${rs.hex((descriptor.command_register).to_u64(), 4)}, data 0x${rs.hex((descriptor.data_register).to_u64(), 4)}\n")
+        if bring_up(mut bus, location, address, descriptor, deadline) is .Some(ready) {
+            return .Some(Device {
+                bus,
+                location,
+                address,
+                reports: ready.reports,
+                buffer: Vec.filled(ready.buffer_len, 0u8),
+                state: os.drivers.hid_core.PointerState.new(),
+                screen,
+                last_input: [0u8; 128],
+                last_input_len: 0,
+                started: false,
+                truncated: false,
+                failures: 0,
+                failure_reports: 0,
+                dead: false,
+            })
+        }
+        os.utils.bootlog.log("I2C: ${location.0}:${rs.hex_upper((location.1).to_u64(), 2)}.${location.2} address 0x${rs.hex((address).to_u64(), 2)} bring-up failed, continuing\n")
+    }
+    .None
+}
+
+priv fn locate_descriptor(mut bus: os.drivers.i2c.designware.DesignWareI2c, location: (u8, u8, u8), address: u8, deadline: u64) -> Option<(os.drivers.hid_core.Hidi2cDescriptor, u16)> needs { hw.Hw } {
+    let responded: bool = false
+    let first_error: Option<os.drivers.i2c.I2cError> = .None
+    for register in DESCRIPTOR_REGISTERS {
+        if os.utils.timer.timeout_elapsed(deadline) {
+            os.utils.bootlog.log("I2C: ${location.0}:${rs.hex_upper((location.1).to_u64(), 2)}.${location.2} address 0x${rs.hex((address).to_u64(), 2)} descriptor budget exhausted at register 0x${rs.hex((register).to_u64(), 4)}\n")
+            break
+        }
+        let raw: [u8; 30] = match read_register(mut bus, location, address, register, deadline) {
+            .Ok(raw) => raw
+            .Err(error) => {
+                if !responded && error.address_nack() {
+                    os.utils.bootlog.log("I2C: ${location.0}:${rs.hex_upper((location.1).to_u64(), 2)}.${location.2} address 0x${rs.hex((address).to_u64(), 2)} not acknowledged\n")
+                    return .None
+                }
+                if first_error.is_none() {
+                    first_error = .Some(error)
+                }
+                continue
+            }
+        }
+        responded = true
+        if std.bytes.load_u16_le(raw, 0) != DESCRIPTOR_BYTES.to_u16() {
+            continue
+        }
+        if os.drivers.hid_core.Hidi2cDescriptor.parse(raw) is .Some(descriptor) {
+            return .Some((descriptor, register))
+        }
+    }
+    if responded {
+        os.utils.bootlog.log("I2C: ${location.0}:${rs.hex_upper((location.1).to_u64(), 2)}.${location.2} address 0x${rs.hex((address).to_u64(), 2)} responded but no HID descriptor\n")
+    } else if first_error is .Some(error) {
+        os.utils.bootlog.log("I2C: ${location.0}:${rs.hex_upper((location.1).to_u64(), 2)}.${location.2} address 0x${rs.hex((address).to_u64(), 2)} no descriptor response (${error})\n")
+    }
+    .None
+}
+
+priv fn read_register(mut bus: os.drivers.i2c.designware.DesignWareI2c, location: (u8, u8, u8), address: u8, register: u16, deadline: u64) -> Result<[u8; 30], os.drivers.i2c.I2cError> needs { hw.Hw } {
+    let frame: [u8; 2] = [register.to_u8(), (register >> 8).to_u8()]
+    for attempt in 1..=DESCRIPTOR_ATTEMPTS {
+        if attempt > 1 && os.utils.timer.timeout_elapsed(deadline) {
+            return .Err(os.drivers.i2c.I2cError.Timeout)
+        }
+        let raw: [u8; 30] = [0u8; 30]
+        let before = bus.state()
+        let outcome = bus.write_read(address, frame, mut raw)
+        let after = bus.state()
+        os.utils.bootlog.log("I2C: ${location.0}:${rs.hex_upper((location.1).to_u64(), 2)}.${location.2} address 0x${rs.hex((address).to_u64(), 2)} register 0x${rs.hex((register).to_u64(), 4)} attempt ${attempt}/${DESCRIPTOR_ATTEMPTS}: ${state_label(before)} -> ${state_label(after)}, header 0x${rs.hex((std.bytes.load_u16_le(raw, 0)).to_u64(), 4)}, raw ${rs.hex_bytes(raw[..8])}\n")
+        match outcome {
+            .Ok(()) => return .Ok(raw)
+            .Err(error) => {
+                if attempt == DESCRIPTOR_ATTEMPTS {
+                    return .Err(error)
+                }
+                delay_ticks(DESCRIPTOR_RETRY_TICKS)
+            }
+        }
+    }
+    .Err(os.drivers.i2c.I2cError.Invalid)
+}
+
+priv fn state_label(state: Option<os.drivers.i2c.I2cState>) -> str {
+    match state {
+        .Some(state) => "[${state}]"
+        .None => "[unavailable]"
+    }
+}
+
+priv fn bring_up(
+    mut bus: os.drivers.i2c.designware.DesignWareI2c,
+    location: (u8, u8, u8),
+    address: u8,
+    descriptor: os.drivers.hid_core.Hidi2cDescriptor,
+    deadline: u64,
+) -> Option<Ready> needs { hw.Hw } {
+    let powered: bool = false
+    for attempt in 0..2u8 {
+        match command(mut bus, address, descriptor, OPCODE_SET_POWER, POWER_ON) {
+            .Ok(()) => {
+                powered = true
+                break
+            }
+            .Err(error) => {
+                if attempt == 0 {
+                    delay_ticks(1)
+                } else {
+                    os.utils.bootlog.log("I2C: ${location.0}:${rs.hex_upper((location.1).to_u64(), 2)}.${location.2} address 0x${rs.hex((address).to_u64(), 2)} power on failed (${error})\n")
+                }
+            }
+        }
+    }
+    if !powered {
+        return .None
+    }
+    delay_ticks(POWER_ON_TICKS)
+    if command(mut bus, address, descriptor, OPCODE_RESET, 0) is .Err(error) {
+        os.utils.bootlog.log("I2C: ${location.0}:${rs.hex_upper((location.1).to_u64(), 2)}.${location.2} address 0x${rs.hex((address).to_u64(), 2)} reset failed (${error})\n")
+        return .None
+    }
+    let _ = wait_reset(mut bus, location, address, deadline)
+    if command(mut bus, address, descriptor, OPCODE_SET_POWER, POWER_ON) is .Err(error) {
+        os.utils.bootlog.log("I2C: ${location.0}:${rs.hex_upper((location.1).to_u64(), 2)}.${location.2} address 0x${rs.hex((address).to_u64(), 2)} wake after reset failed (${error})\n")
+    }
+    delay_ticks(1)
+    let register = descriptor.report_register
+    let frame: [u8; 2] = [register.to_u8(), (register >> 8).to_u8()]
+    let raw: Vec<u8> = Vec.filled(descriptor.report_length.to_u64(), 0u8)
+    let read_ok: bool = false
+    for attempt in 0..REPORT_RETRIES {
+        match bus.write_read(address, frame, mut raw) {
+            .Ok(()) => {
+                read_ok = true
+                break
+            }
+            .Err(error) => {
+                if attempt + 1 == REPORT_RETRIES {
+                    os.utils.bootlog.log("I2C: ${location.0}:${rs.hex_upper((location.1).to_u64(), 2)}.${location.2} address 0x${rs.hex((address).to_u64(), 2)} report descriptor read failed (${error})\n")
+                } else {
+                    delay_ticks(1)
+                }
+            }
+        }
+    }
+    if !read_ok {
+        return .None
+    }
+    let reports = os.drivers.hid_core.parse(raw)
+    if !reports.has_pointer() {
+        os.utils.bootlog.log("I2C: ${location.0}:${rs.hex_upper((location.1).to_u64(), 2)}.${location.2} address 0x${rs.hex((address).to_u64(), 2)} report descriptor has no pointer usage\n")
+        return .None
+    }
+    let buffer_len = std.num.clamp(descriptor.max_input.to_u64(), 3, MAX_INPUT_BYTES)
+    let needed = 2 + reports.max_input_bytes()
+    if needed > buffer_len {
+        os.utils.bootlog.log("I2C: ${location.0}:${rs.hex_upper((location.1).to_u64(), 2)}.${location.2} address 0x${rs.hex((address).to_u64(), 2)} input register ${buffer_len} B smaller than ${needed} B report, truncating\n")
+    }
+    let reports_count = reports.layouts().len()
+    let v1 = reports.layouts()
+    let buttons: u16 = rs.sum_u16([(x1).button_count.to_u16() for x1 in v1])
+    let v2 = reports.layouts()
+    let absolute = rs.any(v2, { layout => rs.some_and(layout.x, { field => !field.relative }) })
+    let t3 = if absolute {
+        "absolute"
+    } else {
+        "relative"
+    }
+    os.utils.bootlog.log("I2C: ${location.0}:${rs.hex_upper((location.1).to_u64(), 2)}.${location.2} address 0x${rs.hex((address).to_u64(), 2)} pointer ready: ${reports_count} report(s), ${buttons} button(s), ${t3}, input ${buffer_len} B\n")
+    .Some(Ready { reports, buffer_len })
+}
+
+priv fn wait_reset(mut bus: os.drivers.i2c.designware.DesignWareI2c, location: (u8, u8, u8), address: u8, deadline: u64) -> bool needs { hw.Hw } {
+    let buffer: [u8; 2] = [0u8; 2]
+    let limit = std.num.min(os.utils.timer.deadline_ms(RESET_TIMEOUT_MS), deadline)
+    let spins: u32 = 0u32
+    while !os.utils.timer.timeout_elapsed(limit) && spins < RESET_SPINS {
+        if bus.read(address, mut buffer).is_ok() && buffer[0] == 0 && buffer[1] == 0 {
+            return true
+        }
+        spins = spins.saturating_add(1)
+        delay_ticks(1)
+    }
+    os.utils.bootlog.log("I2C: ${location.0}:${rs.hex_upper((location.1).to_u64(), 2)}.${location.2} address 0x${rs.hex((address).to_u64(), 2)} reset not acknowledged, continuing\n")
+    false
+}
+
+priv fn command(
+    mut bus: os.drivers.i2c.designware.DesignWareI2c,
+    address: u8,
+    descriptor: os.drivers.hid_core.Hidi2cDescriptor,
+    opcode: u8,
+    param: u8,
+) -> Result<(), os.drivers.i2c.I2cError> needs { hw.Hw } {
+    let register = descriptor.command_register
+    let frame: [u8; 4] = [register.to_u8(), (register >> 8).to_u8(), opcode, param]
+    bus.write(address, frame)
+}
+
+priv fn delay_ticks(count: u64) needs { hw.Hw } {
+    os.utils.timer.delay_ms(count.saturating_mul(1000 / os.utils.timer.TICK_HZ))
+}
+
+pub fn poll() -> os.drivers.input.MouseBatch needs { hw.Hw } {
+    if !PRESENT.load() {
+        return os.drivers.input.MouseBatch.new()
+    }
+    let now = os.utils.timer.uptime_ms()
+    let last = LAST_POLL_MS.load()
+    if last != std.u64.MAX && now.saturating_sub(last) < POLL_INTERVAL_MS {
+        let batch = os.drivers.input.MouseBatch.new()
+        batch.buttons = BUTTONS.load()
+        return batch
+    }
+    LAST_POLL_MS.store(now)
+    let batch = os.drivers.input.MouseBatch.new()
+    {
+        let (devices_lease, devices) = DEVICES.lock()
+        defer DEVICES.unlock(move devices_lease, move devices)
+        for device in mut devices {
+            batch.absorb(device.poll())
+        }
+    }
+    BUTTONS.store(batch.buttons)
+    if batch.reports > 0 {
+        let _ = REPORTS.fetch_add(batch.reports.to_u64())
+    }
+    batch
+}
+
+pub fn flush() needs { hw.Hw } {
+    DEVICES.with({ mut devices =>
+        for device in mut devices {
+            device.flush()
+        }
+    })
+    BUTTONS.store(0)
+    LAST_POLL_MS.store(std.u64.MAX)
+}
+
+pub fn enabled() -> bool needs { hw.Hw } {
+    PRESENT.load()
+}
+
+pub fn count() -> u64 needs { hw.Hw } {
+    COUNT.load()
+}
+
+pub fn log_state() needs { hw.Hw } {
+    if !enabled() {
+        return
+    }
+    os.utils.bootlog.log("I2C: input: pointer(s) ${count()}, reports ${reports()}\n")
+}
+
+priv fn reports() -> u64 needs { hw.Hw } {
+    REPORTS.load()
+}
+

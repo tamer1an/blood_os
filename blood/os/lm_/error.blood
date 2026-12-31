@@ -1,0 +1,9 @@
+namespace os.lm_.error
+
+@derive(Eq, Show)
+pub enum LmError {
+    Fs(os.fs.error.FsError)
+    Gguf(lm.gguf.GgufError)
+    Source
+}
+

@@ -1,0 +1,111 @@
+/// The firmware memory map, as the boot stage hands it over.
+namespace os.efi
+
+pub const LOADER_CODE: u32 = 1
+pub const BOOT_SERVICES_CODE: u32 = 3
+pub const BOOT_SERVICES_DATA: u32 = 4
+pub const RUNTIME_SERVICES_CODE: u32 = 5
+pub const CONVENTIONAL: u32 = 7
+pub const MMIO: u32 = 11
+pub const MMIO_PORT_SPACE: u32 = 12
+pub const PAL_CODE: u32 = 13
+
+@derive(Copy)
+pub struct MemoryDescriptor {
+    pub ty: u32
+    pub phys_start: u64
+    pub page_count: u64
+}
+
+pub fn MemoryDescriptor.end(this: MemoryDescriptor) -> u64 {
+    this.phys_start.saturating_add(this.page_count.saturating_mul(4096))
+}
+
+/// EFI_RUNTIME_SERVICES, or 0 when it cannot be used.
+pub const RUNTIME: hw.AtomicU64 = hw.AtomicU64 { slot: 3052 }
+
+pub const GLOBAL_VARIABLE: [u8; 16] = [0x61u8, 0xDF, 0xE4, 0x8B, 0xCA, 0x93, 0xD2, 0x11, 0xAA, 0x0D, 0x00, 0xE0, 0x98, 0x03, 0x2B, 0x8C]
+
+/// Stored over a power cycle, readable before and after the kernel takes over.
+pub const VARIABLE_KEPT: u64 = 7
+
+pub const RESET_SHUTDOWN: u64 = 2
+
+pub const SUCCESS: u64 = 0
+
+pub const BUFFER_TOO_SMALL: u64 = 1 << 63 | 5
+
+pub const NOT_FOUND: u64 = 1 << 63 | 14
+
+priv const GET_VARIABLE: u64 = 72
+
+priv const SET_VARIABLE: u64 = 88
+
+priv const RESET_SYSTEM: u64 = 104
+
+/// Firmware reads and writes only memory it is given by address; this lends it a copy.
+priv struct Lent {
+    addr: u64
+}
+
+priv fn lend(bytes: [u8], room: u64) -> Lent needs { hw.Hw } {
+    let addr = hw.Hw.dma_alloc(std.num.max(bytes.len(), std.num.max(room, 8)), 16)
+    assert addr != 0
+    hw.Hw.mem_put(addr, bytes)
+    Lent { addr }
+}
+
+priv fn Lent.release(this: Lent) needs { hw.Hw } {
+    hw.Hw.dma_free(this.addr)
+}
+
+/// A name as firmware wants it: UTF-16 with a closing zero.
+pub fn utf16z(text: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    for ch in rs.str_chars(text) {
+        out.push_bytes(rs.to_le_bytes_u16(if ch > 0xFFFF { 0x3F } else { ch.to_u16() }))
+    }
+    out.push_bytes([0u8, 0])
+    out
+}
+
+/// Calls a service from the table at `RUNTIME`; no other CPU and no interrupt may come between.
+priv fn call(offset: u64, args: [u64]) -> u64 needs { hw.Hw } {
+    let table = RUNTIME.load()
+    if table == 0 {
+        return NOT_FOUND
+    }
+    hw.quiet({ => hw.Hw.efi_call(hw.Hw.r64(table + offset), args) })
+}
+
+/// Writes a firmware variable; empty `data` deletes it. Returns the EFI status.
+pub fn set_variable(name: str, vendor: [u8], attributes: u64, data: [u8]) -> u64 needs { hw.Hw } {
+    let n = lend(utf16z(name), 0)
+    let v = lend(vendor, 16)
+    let d = lend(data, 0)
+    let status = call(SET_VARIABLE, [n.addr, v.addr, attributes, data.len(), d.addr])
+    n.release()
+    v.release()
+    d.release()
+    status
+}
+
+/// The value of a firmware variable, or the EFI status when it cannot be read.
+pub fn get_variable(name: str, vendor: [u8], limit: u64) -> Result<Vec<u8>, u64> needs { hw.Hw } {
+    let n = lend(utf16z(name), 0)
+    let v = lend(vendor, 16)
+    let size = lend(rs.to_le_bytes_u64(limit), 8)
+    let d = lend([], limit)
+    let status = call(GET_VARIABLE, [n.addr, v.addr, 0, size.addr, d.addr])
+    let out: Result<Vec<u8>, u64> = if status == SUCCESS { .Ok(hw.bytes(d.addr, std.num.min(hw.Hw.r64(size.addr), limit))) } else { .Err(status) }
+    n.release()
+    v.release()
+    size.release()
+    d.release()
+    out
+}
+
+/// Does not return when the firmware can do it.
+pub fn reset_system(kind: u64) needs { hw.Hw } {
+    let _ = call(RESET_SYSTEM, [kind, 0, 0, 0])
+}

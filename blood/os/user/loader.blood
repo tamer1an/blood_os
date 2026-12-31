@@ -1,0 +1,345 @@
+/// Turns an ELF file into pages of memory, checked and relocated but not yet mapped.
+namespace os.user.loader
+
+pub const RELOCATION_LIMIT: u64 = 4096
+
+priv const RELA_ENTRY: u64 = 24
+
+priv const DYNAMIC_ENTRY: u64 = 16
+
+@derive(Copy, Eq)
+pub enum LoadError {
+    Elf(os.user.elf.ElfError)
+    OutsideWindow
+    EntryOutOfRange
+    OutOfMemory
+    MapFailed
+    PageMissing
+    WritableExecutable
+    BadRelocationTable
+    TooManyRelocations
+    RelocationOutOfRange
+    UnsupportedRelocation
+    TooManyPages
+}
+
+pub fn LoadError.as_str(this: LoadError) -> str {
+    match this {
+        LoadError.Elf(error) => error.as_str()
+        LoadError.OutsideWindow => "image does not fit the user window"
+        LoadError.EntryOutOfRange => "entry point is not inside an executable segment"
+        LoadError.OutOfMemory => "out of frames for the user image"
+        LoadError.MapFailed => "failed to map a user page"
+        LoadError.PageMissing => "segment byte range is not backed by a page"
+        LoadError.WritableExecutable => "shared page would be writable and executable"
+        LoadError.BadRelocationTable => "malformed relocation table"
+        LoadError.TooManyRelocations => "too many relocations"
+        LoadError.RelocationOutOfRange => "relocation target is outside the image"
+        LoadError.UnsupportedRelocation => "unsupported relocation type"
+        LoadError.TooManyPages => "program image uses too many pages"
+    }
+}
+
+
+pub struct Image {
+    pub entry: u64
+    pub base: u64
+    pub bytes: u64
+    pub relocations: u64
+    pub pages: Vec<Page>
+}
+
+pub struct Segment {
+    pub header: os.user.elf.ProgramHeader
+    pub vaddr: u64
+    pub end: u64
+}
+
+/// A page of a program; `frame` is 0 until it has memory.
+pub struct Page {
+    pub va: u64
+    pub frame: u64
+    pub writable: bool
+    pub executable: bool
+    pub mapped: bool
+}
+
+pub fn map_pages(pdpt: u64, mut pages: [Page]) -> bool needs { hw.Hw } {
+    for i in 0..pages.len() {
+        if !os.memory.paging.map_user_page(pdpt, pages[i].va, pages[i].frame, pages[i].writable, pages[i].executable) {
+            return false
+        }
+        pages[i].mapped = true
+    }
+    true
+}
+
+/// Frees the pages that have memory, unmapping those that are mapped.
+pub fn release_pages(pdpt: u64, mut pages: [Page]) needs { hw.Hw } {
+    for i in 0..pages.len() {
+        if pages[i].mapped {
+            let _ = os.memory.paging.unmap_user_page(pdpt, pages[i].va)
+        }
+        if pages[i].frame != 0 {
+            os.memory.free_frame(pages[i].frame)
+        }
+        pages[i].mapped = false
+        pages[i].frame = 0
+    }
+}
+
+pub fn prepare(bytes: [u8]) -> Result<Image, LoadError> needs { hw.Hw } {
+    let image: os.user.elf.ElfImage = os.user.elf.ElfImage.parse(bytes).map_err({ move x => LoadError.Elf(move x) })?
+    let base: u64 = if image.is_pie() {
+        pick_base(image_span(image)?)?
+    } else {
+        0
+    }
+    let (segments, bytes_total) = collect_segments(image, base)?
+    let entry: u64 = (try image.entry().checked_add(base)).ok().ok_or(LoadError.EntryOutOfRange)?
+    let entry_is_executable = rs.any(segments, { segment => segment.header.flags & os.user.elf.PF_X != 0 && segment.contains(entry) })
+    if !entry_is_executable {
+        return .Err(LoadError.EntryOutOfRange)
+    }
+    let ranges: Vec<(u64, u64, u32)> = [{
+            (os.memory.paging.layout.align_down((x1).vaddr, os.memory.paging.layout.PAGE_SIZE), os.memory.paging.layout.align_up((x1).end, os.memory.paging.layout.PAGE_SIZE), (x1).header.flags)
+        } for x1 in segments]
+    let pages = build_pages(ranges)?
+    merge_permissions(mut pages, ranges)?
+    match fill(image, bytes, segments, mut pages, base) {
+        .Ok(relocations) => .Ok(Image { entry, base, bytes: bytes_total, relocations, pages })
+        .Err(error) => {
+            release_pages(0, mut pages)
+            .Err(error)
+        }
+    }
+}
+
+priv fn fill(image: os.user.elf.ElfImage, bytes: [u8], segments: [Segment], mut pages: [Page], base: u64) -> Result<u64, LoadError> needs { hw.Hw } {
+    if !allocate_frames(mut pages) {
+        return .Err(LoadError.OutOfMemory)
+    }
+    for segment in segments {
+        copy_segment(pages, bytes, segment)?
+    }
+    apply_relocations(image, pages, base)
+}
+
+pub fn Segment.contains(this: Segment, address: u64) -> bool {
+    address >= this.vaddr && address < this.end
+}
+
+
+priv fn image_span(image: os.user.elf.ElfImage) -> Result<u64, LoadError> {
+    let span: u64 = 0u64
+    let v1 = image.program_headers()
+    for header in v1 {
+        if header.kind != os.user.elf.PT_LOAD {
+            continue
+        }
+        let end: u64 = (try header.vaddr.checked_add(header.memsz)).ok().ok_or(LoadError.OutsideWindow)?
+        span = std.num.max(span, end)
+    }
+    .Ok(span)
+}
+
+priv fn collect_segments(image: os.user.elf.ElfImage, base: u64) -> Result<(Vec<Segment>, u64), LoadError> {
+    let segments: Vec<Segment> = Vec.new()
+    let bytes_total: u64 = 0u64
+    let v1 = image.program_headers()
+    for header in v1 {
+        if header.kind != os.user.elf.PT_LOAD || header.memsz == 0 {
+            continue
+        }
+        let vaddr: u64 = (try header.vaddr.checked_add(base)).ok().ok_or(LoadError.OutsideWindow)?
+        let end: u64 = (try vaddr.checked_add(header.memsz)).ok().ok_or(LoadError.OutsideWindow)?
+        if vaddr < os.user.layout.IMAGE_BASE || end > os.user.layout.IMAGE_LIMIT {
+            return .Err(LoadError.OutsideWindow)
+        }
+        bytes_total = bytes_total.saturating_add(header.memsz)
+        segments.push(Segment { header, vaddr, end })
+    }
+    .Ok((segments, bytes_total))
+}
+
+priv fn pick_base(span: u64) -> Result<u64, LoadError> needs { hw.Hw } {
+    let window = os.user.layout.IMAGE_LIMIT - os.user.layout.IMAGE_BASE
+    if span > window {
+        return .Err(LoadError.OutsideWindow)
+    }
+    let slots = std.num.min(((window - span) / os.user.layout.ASLR_ALIGN + 1), os.user.layout.ASLR_SLOTS)
+    // The time stamp alone can be read by the program that starts this one.
+    let slot = (hw.Hw.random() ^ hw.Hw.rdtsc()) % slots
+    .Ok(os.user.layout.IMAGE_BASE + slot * os.user.layout.ASLR_ALIGN)
+}
+
+priv fn build_pages(ranges: [(u64, u64, u32)]) -> Result<Vec<Page>, LoadError> {
+    let total: u64 = 0u64
+    for (start, end, _) in ranges {
+        if end < start {
+            return .Err(LoadError.OutsideWindow)
+        }
+        let count = rs.div_ceil_u64((end - start), os.memory.paging.layout.PAGE_SIZE)
+        total = (try total.checked_add(count)).ok().ok_or(LoadError.TooManyPages)?
+        if total > os.user.config.PROGRAM_PAGE_LIMIT {
+            return .Err(LoadError.TooManyPages)
+        }
+    }
+    let pages: Vec<Page> = Vec.new()
+    rs.try_reserve_exact(mut pages, total).map_err({ move _ => LoadError.OutOfMemory })?
+    for (start, end, _) in ranges {
+        let va = start
+        while va < end {
+            pages.push(Page {
+                va,
+                frame: 0,
+                writable: false,
+                executable: false,
+                mapped: false,
+            })
+            va += os.memory.paging.layout.PAGE_SIZE
+        }
+    }
+    pages.sort_by_key({ page => page.va })
+    let last = std.u64.MAX
+    let unique: Vec<Page> = Vec.new()
+    for page in pages {
+        if page.va != last {
+            last = page.va
+            unique.push(page.clone())
+        }
+    }
+    .Ok(unique)
+}
+
+priv fn merge_permissions(mut pages: [Page], ranges: [(u64, u64, u32)]) -> Result<(), LoadError> {
+    for (start, end, flags) in ranges {
+        let va = start
+        while va < end {
+            let .Ok(index) = rs.binary_search_by_key(pages, va, { page => page.va }) else {
+                return .Err(LoadError.PageMissing)
+            }
+            pages[index].writable = (flags & os.user.elf.PF_W != 0) || pages[index].writable
+            pages[index].executable = (flags & os.user.elf.PF_X != 0) || pages[index].executable
+            va += os.memory.paging.layout.PAGE_SIZE
+        }
+    }
+    if (rs.any(pages, { page => page.writable && page.executable })) {
+        return .Err(LoadError.WritableExecutable)
+    }
+    .Ok(())
+}
+
+/// Gives every page zeroed memory. After a failure some pages have it: `release_pages`.
+pub fn allocate_frames(mut pages: [Page]) -> bool needs { hw.Hw } {
+    for i in 0..pages.len() {
+        let .Some(frame) = os.memory.allocate_zeroed_frame() else {
+            return false
+        }
+        pages[i].frame = frame
+    }
+    true
+}
+
+priv fn copy_segment(pages: [Page], bytes: [u8], segment: Segment) -> Result<(), LoadError> needs { hw.Hw } {
+    let header: view os.user.elf.ProgramHeader = segment.header
+    let file_end: u64 = (try segment.vaddr.checked_add(header.filesz)).ok().ok_or(LoadError.OutsideWindow)?
+    let cursor = segment.vaddr
+    while cursor < segment.end {
+        let page_va = os.memory.paging.layout.align_down(cursor, os.memory.paging.layout.PAGE_SIZE)
+        let index: u64 = find_page(pages, page_va).ok_or(LoadError.PageMissing)?
+        let page_offset = cursor - page_va
+        let chunk = std.num.min(os.memory.paging.layout.PAGE_SIZE - page_offset, segment.end - cursor)
+        let dest: u64 = pages[index].frame + page_offset
+        if cursor < file_end {
+            let file_offset = header.offset + (cursor - segment.vaddr)
+            let copy = std.num.min(chunk, file_end - cursor)
+            let start = file_offset
+            let source: [u8] = rs.sub(bytes, start, start + copy).ok_or(LoadError.Elf(os.user.elf.ElfError.SegmentOutOfRange))?
+            hw.Hw.mem_put(dest, source)
+        }
+        cursor += chunk
+    }
+    .Ok(())
+}
+
+priv fn find_page(pages: [Page], va: u64) -> Option<u64> {
+    rs.binary_search_by_key(pages, va, { page => page.va }).ok()
+}
+
+priv fn apply_relocations(image: os.user.elf.ElfImage, pages: [Page], base: u64) -> Result<u64, LoadError> needs { hw.Hw } {
+    let v1 = image.program_headers()
+    let .Some(dynamic) = rs.find(v1, { header => header.kind == os.user.elf.PT_DYNAMIC }) else {
+        return .Ok(0)
+    }
+    let rela: Option<u64> = .None
+    let rela_size: u64 = 0u64
+    let rela_entry: u64 = 0u64
+    let v2 = image.segment_bytes(dynamic)
+    for i1 in 0..v2.len() / DYNAMIC_ENTRY {
+        let chunk = v2[i1 * DYNAMIC_ENTRY..(i1 + 1) * DYNAMIC_ENTRY]
+        let tag = std.bytes.load_i64_le(chunk, 0)
+        let value = std.bytes.load_u64_le(chunk, 8)
+        match tag {
+            os.user.elf.DT_NULL => break
+            os.user.elf.DT_RELA => { rela = .Some(value) }
+            os.user.elf.DT_RELASZ => { rela_size = value }
+            os.user.elf.DT_RELAENT => { rela_entry = value }
+            _ => {}
+        }
+    }
+    if rela_size == 0 {
+        return .Ok(0)
+    }
+    let table: u64 = (try base.checked_add(rela.ok_or(LoadError.BadRelocationTable)?)).ok().ok_or(LoadError.RelocationOutOfRange)?
+    if rela_entry != RELA_ENTRY || rela_size % RELA_ENTRY != 0 {
+        return .Err(LoadError.BadRelocationTable)
+    }
+    let count = rela_size / RELA_ENTRY
+    if count > RELOCATION_LIMIT {
+        return .Err(LoadError.TooManyRelocations)
+    }
+    let applied: u64 = 0u64
+    for index in 0..count {
+        let at: u64 = (try table.checked_add(index * RELA_ENTRY)).ok().ok_or(LoadError.RelocationOutOfRange)?
+        let offset = read_u64(pages, at)?
+        let info = read_u64(pages, at + 8)?
+        let addend = read_u64(pages, at + 16)?
+        match info.to_u32() {
+            os.user.elf.R_X86_64_NONE => {}
+            os.user.elf.R_X86_64_RELATIVE => {
+                if info >> 32 != 0 {
+                    return .Err(LoadError.UnsupportedRelocation)
+                }
+                let target: u64 = (try base.checked_add(offset)).ok().ok_or(LoadError.RelocationOutOfRange)?
+                let value: u64 = (try base.checked_add(addend)).ok().ok_or(LoadError.RelocationOutOfRange)?
+                write_u64(pages, target, value)?
+                applied += 1
+            }
+            _ => return .Err(LoadError.UnsupportedRelocation)
+        }
+    }
+    .Ok(applied)
+}
+
+priv fn read_u64(pages: [Page], va: u64) -> Result<u64, LoadError> needs { hw.Hw } {
+    let page_va = os.memory.paging.layout.align_down(va, os.memory.paging.layout.PAGE_SIZE)
+    let offset = va - page_va
+    if offset + 8 > os.memory.paging.layout.PAGE_SIZE {
+        return .Err(LoadError.RelocationOutOfRange)
+    }
+    let index: u64 = find_page(pages, page_va).ok_or(LoadError.RelocationOutOfRange)?
+    .Ok(hw.Hw.r64(pages[index].frame + offset))
+}
+
+priv fn write_u64(pages: [Page], va: u64, value: u64) -> Result<(), LoadError> needs { hw.Hw } {
+    let page_va = os.memory.paging.layout.align_down(va, os.memory.paging.layout.PAGE_SIZE)
+    let offset = va - page_va
+    if offset + 8 > os.memory.paging.layout.PAGE_SIZE {
+        return .Err(LoadError.RelocationOutOfRange)
+    }
+    let index: u64 = find_page(pages, page_va).ok_or(LoadError.RelocationOutOfRange)?
+    hw.Hw.w64(pages[index].frame + offset, value)
+    .Ok(())
+}
+

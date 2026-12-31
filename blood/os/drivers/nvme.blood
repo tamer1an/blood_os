@@ -1,0 +1,388 @@
+namespace os.drivers.nvme
+
+priv const TIMEOUT_MS: u64 = 3000
+
+priv const NVME_VECTOR: u64 = 0x43
+
+priv const IO_QUEUE_ID: u32 = 1
+
+priv const ADMIN_QUEUE_ID: u32 = 0
+
+pub const HANDLER_READY: hw.AtomicBool = hw.AtomicBool { slot: 28 }
+
+priv fn register_handler() -> bool needs { hw.Hw } {
+    if HANDLER_READY.load() {
+        return true
+    }
+    if os.interrupts.dispatch.register(NVME_VECTOR, "nvme", .Nvme) {
+        os.interrupts.idt.install(NVME_VECTOR)
+        HANDLER_READY.store(true)
+        true
+    } else {
+        false
+    }
+}
+
+@derive(Copy)
+pub struct BatchItem {
+    pub cid: u16
+    pub lba: u32
+    pub sectors: u32
+}
+
+pub const BatchItem.EMPTY: BatchItem = BatchItem { cid: 0, lba: 0, sectors: 0 }
+
+pub struct NvmeDrive {
+    pub id: u8
+    pub model: str
+    pub sectors_total: u32
+    pub nsid: u32
+    pub max_sectors: u32
+    pub regs: os.drivers.nvme.regs.NvmeRegs
+    pub memory: os.drivers.nvme.dma.DmaMemory
+    pub doorbell_stride: u64
+    pub admin: os.drivers.nvme.queue.QueuePair
+    pub io: os.drivers.nvme.queue.QueuePair
+    pub next_cid: u16
+    /// A command timed out: the controller may still write to its buffer, so the drive is not used again.
+    pub failed: bool
+}
+
+pub fn NvmeDrive.init(move regs: os.drivers.nvme.regs.NvmeRegs, move memory: os.drivers.nvme.dma.DmaMemory, id: u8) -> Option<NvmeDrive> needs { hw.Hw } {
+    let cap = regs.read64(os.drivers.nvme.regs.CAP)
+    if cap & os.drivers.nvme.regs.CAP_MQES_MASK == 0 {
+        return .None
+    }
+    let doorbell_stride = 4u64 << (cap >> os.drivers.nvme.regs.CAP_DSTRD_SHIFT & os.drivers.nvme.regs.CAP_DSTRD_MASK)
+    regs.write(os.drivers.nvme.regs.CC, 0)
+    if !NvmeDrive.wait_not_rdy(regs) {
+        return .None
+    }
+    regs.write64(os.drivers.nvme.regs.ASQ, memory.admin_sq_entry(0))
+    regs.write64(os.drivers.nvme.regs.ACQ, memory.admin_cq_entry(0))
+    regs.write(os.drivers.nvme.regs.AQA, os.drivers.nvme.regs.ADMIN_QUEUE_ENTRIES - 1 | os.drivers.nvme.regs.ADMIN_QUEUE_ENTRIES - 1 << 16)
+    regs.write(os.drivers.nvme.regs.CC, os.drivers.nvme.regs.CC_EN | os.drivers.nvme.regs.CC_IOSQES | os.drivers.nvme.regs.CC_IOCQES)
+    if !NvmeDrive.wait_rdy(regs) {
+        return .None
+    }
+    let admin = os.drivers.nvme.queue.QueuePair.new(memory.admin_sq_entry(0), memory.admin_cq_entry(0), os.drivers.nvme.regs.ADMIN_QUEUE_ENTRIES)
+    let io = os.drivers.nvme.queue.QueuePair.new(memory.io_sq_entry(0), memory.io_cq_entry(0), os.drivers.nvme.regs.IO_QUEUE_ENTRIES)
+    let drive = NvmeDrive {
+        id,
+        model: "NVMe Harddisk",
+        sectors_total: 0,
+        nsid: os.drivers.nvme.regs.NSID_FIRST,
+        max_sectors: os.drivers.nvme.dma.SLOT_SECTORS,
+        regs,
+        memory,
+        doorbell_stride,
+        admin,
+        io,
+        next_cid: 0,
+        failed: false,
+    }
+    let controller_id = drive.identify_controller()
+    if !drive.identify_namespace() {
+        os.utils.bootlog.log("NVMe: identify ns failed\n")
+        return .None
+    }
+    if !drive.create_io_queues() {
+        os.utils.bootlog.log("NVMe: create io queues failed\n")
+        return .None
+    }
+    if drive.sectors_total == 0 {
+        os.utils.bootlog.log("NVMe: nsze zero\n")
+        return .None
+    }
+    if controller_id.len() >= 4 {
+        drive.model = controller_id
+    }
+    .Some(drive)
+}
+
+pub fn NvmeDrive.wait_rdy(regs: os.drivers.nvme.regs.NvmeRegs) -> bool needs { hw.Hw } {
+    os.task.wait_until(TIMEOUT_MS, { => if regs.read(os.drivers.nvme.regs.CSTS) & os.drivers.nvme.regs.CSTS_RDY != 0 { Option<bool>.Some(true) } else { .None } })
+}
+
+pub fn NvmeDrive.wait_not_rdy(regs: os.drivers.nvme.regs.NvmeRegs) -> bool needs { hw.Hw } {
+    os.task.wait_until(TIMEOUT_MS, { => if regs.read(os.drivers.nvme.regs.CSTS) & os.drivers.nvme.regs.CSTS_RDY == 0 { Option<bool>.Some(true) } else { .None } })
+}
+
+pub fn NvmeDrive.identify_controller(mut this: NvmeDrive) -> str needs { hw.Hw } {
+    let cid = this.advance_cid()
+    let entry = os.drivers.nvme.regs.SubmissionEntry.zeroed()
+    entry.identify(cid, 0, os.drivers.nvme.regs.CNS_CONTROLLER, this.memory.identify_address())
+    if !this.admin_command(entry, cid) {
+        return rs.empty_str()
+    }
+    let data: [u8] = hw.bytes(this.memory.identify_ptr(), os.drivers.nvme.regs.IDENTIFY_DATA_BYTES)
+    let info = os.drivers.nvme.identify.controller(data)
+    if info.max_sectors is .Some(limit) {
+        this.max_sectors = std.num.clamp(limit, 1, os.drivers.nvme.dma.SLOT_SECTORS)
+    }
+    if info.model.len() >= 4 {
+        info.model
+    } else {
+        rs.empty_str()
+    }
+}
+
+pub fn NvmeDrive.identify_namespace(mut this: NvmeDrive) -> bool needs { hw.Hw } {
+    let cid = this.advance_cid()
+    let entry = os.drivers.nvme.regs.SubmissionEntry.zeroed()
+    entry.identify(cid, os.drivers.nvme.regs.NSID_FIRST, os.drivers.nvme.regs.CNS_NAMESPACE, this.memory.identify_address())
+    if !this.admin_command(entry, cid) {
+        return false
+    }
+    let data: [u8] = hw.bytes(this.memory.identify_ptr(), os.drivers.nvme.regs.IDENTIFY_DATA_BYTES)
+    this.sectors_total = std.num.min(os.drivers.nvme.identify.namespace_sectors(data), std.u32.MAX.to_u64()).to_u32()
+    true
+}
+
+pub fn NvmeDrive.create_io_queues(mut this: NvmeDrive) -> bool needs { hw.Hw } {
+    let cid = this.advance_cid()
+    let cq_entry = os.drivers.nvme.regs.SubmissionEntry.zeroed()
+    cq_entry.create_io_cq(cid, IO_QUEUE_ID, os.drivers.nvme.regs.IO_QUEUE_ENTRIES, this.memory.io_cq_address())
+    if !this.admin_command(cq_entry, cid) {
+        return false
+    }
+    let cid = this.advance_cid()
+    let sq_entry = os.drivers.nvme.regs.SubmissionEntry.zeroed()
+    sq_entry.create_io_sq(cid, IO_QUEUE_ID, os.drivers.nvme.regs.IO_QUEUE_ENTRIES, IO_QUEUE_ID, this.memory.io_sq_address())
+    this.admin_command(sq_entry, cid)
+}
+
+pub fn NvmeDrive.advance_cid(mut this: NvmeDrive) -> u16 {
+    let cid = this.next_cid
+    this.next_cid = cid.wrapping_add(1)
+    cid
+}
+
+pub fn NvmeDrive.sq_doorbell(this: NvmeDrive, queue_id: u32) -> u64 {
+    this.regs.doorbell_offset(queue_id, false, this.doorbell_stride)
+}
+
+pub fn NvmeDrive.cq_doorbell(this: NvmeDrive, queue_id: u32) -> u64 {
+    this.regs.doorbell_offset(queue_id, true, this.doorbell_stride)
+}
+
+pub fn NvmeDrive.admin_command(mut this: NvmeDrive, entry: os.drivers.nvme.regs.SubmissionEntry, cid: u16) -> bool needs { hw.Hw } {
+    this.admin.push(entry)
+    this.regs.write(this.sq_doorbell(ADMIN_QUEUE_ID), this.admin.tail)
+    let status: Option<u32> = .None
+    let done = os.task.wait_until(TIMEOUT_MS, { =>
+        while this.admin.pop() is .Some(completion) {
+            if completion.cid() == cid {
+                status = .Some(completion.status())
+            }
+        }
+        if status.is_some() { Option<bool>.Some(true) } else { .None }
+    })
+    this.regs.write(this.cq_doorbell(ADMIN_QUEUE_ID), this.admin.head)
+    if !done {
+        this.failed = true
+    }
+    status == .Some(os.drivers.nvme.regs.STATUS_SUCCESS)
+}
+
+pub fn NvmeDrive.run_batch(mut this: NvmeDrive, opc: u8, items: [BatchItem]) -> bool needs { hw.Hw } {
+    if items.is_empty() {
+        return true
+    }
+    if this.failed {
+        return false
+    }
+    for slot in 0..items.len() {
+        let item = items[slot]
+        let entry = os.drivers.nvme.regs.SubmissionEntry.zeroed()
+        entry.io(opc, item.cid, this.nsid, item.lba.to_u64(), item.sectors.to_u16(), this.memory.slot_address(slot), this.memory.prp_second(slot, item.sectors.to_u64() * os.drivers.block.SECTOR_SIZE))
+        this.io.push(entry)
+    }
+    this.regs.write(this.sq_doorbell(IO_QUEUE_ID), this.io.tail)
+    let completed: u64 = 0u64
+    let failed: bool = false
+    let finished = os.task.wait_until(TIMEOUT_MS, { =>
+        while this.io.pop() is .Some(completion) {
+            if rs.any(items, { item => item.cid == completion.cid() }) {
+                completed += 1
+                if completion.status() != os.drivers.nvme.regs.STATUS_SUCCESS {
+                    failed = true
+                }
+            }
+        }
+        if completed == items.len() { Option<bool>.Some(true) } else { .None }
+    })
+    if !finished {
+        this.failed = true
+    }
+    this.regs.write(this.cq_doorbell(IO_QUEUE_ID), this.io.head)
+    finished && !failed
+}
+
+pub fn NvmeDrive.flush(mut this: NvmeDrive) -> bool needs { hw.Hw } {
+    if this.failed {
+        return false
+    }
+    let cid = this.advance_cid()
+    let entry = os.drivers.nvme.regs.SubmissionEntry.zeroed()
+    entry.flush(cid, this.nsid)
+    this.io.push(entry)
+    this.regs.write(this.sq_doorbell(IO_QUEUE_ID), this.io.tail)
+    let answer: Option<bool> = .None
+    let finished = os.task.wait_until(TIMEOUT_MS, { =>
+        while this.io.pop() is .Some(completion) {
+            if completion.cid() == cid {
+                answer = .Some(completion.status() == os.drivers.nvme.regs.STATUS_SUCCESS)
+            }
+        }
+        if answer.is_some() { Option<bool>.Some(true) } else { .None }
+    })
+    this.regs.write(this.cq_doorbell(IO_QUEUE_ID), this.io.head)
+    if !finished {
+        this.failed = true
+    }
+    answer ?? false
+}
+
+pub fn NvmeDrive.fill_batch(mut this: NvmeDrive, start_lba: u32, count: u32, mut items: [BatchItem]) -> (u64, u32) {
+    let used: u64 = 0u64
+    let lba = start_lba
+    let sectors: u32 = 0u32
+    while used < os.drivers.nvme.dma.MAX_IN_FLIGHT && sectors < count {
+        let run = std.num.min((count - sectors), this.max_sectors)
+        items[used] = BatchItem { cid: this.advance_cid(), lba, sectors: run }
+        used += 1
+        lba += run
+        sectors += run
+    }
+    (used, sectors)
+}
+
+
+pub fn NvmeDrive.id(this: NvmeDrive) -> u8 {
+    this.id
+}
+
+pub fn NvmeDrive.model(this: NvmeDrive) -> str {
+    this.model.clone()
+}
+
+pub fn NvmeDrive.sectors(this: NvmeDrive) -> u32 {
+    this.sectors_total
+}
+
+pub fn NvmeDrive.read_sector(mut this: NvmeDrive, lba: u32, mut buffer: [u8]) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    this.read_sectors(lba, 1, mut buffer)
+}
+
+pub fn NvmeDrive.write_sector(mut this: NvmeDrive, lba: u32, buffer: [u8]) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    this.write_sectors(lba, 1, buffer)
+}
+
+pub fn NvmeDrive.read_sectors(mut this: NvmeDrive, start_lba: u32, count: u32, mut buf_: [u8]) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    if count == 0 {
+        return .Ok(())
+    }
+    let .Some(bytes) = os.drivers.block_range.sector_buffer_bytes(count, os.drivers.block.SECTOR_SIZE) else {
+        return .Err(os.fs.error.FsError.BufferTooSmall)
+    }
+    if buf_.len() < bytes {
+        return .Err(os.fs.error.FsError.BufferTooSmall)
+    }
+    if !os.drivers.block_range.valid_lba_range(start_lba, count, this.sectors_total) {
+        return .Err(os.fs.error.FsError.ReadError)
+    }
+    let done: u32 = 0u32
+    while done < count {
+        let items: [BatchItem; 8] = [BatchItem.EMPTY; 8]
+        let (used, sectors) = this.fill_batch(start_lba + done, count - done, mut items)
+        if !this.run_batch(os.drivers.nvme.regs.OP_IO_READ, items[..used]) {
+            return .Err(os.fs.error.FsError.ReadError)
+        }
+        let copied: u32 = 0u32
+        let v1 = items[..used]
+        for slot in 0..v1.len() {
+            let item = v1[slot]
+            {
+                let at = (done + copied).to_u64() * os.drivers.block.SECTOR_SIZE
+                hw.Hw.mem_get(this.memory.slot_ptr(slot), mut buf_[at..at + item.sectors.to_u64() * os.drivers.block.SECTOR_SIZE])
+            }
+            copied += item.sectors
+        }
+        done += sectors
+    }
+    .Ok(())
+}
+
+pub fn NvmeDrive.write_sectors(mut this: NvmeDrive, start_lba: u32, count: u32, buf_: [u8]) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    if count == 0 {
+        return .Ok(())
+    }
+    let .Some(bytes) = os.drivers.block_range.sector_buffer_bytes(count, os.drivers.block.SECTOR_SIZE) else {
+        return .Err(os.fs.error.FsError.BufferTooSmall)
+    }
+    if buf_.len() < bytes {
+        return .Err(os.fs.error.FsError.BufferTooSmall)
+    }
+    if !os.drivers.block_range.valid_lba_range(start_lba, count, this.sectors_total) {
+        return .Err(os.fs.error.FsError.WriteError)
+    }
+    let done: u32 = 0u32
+    while done < count {
+        let items: [BatchItem; 8] = [BatchItem.EMPTY; 8]
+        let (used, sectors) = this.fill_batch(start_lba + done, count - done, mut items)
+        let copied: u32 = 0u32
+        let v1 = items[..used]
+        for slot in 0..v1.len() {
+            let item = v1[slot]
+            {
+                let at = (done + copied).to_u64() * os.drivers.block.SECTOR_SIZE
+                hw.Hw.mem_put(this.memory.slot_ptr(slot), buf_[at..at + item.sectors.to_u64() * os.drivers.block.SECTOR_SIZE])
+            }
+            copied += item.sectors
+        }
+        if !this.run_batch(os.drivers.nvme.regs.OP_IO_WRITE, items[..used]) {
+            return .Err(os.fs.error.FsError.WriteError)
+        }
+        done += sectors
+    }
+    .Ok(())
+}
+
+pub fn NvmeDrive.sync(mut this: NvmeDrive) needs { hw.Hw } {
+    if !this.flush() {
+        os.utils.bootlog.log("NVMe: drive ${this.id} flush failed\n")
+    }
+}
+
+pub fn detect(start_id: u8) -> Vec<os.drivers.block.BlockDevice> needs { hw.Hw } {
+    let started = os.utils.timer.uptime_ms()
+    let devices: Vec<os.drivers.block.BlockDevice> = Vec.new()
+    let controllers = os.drivers.pci.find_nvme_controllers()
+    let next_id = start_id
+    for controller in controllers {
+        let regs = os.drivers.nvme.regs.NvmeRegs.new(controller.bar0)
+        let .Some(memory) = os.drivers.nvme.dma.DmaMemory.new() else {
+            continue
+        }
+        if controller.enable_msix(NVME_VECTOR.to_u8()) && register_handler() {
+            os.utils.bootlog.log("NVMe: MSI-X vector 0x${rs.hex_upper(NVME_VECTOR, 2)}, interrupt mode\n")
+        } else {
+            os.utils.bootlog.log("NVMe: MSI-X unavailable, polling mode\n")
+        }
+        match NvmeDrive.init(move regs, move memory, next_id) {
+            .Some(drive) => {
+                os.utils.bootlog.log("NVMe: drive on controller ${next_id}: ${drive.model()} (${drive.sectors()} sectors)\n")
+                devices.push(os.drivers.block.BlockDevice.new(next_id, drive.model(), .Nvme(drive)))
+                next_id += 1
+            }
+            .None => {}
+        }
+    }
+    os.utils.bootlog.log("NVMe: probe done in ${os.utils.timer.uptime_ms().wrapping_sub(started)} ms\n")
+    devices
+}
+
+/// The interrupt only wakes the CPU: whoever waits looks at the queue itself.
+pub fn on_interrupt() {}
+

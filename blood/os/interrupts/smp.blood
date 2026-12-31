@@ -1,0 +1,326 @@
+namespace os.interrupts.smp
+
+priv const MADT_SIGNATURE: u32 = rs.u32_le(b"APIC")
+
+priv const MADT_ENTRIES_OFFSET: u64 = 44
+
+priv const MAX_APS: u64 = 31
+
+priv const TRAMPOLINE_LIMIT: u64 = os.memory.frame.LOW_MEMORY_LIMIT
+
+priv const REAL_OFFSET: u64 = 0x000
+
+priv const PROTECTED_OFFSET: u64 = 0x100
+
+priv const LONG_OFFSET: u64 = 0x200
+
+priv const GDT_OFFSET: u64 = 0x300
+
+priv const GDTR_OFFSET: u64 = 0x328
+
+priv const PML4_OFFSET: u64 = 0x400
+
+priv const ENTRY_OFFSET: u64 = 0x408
+
+priv const STACK_OFFSET: u64 = 0x410
+
+priv const CPU_OFFSET: u64 = 0x418
+
+priv const NX_OFFSET: u64 = 0x41C
+
+priv const FAR_POINTER_OFFSET: u64 = 0x420
+
+priv const PAGE_OFFSET: u64 = 0x428
+
+priv const BOOT_STACK_PAGES: u64 = 32
+
+priv const ICR_INIT_ASSERT: u32 = 0x0000_C500
+
+priv const ICR_INIT_DEASSERT: u32 = 0x0000_8500
+
+priv const ICR_STARTUP: u32 = 0x0000_0600
+
+priv const INIT_DELAY_US: u64 = 10_000
+
+priv const SIPI_DELAY_US: u64 = 200
+
+priv const ONLINE_WAIT_MS: u64 = 500
+
+priv const FALLBACK_SPIN_LIMIT: u64 = 300_000_000
+
+pub enum ApStart {
+    Online
+    Skipped
+    TimedOut
+}
+
+pub const ONLINE: hw.AtomicsBool = hw.AtomicsBool { slot: 3400, len: 32 }
+
+pub const AP_COUNT: hw.AtomicU32 = hw.AtomicU32 { slot: 225 }
+
+pub fn ap_count() -> u64 needs { hw.Hw } {
+    AP_COUNT.load().to_u64()
+}
+
+pub fn init(rsdp: u64) needs { hw.Hw } {
+    let .Some(madt) = os.utils.acpi.find_table(rsdp, MADT_SIGNATURE) else {
+        os.utils.bootlog.log("SMP: MADT not found, staying on the boot CPU\n")
+        return
+    }
+    let ids = collect(madt)
+    ids.sort()
+    ids.dedup()
+    let detected = std.num.max(ids.len(), 1)
+    let boot_id = os.interrupts.apic.lapic_id_full()
+    let targets: Vec<u32> = [x1 for x1 in ids if (x1) != boot_id]
+    if targets.is_empty() {
+        os.utils.bootlog.log("SMP: ${detected} CPU detected, single-core mode\n")
+        return
+    }
+    if targets.len() > MAX_APS {
+        targets.truncate(MAX_APS)
+        os.utils.bootlog.log("SMP: ${detected}, cpu slots are limited to ${MAX_APS}\n")
+    }
+    os.utils.bootlog.log("SMP: ${detected} CPU(s) detected, starting ${targets.len()} application processor(s)\n")
+    let .Some(page) = trampoline_page() else {
+        return
+    }
+    let kernel_cr3 = kernel_cr3()
+    let entry = hw.Hw.symbol(hw.SYM_AP_ENTER)
+    let nx = os.memory.paging.snapshot().nx
+    for offset in 0..targets.len() {
+        let apic_id = targets[offset]
+        match start(offset + 1, apic_id, page, kernel_cr3, entry, nx) {
+            .TimedOut => {
+                os.utils.bootlog.log("SMP: an AP timed out, stopping further starts to keep the trampoline intact\n")
+                break
+            }
+            .Online | .Skipped => {}
+        }
+    }
+    let online = ap_count()
+    os.utils.bootlog.log("SMP: ${online} of ${targets.len()} application processor(s) online\n")
+}
+
+priv fn collect(madt: u64) -> Vec<u32> needs { hw.Hw } {
+    let .Some(length) = os.utils.acpi.table_length(os.utils.acpi.read_table_u32(madt, 4), MADT_ENTRIES_OFFSET) else {
+        return Vec.new()
+    }
+    let ids: Vec<u32> = Vec.new()
+    let offset = MADT_ENTRIES_OFFSET
+    while os.utils.acpi_table.entry_end(offset, 2, length).is_some() {
+        let entry_type = os.utils.acpi.read_table_u8(madt, offset)
+        let entry_len = os.utils.acpi.read_table_u8(madt, offset + 1).to_u64()
+        if entry_len < 2 {
+            break
+        }
+        let .Some(next) = os.utils.acpi_table.entry_end(offset, entry_len, length) else {
+            break
+        }
+        let entry = madt + offset
+        match entry_type {
+            0 if entry_len >= 8 => {
+                if os.utils.acpi.read_table_u32(entry, 4) & 1 != 0 {
+                    ids.push(os.utils.acpi.read_table_u8(entry, 3).to_u32())
+                }
+            }
+            9 if entry_len >= 12 => {
+                if os.utils.acpi.read_table_u32(entry, 8) & 1 != 0 {
+                    ids.push(os.utils.acpi.read_table_u32(entry, 4))
+                }
+            }
+            _ => {}
+        }
+        offset = next
+    }
+    ids
+}
+
+priv fn kernel_cr3() -> u64 needs { hw.Hw } {
+    let stored = os.memory.paging.kpti.kernel_cr3()
+    if stored != 0 {
+        stored
+    } else {
+        os.memory.paging.snapshot().cr3
+    }
+}
+
+priv fn trampoline_page() -> Option<u64> needs { hw.Hw } {
+    let reserved = os.memory.FRAME_ALLOCATOR.with({ mut g => g.take_low_page() })
+    let frame: u64 = match reserved {
+        .Some(page) => page
+        .None => {
+            let .Some(frame) = os.memory.FRAME_ALLOCATOR.with({ mut g => g.allocate_zeroed_frame() }) else {
+                os.utils.bootlog.log("SMP: no frame for the AP trampoline, staying on 1 CPU\n")
+                return .None
+            }
+            if frame < 0x1000 || frame >= TRAMPOLINE_LIMIT {
+                let _ = os.memory.FRAME_ALLOCATOR.with({ mut g => g.deallocate_frame(frame) })
+                os.utils.bootlog.log("SMP: no page below 1 MiB for the AP trampoline (0x${rs.hex(frame, 0)}), staying on 1 CPU\n")
+                return .None
+            }
+            frame
+        }
+    }
+    hw.Hw.mem_fill(frame, 0, 4096)
+    if !os.memory.paging.ensure_executable_page(frame) {
+        os.utils.bootlog.log("SMP: trampoline page 0x${rs.hex(frame, 0)} cannot be made executable, staying on 1 CPU\n")
+        return .None
+    }
+    os.utils.bootlog.log("SMP: AP trampoline page 0x${rs.hex(frame, 0)}\n")
+    .Some(frame)
+}
+
+priv fn start(index: u64, apic_id: u32, page: u64, kernel_cr3: u64, entry: u64, nx: bool) -> ApStart needs { hw.Hw } {
+    let stack = os.memory.FRAME_ALLOCATOR.with({ mut g => g.allocate_contiguous_frames(BOOT_STACK_PAGES) })
+    let .Some(stack) = stack else {
+        os.utils.bootlog.log("SMP: cpu ${index} has no boot stack, skipped\n")
+        return ApStart.Skipped
+    }
+    let top = stack + BOOT_STACK_PAGES * 4096
+    if !build_page(page, kernel_cr3, entry, top, index.to_u32(), nx) {
+        os.utils.bootlog.log("SMP: cpu ${index} trampoline cannot encode its state, skipped\n")
+        return ApStart.Skipped
+    }
+    ONLINE.at(index).store(false)
+    hw.Hw.mfence()
+    let vector = (page >> 12).to_u32()
+    if !os.interrupts.apic.send_ipi(apic_id, ICR_INIT_ASSERT) {
+        os.utils.bootlog.log("SMP: cpu ${index} INIT was rejected (apic id ${apic_id})\n")
+        return ApStart.Skipped
+    }
+    delay_us(INIT_DELAY_US)
+    let _ = os.interrupts.apic.send_ipi(apic_id, ICR_INIT_DEASSERT)
+    delay_us(SIPI_DELAY_US)
+    let _ = os.interrupts.apic.send_ipi(apic_id, ICR_STARTUP | vector)
+    delay_us(SIPI_DELAY_US)
+    let _ = os.interrupts.apic.send_ipi(apic_id, ICR_STARTUP | vector)
+    if !wait_online(index) {
+        os.utils.bootlog.log("SMP: cpu ${index} did not start (apic id ${apic_id})\n")
+        return ApStart.TimedOut
+    }
+    os.utils.bootlog.log("SMP: cpu ${index} online (apic id ${apic_id})\n")
+    ApStart.Online
+}
+
+priv fn build_page(page: u64, kernel_cr3: u64, entry: u64, stack_top: u64, cpu_: u32, nx: bool) -> bool needs { hw.Hw } {
+    if page > std.u32.MAX.to_u64() || kernel_cr3 > std.u32.MAX.to_u64() {
+        return false
+    }
+    if stack_top > std.u32.MAX.to_u64() {
+        return false
+    }
+    if !install(hw.SYM_AP_REAL, page, REAL_OFFSET, PROTECTED_OFFSET)
+        || !install(hw.SYM_AP_PROTECTED, page, PROTECTED_OFFSET, LONG_OFFSET)
+        || !install(hw.SYM_AP_LONG, page, LONG_OFFSET, GDT_OFFSET) {
+        return false
+    }
+    let base = page.to_u32()
+    hw.Hw.w64(page + GDT_OFFSET, 0)
+    hw.Hw.w64(page + GDT_OFFSET + 8, descriptor(base, 0xFFFFF, 0x9A, 0xC))
+    hw.Hw.w64(page + GDT_OFFSET + 16, descriptor(base, 0xFFFFF, 0x92, 0xC))
+    hw.Hw.w64(page + GDT_OFFSET + 24, descriptor(0, 0xFFFFF, 0x9A, 0xA))
+    hw.Hw.w64(page + GDT_OFFSET + 32, descriptor(0, 0xFFFFF, 0x92, 0xC))
+    hw.Hw.w16(page + GDTR_OFFSET, 39)
+    hw.Hw.w32(page + GDTR_OFFSET + 2, base + GDT_OFFSET.to_u32())
+    hw.Hw.w64(page + PML4_OFFSET, kernel_cr3)
+    hw.Hw.w64(page + ENTRY_OFFSET, entry)
+    hw.Hw.w64(page + STACK_OFFSET, stack_top)
+    hw.Hw.w32(page + CPU_OFFSET, cpu_)
+    hw.Hw.w32(page + NX_OFFSET, rs.bool_u32(nx))
+    hw.Hw.w32(page + FAR_POINTER_OFFSET, (page + LONG_OFFSET).to_u32())
+    hw.Hw.w16(page + FAR_POINTER_OFFSET + 4, 0x18)
+    hw.Hw.w32(page + PAGE_OFFSET, base)
+    true
+}
+
+/// Copies one part of the start-up code from `blood/rt/entry.S`; its end is the next symbol.
+priv fn install(symbol: u64, page: u64, offset: u64, limit: u64) -> bool needs { hw.Hw } {
+    let start = hw.Hw.symbol(symbol)
+    let bytes = hw.Hw.symbol(symbol + 1) - start
+    if bytes > limit - offset {
+        return false
+    }
+    hw.Hw.mem_copy(page + offset, start, bytes)
+    true
+}
+
+priv fn descriptor(base: u32, limit: u32, access: u8, flags: u8) -> u64 {
+    let limit = limit.to_u64()
+    let base = base.to_u64()
+    limit & 0xFFFF | (base & 0xFFFF) << 16 | (base >> 16 & 0xFF) << 32 | access.to_u64() << 40 | (limit >> 16 & 0xF) << 48 | (flags.to_u64() & 0xF) << 52 | (base >> 24 & 0xFF) << 56
+}
+
+priv fn delay_us(microseconds: u64) needs { hw.Hw } {
+    match os.utils.timer.tsc_hz() {
+        .Some(hz) => os.utils.timer.delay_cycles(hz / 1_000_000 * microseconds + hz % 1_000_000 * microseconds / 1_000_000)
+        .None => os.utils.timer.delay_cycles(microseconds.saturating_mul(2_000))
+    }
+}
+
+priv fn wait_online(index: u64) -> bool needs { hw.Hw } {
+    let started = os.utils.timer.read_tsc()
+    let budget: Option<u64> = os.utils.timer.tsc_hz().map({ move hz => hz.saturating_mul(ONLINE_WAIT_MS) / 1000 })
+    let spins: u64 = 0u64
+    loop {
+        if ONLINE.at(index).load() {
+            return true
+        }
+        match budget {
+            .Some(limit) => {
+                if os.utils.timer.read_tsc().wrapping_sub(started) > limit {
+                    return false
+                }
+            }
+            .None => {
+                spins += 1
+                if spins > FALLBACK_SPIN_LIMIT {
+                    return false
+                }
+            }
+        }
+        hw.Hw.pause()
+    }
+}
+
+/// First Blood code on another CPU, called by the start-up code in `blood/rt/entry.S`. Returning
+/// stops that CPU.
+pub fn ap_entry(index: u64) needs { hw.Hw } {
+    if index == 0 || index >= os.cpu_.MAX_CPUS {
+        return
+    }
+    if prepare_cpu(index) is .Err(why) {
+        os.utils.bootlog.log("SMP: cpu ${index} ${why}, halted\n")
+        os.interrupts.exceptions.halt_forever()
+    }
+    ONLINE.at(index).store(true)
+    let _ = AP_COUNT.fetch_add(1)
+    hw.Hw.sti()
+    os.user.sched.run_ap()
+}
+
+priv fn prepare_cpu(index: u64) -> Result<(), str> needs { hw.Hw } {
+    os.cpu_.bind_gs(index)
+    os.memory.paging.kpti.initialize_current(index, os.memory.paging.kernel_cr3())
+    let _ = os.memory.paging.init_cpu_attributes()
+    if !os.interrupts.gdt.init_cpu(index) {
+        return .Err("cannot allocate per-CPU tables")
+    }
+    if !os.interrupts.idt.load() {
+        return .Err("cannot load the IDT")
+    }
+    os.user.syscall.init_cpu()
+    os.kpti.enable_cpu(index)?
+    let _ = os.drivers.cpu_.enable_float()
+    os.memory.paging.kpti.set_fpu_mask(os.fpu.mask())
+    let _ = os.drivers.cpu_.enable_performance()
+    let _ = os.drivers.cpu_.enable_protections()
+    if !os.interrupts.apic.prepare_ap() {
+        return .Err("local APIC is unavailable")
+    }
+    os.interrupts.apic.register_cpu(index)
+    if !os.interrupts.apic.start_cpu() {
+        return .Err("timer is unavailable")
+    }
+    .Ok(())
+}

@@ -1,0 +1,81 @@
+namespace os.image
+
+priv const DOS_SIGNATURE_OFFSET: u64 = 0x3C
+
+priv const NT_SIGNATURE: u32 = 0x0000_4550
+
+priv const SECTION_TABLE_START: u64 = 24
+
+priv const SECTION_HEADER_SIZE: u64 = 40
+
+priv const SECTION_VIRTUAL_SIZE: u64 = 8
+
+priv const SECTION_VIRTUAL_ADDRESS: u64 = 12
+
+priv const SECTION_RAW_SIZE: u64 = 16
+
+priv const SECTION_CHARACTERISTICS: u64 = 36
+
+priv const MEM_EXECUTE: u32 = 0x2000_0000
+
+priv const MEM_READ: u32 = 0x4000_0000
+
+priv const MEM_WRITE: u32 = 0x8000_0000
+
+pub struct ImageSection {
+    pub offset: u64
+    pub len: u64
+    pub writable: bool
+    pub executable: bool
+}
+
+pub fn sections(image: [u8]) -> Result<Vec<ImageSection>, str> {
+    if image.len() < DOS_SIGNATURE_OFFSET + 4 {
+        return .Err("kernel image is too small")
+    }
+    let nt = read_u32(image, DOS_SIGNATURE_OFFSET)?.to_u64()
+    if (read_u32(image, nt)? != NT_SIGNATURE) {
+        return .Err("kernel image is not PE/COFF")
+    }
+    let count = read_u16(image, nt + 6)?.to_u64()
+    let optional = read_u16(image, nt + 20)?.to_u64()
+    let table: u64 = (try nt.checked_add(SECTION_TABLE_START)).ok().and_then({ move value => (try value.checked_add(optional)).ok() }).ok_or("kernel image section table overflow")?
+    let sections: Vec<ImageSection> = Vec.new()
+    for index in 0..count {
+        let header: u64 = (try table.checked_add((try index.checked_mul(SECTION_HEADER_SIZE)).ok().ok_or("kernel image section overflow")?)).ok().ok_or("kernel image section header overflow")?
+        let virtual_size = read_u32(image, header + SECTION_VIRTUAL_SIZE)?.to_u64()
+        let virtual_address = read_u32(image, header + SECTION_VIRTUAL_ADDRESS)?.to_u64()
+        let raw_size = read_u32(image, header + SECTION_RAW_SIZE)?.to_u64()
+        let characteristics = read_u32(image, header + SECTION_CHARACTERISTICS)?
+        let len = std.num.max(virtual_size, raw_size)
+        if len == 0 {
+            continue
+        }
+        let executable = characteristics & MEM_EXECUTE != 0
+        let readable = characteristics & MEM_READ != 0
+        if !executable && !readable {
+            continue
+        }
+        sections.push(ImageSection { offset: virtual_address, len, writable: characteristics & MEM_WRITE != 0, executable })
+    }
+    if sections.is_empty() {
+        return .Err("kernel image has no mappable sections")
+    }
+    .Ok(sections)
+}
+
+priv fn read_u16(image: [u8], offset: u64) -> Result<u16, str> {
+    let bytes: [u8] = read_bytes(image, offset, 2)?
+    .Ok(std.bytes.load_u16_le(bytes, 0))
+}
+
+priv fn read_u32(image: [u8], offset: u64) -> Result<u32, str> {
+    let bytes: [u8] = read_bytes(image, offset, 4)?
+    .Ok(std.bytes.load_u32_le(bytes, 0))
+}
+
+priv fn read_bytes(image: [u8], offset: u64, width: u64) -> Result<[u8], str> {
+    let end: u64 = (try offset.checked_add(width)).ok().ok_or("kernel image header overflow")?
+    rs.sub(image, offset, end).ok_or("kernel image header is out of bounds")
+}
+

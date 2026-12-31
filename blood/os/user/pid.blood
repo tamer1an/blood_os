@@ -1,0 +1,29 @@
+namespace os.user.pid
+
+pub const ROOT_PID: u32 = 1
+
+pub fn allocate(mut next: u32, max: u32, used: (u32) -> bool) -> Option<u32> {
+    if max <= ROOT_PID {
+        return .None
+    }
+    let first = ROOT_PID + 1
+    let candidate: u32 = if next > ROOT_PID && next <= max {
+        next
+    } else {
+        first
+    }
+    for _ in ROOT_PID..max {
+        let pid = candidate
+        candidate = if candidate >= max {
+            first
+        } else {
+            candidate + 1
+        }
+        if !used(pid) {
+            next = candidate
+            return .Some(pid)
+        }
+    }
+    .None
+}
+

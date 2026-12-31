@@ -1,0 +1,44 @@
+namespace os.drivers.i2c.lpss_spec
+
+pub const PRIVATE_OFFSET: u64 = 0x200
+
+pub const CAPS: u64 = 0xFC
+
+pub const CAPS_TYPE_MASK: u32 = 0x00F0
+
+pub const CAPS_TYPE_I2C: u32 = 0x00
+
+pub const CLOCK_GATE: u64 = 0x00
+
+pub const CLOCK_GATE_ENABLE: u32 = 1u32 << 0
+
+pub const RESETS: u64 = 0x04
+
+pub const RESETS_FUNC: u32 = 0x3
+
+pub const RESETS_IDMA: u32 = 1u32 << 2
+
+pub const RESETS_RELEASE: u32 = RESETS_FUNC | RESETS_IDMA
+
+pub const REMAP_ADDR: u64 = 0x40
+
+pub const COMPONENT_TYPE: u64 = 0xFC
+
+@derive(Copy)
+pub struct Caps {
+    pub raw: u32
+}
+
+pub fn Caps.from_raw(raw: u32) -> Caps {
+    Caps { raw }
+}
+
+pub fn Caps.is_i2c(this: Caps) -> bool {
+    this.raw & CAPS_TYPE_MASK == CAPS_TYPE_I2C
+}
+
+pub fn Caps.device_type(this: Caps) -> u32 {
+    (this.raw & CAPS_TYPE_MASK) >> 4
+}
+
+

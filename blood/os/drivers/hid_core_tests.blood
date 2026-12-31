@@ -1,0 +1,166 @@
+namespace os.drivers.hid_core
+
+priv const MOUSE_DESCRIPTOR: [u8; 52] = [
+    0x05u8, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x09, 0x01, 0xA1, 0x00,
+    0x05, 0x09, 0x19, 0x01, 0x29, 0x03, 0x15, 0x00, 0x25, 0x01,
+    0x95, 0x03, 0x75, 0x01, 0x81, 0x02, 0x95, 0x01, 0x75, 0x05,
+    0x81, 0x03, 0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x09, 0x38,
+    0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x03, 0x81, 0x06,
+    0xC0, 0xC0,
+]
+
+priv const BUTTON_ONLY_DESCRIPTOR: [u8; 20] = [
+    0x05u8, 0x09, 0x19, 0x01, 0x29, 0x03, 0x15, 0x00, 0x25, 0x01,
+    0x95, 0x03, 0x75, 0x01, 0x81, 0x02, 0x95, 0x05, 0x81, 0x03,
+]
+
+priv const TOUCHPAD_DESCRIPTOR: [u8; 70] = [
+    0x05u8, 0x0D, 0x09, 0x05, 0xA1, 0x01, 0x85, 0x01, 0x09, 0x22,
+    0xA1, 0x02, 0x09, 0x42, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01,
+    0x95, 0x01, 0x81, 0x02, 0x95, 0x07, 0x81, 0x03, 0x09, 0x51,
+    0x75, 0x08, 0x95, 0x01, 0x81, 0x02, 0x05, 0x01, 0x09, 0x30,
+    0x09, 0x31, 0x16, 0x00, 0x00, 0x26, 0xFF, 0x0F, 0x75, 0x10,
+    0x95, 0x02, 0x81, 0x02, 0xC0, 0x05, 0x0D, 0x09, 0x54, 0x15,
+    0x00, 0x25, 0x05, 0x75, 0x08, 0x95, 0x01, 0x81, 0x02, 0xC0,
+]
+
+priv fn mouse_report(dx: i8, dy: i8, buttons: u8) -> [u8; 4] {
+    [buttons, dx.to_u8(), dy.to_u8(), 0]
+}
+
+priv fn decode_contact(set: ReportSet, mut state: PointerState, x: u16, y: u16, tip: u8, count: u8) -> PointerDelta {
+    let report = [
+        0x01u8, tip, 0x00,
+        x.to_u8(), (x >> 8).to_u8(), y.to_u8(),
+        (y >> 8).to_u8(), count,
+    ]
+    set.decode(report, 1024, 768, mut state)
+}
+
+test "rejects invalid hidi2c descriptor" {
+    assert Hidi2cDescriptor.parse([0u8; 30]).is_none()
+    let bytes = [0u8; 30]
+    bytes[0] = 30
+    bytes[2] = 0x00
+    bytes[3] = 0x01
+    bytes[4] = 4
+    bytes[6] = 1
+    bytes[8] = 2
+    bytes[10] = 16
+    bytes[16] = 3
+    bytes[18] = 4
+    assert Hidi2cDescriptor.parse(bytes).is_some()
+    bytes[8] = 0
+    assert Hidi2cDescriptor.parse(bytes).is_none()
+}
+
+test "parses mouse descriptor" {
+    let set = parse(MOUSE_DESCRIPTOR)
+    assert set.layouts().len() == 1
+    let layout = set.layouts()[0]
+    assert layout.id == 0
+    assert layout.button_count == 3
+    assert rs.unwrap(layout.x).offset == 8
+    assert rs.unwrap(layout.y).offset == 16
+    assert rs.unwrap(layout.wheel).offset == 24
+    assert rs.unwrap(layout.x).relative
+    assert set.max_input_bytes() == 4
+    assert set.has_pointer()
+}
+
+test "decodes relative mouse" {
+    let set = parse(MOUSE_DESCRIPTOR)
+    let state = PointerState.new()
+    let first = set.decode(mouse_report(10, -5, 1), 1920, 1080, mut state)
+    assert (first.dx, first.dy, first.wheel) == (10, -5, 0)
+    assert first.buttons == 1
+    assert first.moved
+    let release = set.decode(mouse_report(0, 0, 0), 1920, 1080, mut state)
+    assert (release.dx, release.dy) == (0, 0)
+    assert release.buttons == 0
+}
+
+test "decodes mouse wheel" {
+    let set = parse(MOUSE_DESCRIPTOR)
+    let state = PointerState.new()
+    let up = set.decode([0u8, 0, 0, 1], 1920, 1080, mut state)
+    assert (up.dx, up.dy, up.wheel) == (0, 0, 1)
+    assert up.moved
+    let down = set.decode([0u8, 0, 0, 0xFF], 1920, 1080, mut state)
+    assert (down.dx, down.dy, down.wheel) == (0, 0, -1)
+    assert down.moved
+}
+
+test "decodes absolute touchpad without jumps" {
+    let set = parse(TOUCHPAD_DESCRIPTOR)
+    assert set.layouts().len() == 1
+    let layout = set.layouts()[0]
+    assert layout.id == 1
+    assert set.max_input_bytes() == 8
+    assert !rs.unwrap(layout.x).relative
+    assert rs.unwrap(layout.tip).offset == 0
+    assert rs.unwrap(layout.contact_count).offset == 48
+    let state = PointerState.new()
+    let first = decode_contact(set, mut state, 1024, 2048, 1, 1)
+    assert (first.dx, first.dy) == (0, 0)
+    assert first.buttons == 1
+    let second = decode_contact(set, mut state, 2048, 2048, 1, 1)
+    assert (second.dx > 200 && second.dx < 300)
+    assert second.dy == 0
+    let lift = decode_contact(set, mut state, 2048, 2048, 0, 0)
+    assert (lift.dx, lift.dy, lift.buttons) == (0, 0, 0)
+    let retouch = decode_contact(set, mut state, 0, 0, 1, 1)
+    assert (retouch.dx, retouch.dy) == (0, 0)
+    assert retouch.buttons == 1
+}
+
+test "ignores unknown report ids" {
+    let set = parse(TOUCHPAD_DESCRIPTOR)
+    let state = PointerState.new()
+    let delta = set.decode([0x02u8, 1, 0, 0, 0, 0, 0, 0], 1024, 768, mut state)
+    assert !delta.moved
+    assert delta.buttons == 0
+}
+
+test "treats unsigned logical maximum" {
+    let descriptor = [
+        0x05u8, 0x01, 0x09, 0x30, 0x15, 0x00, 0x25, 0xFF, 0x75, 0x08,
+        0x95, 0x01, 0x81, 0x02, 0x09, 0x31, 0x81, 0x02,
+    ]
+    let set = parse(descriptor)
+    let layout = set.layouts()[0]
+    assert rs.unwrap(layout.x).logical_max == 255
+    assert rs.unwrap(layout.y).logical_max == 255
+    let state = PointerState.new()
+    let first = set.decode([0u8, 0], 255, 255, mut state)
+    assert !first.moved
+    let second = set.decode([128u8, 0], 255, 255, mut state)
+    assert (second.dx >= 127 && second.dx <= 128)
+    assert second.dy == 0
+}
+
+test "counts button only layout bytes" {
+    let set = parse(BUTTON_ONLY_DESCRIPTOR)
+    assert set.layouts().len() == 1
+    assert set.layouts()[0].button_count == 3
+    assert set.max_input_bytes() == 1
+    assert !set.has_pointer()
+}
+
+test "tip switch overrides contact count" {
+    let set = parse(TOUCHPAD_DESCRIPTOR)
+    let state = PointerState.new()
+    let pressed = decode_contact(set, mut state, 1024, 2048, 1, 1)
+    assert pressed.buttons == 1
+    let lifted = set.decode([0x01u8, 0x00, 0x00, 0x00, 0x08, 0x00, 0x08, 0x01], 1024, 768, mut state)
+    assert (lifted.dx, lifted.dy) == (0, 0)
+    assert lifted.buttons == 0
+}
+
+test "survives truncated descriptors" {
+    for length in 0..MOUSE_DESCRIPTOR.len() {
+        let set = parse(MOUSE_DESCRIPTOR[..length])
+        let _ = set.layouts().len()
+    }
+}
+

@@ -1,0 +1,743 @@
+namespace os.utils.aml
+
+priv const HEADER_LENGTH: u64 = 36
+
+priv const ROOT_CHAR: u8 = 0x5C
+
+priv const PARENT_CHAR: u8 = 0x5E
+
+priv const DUAL_NAME_PREFIX: u8 = 0x2E
+
+priv const MULTI_NAME_PREFIX: u8 = 0x2F
+
+priv const NULL_NAME: u8 = 0x00
+
+priv const NAME_OP: u8 = 0x08
+
+priv const SCOPE_OP: u8 = 0x10
+
+priv const METHOD_OP: u8 = 0x14
+
+priv const EXTERNAL_OP: u8 = 0x15
+
+priv const ALIAS_OP: u8 = 0x06
+
+priv const IF_OP: u8 = 0xA0
+
+priv const ELSE_OP: u8 = 0xA1
+
+priv const WHILE_OP: u8 = 0xA2
+
+priv const NOOP_OP: u8 = 0xA3
+
+priv const ZERO_OP: u8 = 0x00
+
+priv const ONE_OP: u8 = 0x01
+
+priv const BYTE_PREFIX: u8 = 0x0A
+
+priv const WORD_PREFIX: u8 = 0x0B
+
+priv const DWORD_PREFIX: u8 = 0x0C
+
+priv const STRING_PREFIX: u8 = 0x0D
+
+priv const QWORD_PREFIX: u8 = 0x0E
+
+priv const BUFFER_OP: u8 = 0x11
+
+priv const PACKAGE_OP: u8 = 0x12
+
+priv const VAR_PACKAGE_OP: u8 = 0x13
+
+priv const ONES_OP: u8 = 0xFF
+
+priv const EXT_OP: u8 = 0x5B
+
+priv const EXT_MUTEX_OP: u8 = 0x01
+
+priv const EXT_EVENT_OP: u8 = 0x02
+
+priv const EXT_REVISION_OP: u8 = 0x30
+
+priv const EXT_DEBUG_OP: u8 = 0x31
+
+priv const EXT_OP_REGION_OP: u8 = 0x80
+
+priv const EXT_FIELD_OP: u8 = 0x81
+
+priv const EXT_DEVICE_OP: u8 = 0x82
+
+priv const EXT_PROCESSOR_OP: u8 = 0x83
+
+priv const EXT_POWER_RES_OP: u8 = 0x84
+
+priv const EXT_THERMAL_ZONE_OP: u8 = 0x85
+
+priv const EXT_INDEX_FIELD_OP: u8 = 0x86
+
+priv const EXT_BANK_FIELD_OP: u8 = 0x87
+
+priv const EXT_DATA_REGION_OP: u8 = 0x88
+
+priv const MAX_PACKAGE_DEPTH: u8 = 4
+
+priv const MAX_PACKAGE_ELEMENTS: u64 = 32
+
+priv const MAX_AML_DEPTH: u8 = 64
+
+pub struct Node {
+    pub path: str
+    pub adr: Option<u64>
+    pub hid: Option<str>
+    pub cid: Vec<str>
+    pub crs: Option<Vec<u8>>
+    pub crs_method: bool
+}
+
+pub fn Node.new(move path: str) -> Node {
+    Node { path, adr: .None, hid: .None, cid: Vec.new(), crs: .None, crs_method: false }
+}
+
+pub fn Node.has_id(this: Node, id: str) -> bool {
+    this.hid == .Some(id.clone()) || rs.any(this.cid, { item => item == id })
+}
+
+
+pub struct DeviceSpan {
+    pub block: u64
+    pub start: u64
+    pub end: u64
+    pub path: str
+}
+
+pub struct MethodSpan {
+    pub block: u64
+    pub start: u64
+    pub end: u64
+    pub path: str
+}
+
+pub struct Namespace {
+    pub nodes: Vec<Node>
+    pub spans: Vec<DeviceSpan>
+    pub methods: Vec<MethodSpan>
+    pub sleep_types: Option<(u64, u64)>
+    pub block: u64
+}
+
+pub fn Namespace.new() -> Namespace {
+    Namespace {
+        nodes: Vec.new(),
+        spans: Vec.new(),
+        methods: Vec.new(),
+        sleep_types: .None,
+        block: 0,
+    }
+}
+
+pub fn Namespace.sleep_types(this: Namespace) -> Option<(u64, u64)> {
+    this.sleep_types
+}
+
+pub fn Namespace.parse_block(mut this: Namespace, block: u64, bytes: [u8]) needs { hw.Hw } {
+    if bytes.len() <= HEADER_LENGTH {
+        return
+    }
+    this.block = block
+    let end = bytes.len()
+    let scope_: Vec<str> = Vec.new()
+    this.parse_terms(bytes, HEADER_LENGTH, end, mut scope_, .None, 0)
+}
+
+pub fn Namespace.find(this: Namespace, path: str) -> Option<view Node> {
+    rs.find_view(this.nodes, { node => node.path == path })
+}
+
+pub fn Namespace.nodes(this: Namespace) -> [Node] {
+    this.nodes
+}
+
+pub fn Namespace.device_at(this: Namespace, block: u64, offset: u64) -> Option<DeviceSpan> {
+    rs.max_by_key([x1.clone() for x1 in this.spans if (x1).block == block && offset >= (x1).start && offset < (x1).end], { span => span.start })
+}
+
+pub fn Namespace.method_at(this: Namespace, block: u64, offset: u64) -> Option<MethodSpan> {
+    rs.max_by_key([x1.clone() for x1 in this.methods if (x1).block == block && offset >= (x1).start && offset < (x1).end], { span => span.start })
+}
+
+pub fn Namespace.nearest_with_adr(this: Namespace, path: str) -> Option<view Node> {
+    let current = parent_path(path)
+    while current is .Some(candidate) {
+        if this.find(candidate) is .Some(node) {
+            if node.adr.is_some() {
+                return .Some(node)
+            }
+        }
+        current = parent_path(candidate)
+    }
+    .None
+}
+
+pub fn Namespace.node_index(mut this: Namespace, segments: [str]) -> u64 {
+    let path = path_of(segments)
+    if rs.position(this.nodes, { node => node.path == path }) is .Some(index) {
+        return index
+    }
+    this.nodes.push(Node.new(move path))
+    this.nodes.len() - 1
+}
+
+pub fn Namespace.attach(mut this: Namespace, index: u64, name: str, data: Data) {
+    match name {
+        "_ADR" => {
+            if data is Data.Integer(value) {
+                this.nodes[index].adr = .Some(value)
+            }
+        }
+        "_HID" => {
+            let ids: Vec<str> = Vec.new()
+            collect_ids(data, mut ids)
+            if rs.first(ids) is .Some(first) {
+                this.nodes[index].hid = .Some(first)
+            }
+        }
+        "_CID" => {
+            let ids: Vec<str> = Vec.new()
+            collect_ids(data, mut ids)
+            for id in ids {
+                if !rs.has(this.nodes[index].cid, id) {
+                    this.nodes[index].cid.push(id.clone())
+                }
+            }
+        }
+        "_CRS" => match data {
+            Data.Buffer(bytes) => { this.nodes[index].crs = .Some(bytes.clone()) }
+            _ => { this.nodes[index].crs_method = true }
+        }
+        _ => {}
+    }
+}
+
+pub fn Namespace.parse_terms(
+    mut this: Namespace,
+    bytes: [u8],
+    offset0: u64,
+    end: u64,
+    mut scope_: Vec<str>,
+    node: Option<u64>,
+    depth: u8,
+) needs { hw.Hw } {
+    let offset: u64 = offset0
+    if depth > MAX_AML_DEPTH {
+        return
+    }
+    while offset < end {
+        let .Some(opcode) = rs.at(bytes, offset) else {
+            return
+        }
+        match opcode {
+            NAME_OP => {
+                let .Some((name, after_name)) = name_string(bytes, offset + 1) else {
+                    offset += 1
+                    continue
+                }
+                let .Some((data, next)) = read_data(bytes, after_name, end, 0) else {
+                    offset += 1
+                    continue
+                }
+                if (rs.some_and(rs.last(name.segments), { segment => unpadded(segment) == "_S5" })) {
+                    if data is Data.Package(items) {
+                        let v1: Vec<u64> = Vec.new()
+                        for item in items {
+                            if item is .Integer(value) {
+                                v1.push(value)
+                            }
+                        }
+                        if v1.len() >= 2 {
+                            this.sleep_types = .Some((v1[0], v1[1]))
+                        }
+                    }
+                }
+                if node is .Some(index) {
+                    if name.segments.len() == 1 {
+                        this.attach(index, name.segments[0], data)
+                    }
+                }
+                offset = next
+            }
+            SCOPE_OP => {
+                let .Some((pkg_end, body)) = pkg_length(bytes, offset + 1) else {
+                    offset += 1
+                    continue
+                }
+                let .Some((name, after_name)) = name_string(bytes, body) else {
+                    offset += 1
+                    continue
+                }
+                let segments = resolve(scope_, name)
+                let index = this.node_index(segments)
+                let child = segments
+                this.parse_terms(bytes, after_name, std.num.min(pkg_end, end), mut child, .Some(index), depth.saturating_add(1))
+                offset = pkg_end
+            }
+            METHOD_OP => {
+                let .Some((pkg_end, body)) = pkg_length(bytes, offset + 1) else {
+                    offset += 1
+                    continue
+                }
+                let body_end = std.num.min(pkg_end, end)
+                if name_string(bytes, body) is .Some((name, after_name)) {
+                    if name.segments.len() == 1 {
+                        let segments = scope_.clone()
+                        segments.push(name.segments[0].clone())
+                        this.methods.push(MethodSpan { block: this.block, start: after_name, end: body_end, path: path_of(segments) })
+                        if name.segments[0] == "_CRS" {
+                            if node is .Some(index) {
+                                this.nodes[index].crs_method = true
+                            }
+                        }
+                    }
+                }
+                offset = pkg_end
+            }
+            EXTERNAL_OP => {
+                let .Some((_, after_name)) = name_string(bytes, offset + 1) else {
+                    offset += 1
+                    continue
+                }
+                offset = after_name + 2
+            }
+            ALIAS_OP => {
+                let .Some((_, after_first)) = name_string(bytes, offset + 1) else {
+                    offset += 1
+                    continue
+                }
+                let .Some((_, after_second)) = name_string(bytes, after_first) else {
+                    offset += 1
+                    continue
+                }
+                offset = after_second
+            }
+            IF_OP | ELSE_OP | WHILE_OP => {
+                let .Some((pkg_end, body)) = pkg_length(bytes, offset + 1) else {
+                    offset += 1
+                    continue
+                }
+                let pkg_end = std.num.min(pkg_end, end)
+                this.parse_terms(bytes, body, pkg_end, mut scope_, node, depth.saturating_add(1))
+                offset = pkg_end
+            }
+            NOOP_OP | ZERO_OP | ONE_OP | ONES_OP => { offset += 1 }
+            BYTE_PREFIX => { offset += 2 }
+            WORD_PREFIX => { offset += 3 }
+            DWORD_PREFIX => { offset += 5 }
+            QWORD_PREFIX => { offset += 9 }
+            STRING_PREFIX => match read_data(bytes, offset, end, 0) {
+                .Some((_, next)) => { offset = next }
+                .None => { offset += 1 }
+            }
+            EXT_OP => match this.parse_extended(bytes, offset, end, mut scope_, depth) {
+                .Some(next) if next > offset => { offset = next }
+                _ => { offset += 1 }
+            }
+            _ => { offset += 1 }
+        }
+    }
+}
+
+pub fn Namespace.parse_extended(mut this: Namespace, bytes: [u8], offset: u64, end: u64, mut scope_: Vec<str>, depth: u8) -> Option<u64> needs { hw.Hw } {
+    let extended = rs.at(bytes, offset + 1)?
+    match extended {
+        EXT_DEVICE_OP => {
+            let (pkg_end, body) = pkg_length(bytes, offset + 2)?
+            let (name, after_name) = name_string(bytes, body)?
+            let segments = resolve(scope_, name)
+            let index = this.node_index(segments)
+            this.spans.push(DeviceSpan {
+                block: this.block,
+                start: after_name,
+                end: std.num.min(pkg_end, end),
+                path: path_of(segments),
+            })
+            let child = segments
+            this.parse_terms(bytes, after_name, std.num.min(pkg_end, end), mut child, .Some(index), depth.saturating_add(1))
+            .Some(pkg_end)
+        }
+        EXT_OP_REGION_OP => {
+            let (_, after_name) = name_string(bytes, offset + 2)?
+            let (_, after_offset) = read_data(bytes, after_name + 1, end, 0)?
+            let (_, after_length) = read_data(bytes, after_offset, end, 0)?
+            .Some(after_length)
+        }
+        EXT_MUTEX_OP => {
+            let (_, after_name) = name_string(bytes, offset + 2)?
+            .Some(after_name + 1)
+        }
+        EXT_EVENT_OP => {
+            let (_, after_name) = name_string(bytes, offset + 2)?
+            .Some(after_name)
+        }
+        EXT_FIELD_OP | EXT_PROCESSOR_OP | EXT_POWER_RES_OP | EXT_THERMAL_ZONE_OP | EXT_INDEX_FIELD_OP | EXT_BANK_FIELD_OP => {
+            let (pkg_end, _) = pkg_length(bytes, offset + 2)?
+            .Some(pkg_end)
+        }
+        EXT_DATA_REGION_OP => {
+            let (_, after_name) = name_string(bytes, offset + 2)?
+            let (_, after_signature) = read_data(bytes, after_name, end, 0)?
+            let (_, after_oem) = read_data(bytes, after_signature, end, 0)?
+            let (_, after_table) = read_data(bytes, after_oem, end, 0)?
+            .Some(after_table)
+        }
+        _ => .None
+    }
+}
+
+
+pub struct NameRef {
+    pub absolute: bool
+    pub parents: u64
+    pub segments: Vec<str>
+}
+
+pub enum Data {
+    Integer(u64)
+    String(str)
+    Buffer(Vec<u8>)
+    Package(Vec<Data>)
+    Other
+}
+
+pub fn parent_path(path: str) -> Option<str> {
+    let trimmed: str = rs.str_strip_prefix(path, std.text.from_scalar('\\')).unwrap_or(path.clone())
+    let index = (try trimmed.rfind(std.text.from_scalar('.'))).ok()?
+    let offset = path.len() - trimmed.len()
+    .Some(path[..offset + index].clone())
+}
+
+pub fn normalise_path(path: str) -> str {
+    let trimmed: str = rs.str_strip_prefix(path, std.text.from_scalar('\\')).unwrap_or(path.clone())
+    let text = "\\"
+    let v1 = rs.str_split(trimmed, ".")
+    for index in 0..v1.len() {
+        let segment = v1[index]
+        if index > 0 {
+            text.push_scalar('.')
+        }
+        let core = unpadded(segment)
+        if core.is_empty() {
+            text.push_scalar('_')
+        } else {
+            text.push(core)
+        }
+    }
+    text
+}
+
+pub fn path_eq(left: str, right: str) -> bool {
+    normalise_path(left) == normalise_path(right)
+}
+
+priv fn pkg_length(bytes: [u8], offset: u64) -> Option<(u64, u64)> {
+    let lead = rs.at(bytes, offset)?
+    let extra = (lead >> 6).to_u64()
+    let value = (lead & 0x3F).to_u64()
+    let cursor = offset + 1
+    match extra {
+        0 => {}
+        1 => {
+            value = value & 0x0F | rs.at(bytes, cursor)?.to_u64() << 4
+            cursor += 1
+        }
+        2 => {
+            value = value & 0x0F | rs.at(bytes, cursor)?.to_u64() << 4 | rs.at(bytes, cursor + 1)?.to_u64() << 12
+            cursor += 2
+        }
+        3 => {
+            value = value & 0x0F | rs.at(bytes, cursor)?.to_u64() << 4 | rs.at(bytes, cursor + 1)?.to_u64() << 12 | rs.at(bytes, cursor + 2)?.to_u64() << 20
+            cursor += 3
+        }
+        _ => return .None
+    }
+    .Some(((try offset.checked_add(value)).ok()?, cursor))
+}
+
+priv fn name_string(bytes: [u8], offset: u64) -> Option<(NameRef, u64)> {
+    let cursor = offset
+    let absolute: bool = false
+    let parents: u64 = 0u64
+    loop {
+        match rs.at(bytes, cursor)? {
+            ROOT_CHAR => {
+                absolute = true
+                cursor += 1
+                break
+            }
+            PARENT_CHAR => {
+                parents += 1
+                cursor += 1
+            }
+            _ => break
+        }
+    }
+    let prefix = rs.at(bytes, cursor)?
+    let segments: Vec<str> = Vec.new()
+    match prefix {
+        NULL_NAME => { cursor += 1 }
+        DUAL_NAME_PREFIX => {
+            cursor += 1
+            segments.push(name_segment(bytes, cursor)?)
+            cursor += 4
+            segments.push(name_segment(bytes, cursor)?)
+            cursor += 4
+        }
+        MULTI_NAME_PREFIX => {
+            cursor += 1
+            let count = rs.at(bytes, cursor)?.to_u64()
+            cursor += 1
+            for _ in 0..count {
+                segments.push(name_segment(bytes, cursor)?)
+                cursor += 4
+            }
+        }
+        _ => {
+            segments.push(name_segment(bytes, cursor)?)
+            cursor += 4
+        }
+    }
+    .Some((NameRef { absolute, parents, segments }, cursor))
+}
+
+priv fn name_segment(bytes: [u8], offset: u64) -> Option<str> {
+    let raw: [u8] = rs.sub(bytes, offset, offset + 4)?
+    if (!rs.all(raw, { byte => valid_name_byte(byte) })) {
+        return .None
+    }
+    .Some(rs.string_from_utf8(raw.to_vec()).ok()?)
+}
+
+priv fn valid_name_byte(byte: u8) -> bool {
+    rs.is_ascii_uppercase_u8(byte) || rs.is_ascii_digit_u8(byte) || byte == '_'
+}
+
+priv fn resolve(scope_: [str], name: NameRef) -> Vec<str> needs { hw.Hw } {
+    let segments: Vec<str> = if name.absolute {
+        Vec.new()
+    } else {
+        scope_.to_vec()
+    }
+    for _ in 0..name.parents {
+        let _ = (try segments.pop()).ok()
+    }
+    rs.extend(mut segments, name.segments)
+    segments
+}
+
+priv fn path_of(segments: [str]) -> str {
+    let path = "\\"
+    for index in 0..segments.len() {
+        let segment = segments[index]
+        if index > 0 {
+            path.push_scalar('.')
+        }
+        path.push(segment)
+    }
+    path
+}
+
+priv fn read_data(bytes: [u8], offset: u64, end: u64, depth: u8) -> Option<(Data, u64)> {
+    let opcode = rs.at(bytes, offset)?
+    match opcode {
+        ZERO_OP => .Some((Data.Integer(0), offset + 1))
+        ONE_OP => .Some((Data.Integer(1), offset + 1))
+        ONES_OP => .Some((Data.Integer(std.u64.MAX), offset + 1))
+        BYTE_PREFIX => .Some((Data.Integer(rs.at(bytes, offset + 1)?.to_u64()), offset + 2))
+        WORD_PREFIX => {
+            let value = rs.u16_le([rs.at(bytes, offset + 1)?, rs.at(bytes, offset + 2)?])
+            .Some((Data.Integer(value.to_u64()), offset + 3))
+        }
+        DWORD_PREFIX => {
+            let value = rs.u32_le([
+                rs.at(bytes, offset + 1)?, rs.at(bytes, offset + 2)?, rs.at(bytes, offset + 3)?,
+                rs.at(bytes, offset + 4)?,
+            ])
+            .Some((Data.Integer(value.to_u64()), offset + 5))
+        }
+        QWORD_PREFIX => {
+            let value = rs.u64_le([
+                rs.at(bytes, offset + 1)?, rs.at(bytes, offset + 2)?, rs.at(bytes, offset + 3)?,
+                rs.at(bytes, offset + 4)?, rs.at(bytes, offset + 5)?, rs.at(bytes, offset + 6)?,
+                rs.at(bytes, offset + 7)?, rs.at(bytes, offset + 8)?,
+            ])
+            .Some((Data.Integer(value), offset + 9))
+        }
+        STRING_PREFIX => {
+            let start = offset + 1
+            let cursor = start
+            while cursor < end && rs.at(bytes, cursor)? != 0 {
+                cursor += 1
+            }
+            let text: str = rs.from_utf8(bytes[start..cursor]).ok()?
+            .Some((Data.String(text.clone()), cursor + 1))
+        }
+        BUFFER_OP => {
+            let (pkg_end, body) = pkg_length(bytes, offset + 1)?
+            let pkg_end = std.num.min(pkg_end, end)
+            if depth >= MAX_PACKAGE_DEPTH || body > pkg_end {
+                return .Some((Data.Other, pkg_end))
+            }
+            let (size, data_start) = read_data(bytes, body, pkg_end, depth + 1)?
+            if data_start > pkg_end {
+                return .Some((Data.Other, pkg_end))
+            }
+            let size: u64 = match size {
+                Data.Integer(value) => value
+                _ => pkg_end.saturating_sub(data_start)
+            }
+            let data_end = std.num.min(data_start.saturating_add(size), pkg_end)
+            let value = rs.sub(bytes, data_start, data_end)?.to_vec()
+            .Some((Data.Buffer(value), pkg_end))
+        }
+        PACKAGE_OP | VAR_PACKAGE_OP => {
+            let (pkg_end, body) = pkg_length(bytes, offset + 1)?
+            let pkg_end = std.num.min(pkg_end, end)
+            if depth >= MAX_PACKAGE_DEPTH {
+                return .Some((Data.Other, pkg_end))
+            }
+            let count = rs.at(bytes, body)?.to_u64()
+            let cursor = body + 1
+            if opcode == VAR_PACKAGE_OP {
+                let (_, after_name) = name_string(bytes, cursor)?
+                cursor = after_name
+            }
+            let items: Vec<Data> = Vec.new()
+            for _ in 0..std.num.min(count, MAX_PACKAGE_ELEMENTS) {
+                if cursor >= pkg_end {
+                    break
+                }
+                let .Some((item, next)) = read_data(bytes, cursor, pkg_end, depth + 1) else {
+                    break
+                }
+                items.push(move item)
+                cursor = next
+            }
+            .Some((Data.Package(items), pkg_end))
+        }
+        EXT_OP => match rs.at(bytes, offset + 1)? {
+            EXT_REVISION_OP => .Some((Data.Integer(2), offset + 2))
+            EXT_DEBUG_OP => .Some((Data.Other, offset + 2))
+            _ => .None
+        }
+        _ => {
+            let (_, next) = name_string(bytes, offset)?
+            .Some((Data.Other, next))
+        }
+    }
+}
+
+priv fn collect_ids(data: Data, mut out: Vec<str>) {
+    match data {
+        Data.String(text) => out.push(text.clone())
+        Data.Integer(value) => out.push(eisa_id(value.to_u32()))
+        Data.Package(items) => {
+            for item in items {
+                collect_ids(item, mut out)
+            }
+        }
+        Data.Buffer(_) | Data.Other => {}
+    }
+}
+
+priv fn eisa_id(value: u32) -> str {
+    let vendor = (value >> 16).to_u16()
+    let product = (value & 0xFFFF).to_u16()
+    let text: str = rs.empty_str()
+    let v1 = [10u16, 5, 0]
+    for shift in v1 {
+        let letter = (vendor >> shift & 0x1F).to_u8()
+        if letter != 0 {
+            text.push_scalar(('A' + letter - 1).to_u32())
+        }
+    }
+    text.push(rs.hex_upper((product).to_u64(), 4))
+    text
+}
+
+pub fn memory_ranges(resources: [u8]) -> Vec<(u64, u64)> {
+    let ranges: Vec<(u64, u64)> = Vec.new()
+    let offset: u64 = 0u64
+    while offset + 3 <= resources.len() {
+        let tag = resources[offset]
+        if tag & 0x80 == 0 {
+            offset += (tag & 0x07).to_u64() + 1
+            continue
+        }
+        let length = std.bytes.load_u16_le(resources, offset + 1).to_u64()
+        let total = 3u64.saturating_add(length)
+        if length < 1 || offset + total > resources.len() {
+            break
+        }
+        let descriptor: [u8] = resources[offset..offset + total]
+        match tag {
+            0x86 => {
+                if descriptor.len() >= 12 {
+                    let base = read_u32(descriptor, 4)
+                    let size = read_u32(descriptor, 8)
+                    push_range(mut ranges, base, size)
+                }
+            }
+            0x87 => {
+                if descriptor.len() >= 22 && descriptor[3] == 0 {
+                    let base = read_u32(descriptor, 6)
+                    let size = read_u32(descriptor, 18)
+                    push_range(mut ranges, base, size)
+                }
+            }
+            0x88 => {
+                if descriptor.len() >= 14 && descriptor[3] == 0 {
+                    let base = read_u16(descriptor, 6).to_u64()
+                    let size = read_u16(descriptor, 12).to_u64()
+                    push_range(mut ranges, base, size)
+                }
+            }
+            0x8A => {
+                if descriptor.len() >= 38 && descriptor[3] == 0 {
+                    let base = read_u64(descriptor, 6)
+                    let size = read_u64(descriptor, 30)
+                    push_range(mut ranges, base, size)
+                }
+            }
+            _ => {}
+        }
+        offset += total
+    }
+    ranges
+}
+
+priv fn push_range(mut ranges: Vec<(u64, u64)>, base: u64, size: u64) {
+    if base != 0 && size != 0 && !rs.has(ranges, (base, size)) {
+        ranges.push((base, size))
+    }
+}
+
+priv fn read_u16(bytes: [u8], offset: u64) -> u16 {
+    std.bytes.load_u16_le(bytes, offset)
+}
+
+priv fn read_u32(bytes: [u8], offset: u64) -> u64 {
+    std.bytes.load_u32_le(bytes, offset).to_u64()
+}
+
+priv fn read_u64(bytes: [u8], offset: u64) -> u64 {
+    std.bytes.load_u64_le(bytes, offset)
+}
+
+
+/// Names are filled up to four letters with underscores.
+priv fn unpadded(segment: str) -> str {
+    let end = segment.len()
+    while end > 0 && segment[end - 1..end] == "_" {
+        end -= 1
+    }
+    segment[..end].clone()
+}

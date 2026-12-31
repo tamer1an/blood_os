@@ -1,0 +1,63 @@
+namespace os.image
+
+priv const NT: u64 = 0x40
+
+priv const OPTIONAL: u64 = 0xF0
+
+priv const TABLE: u64 = NT + 24 + OPTIONAL
+
+priv fn image() -> Vec<u8> {
+    let bytes = Vec.filled(TABLE + 3u64 * 40, 0u8)
+    put32(mut bytes, 0x3C, NT.to_u32())
+    put32(mut bytes, NT, 0x0000_4550)
+    put16(mut bytes, NT + 6, 3)
+    put16(mut bytes, NT + 20, OPTIONAL.to_u16())
+    write_section(mut bytes, 0, 0x1000, 0x1000, MEM_EXECUTE | MEM_READ)
+    write_section(mut bytes, 1, 0x2000, 0x800, MEM_READ)
+    write_section(mut bytes, 2, 0x3000, 0x400, MEM_READ | MEM_WRITE)
+    bytes
+}
+
+priv fn write_section(mut bytes: [u8], index: u64, address: u32, size: u32, flags: u32) {
+    let header = TABLE + index * 40
+    put32(mut bytes, header + 8, size)
+    put32(mut bytes, header + 12, address)
+    put32(mut bytes, header + 16, size)
+    put32(mut bytes, header + 36, flags)
+}
+
+test "executable and read only sections are selected" {
+    let parsed = rs.unwrap_ok(sections(image()))
+    assert parsed.len() == 3
+    assert parsed[0].offset == 0x1000
+    assert parsed[0].len == 0x1000
+    assert parsed[0].executable
+    assert !parsed[0].writable
+    assert parsed[1].offset == 0x2000
+    assert !parsed[1].executable
+    assert !parsed[1].writable
+}
+
+test "writable sections are never executable" {
+    let parsed = rs.unwrap_ok(sections(image()))
+    assert parsed[2].offset == 0x3000 && parsed[2].writable && !parsed[2].executable
+}
+
+test "malformed images are rejected" {
+    assert sections([]).is_err()
+    let bytes = image()
+    rs.copy(mut bytes[NT..NT + 4], b"NOPE")
+    assert sections(bytes).is_err()
+    let bytes = image()
+    put32(mut bytes, 0x3C, 0xFFFF_FFF0)
+    assert sections(bytes).is_err()
+}
+
+
+priv fn put32(mut bytes: [u8], at: u64, value: u32) {
+    rs.copy(mut bytes[at..at + 4], rs.to_le_bytes_u32(value))
+}
+
+priv fn put16(mut bytes: [u8], at: u64, value: u16) {
+    rs.copy(mut bytes[at..at + 2], rs.to_le_bytes_u16(value))
+}

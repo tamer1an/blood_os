@@ -1,0 +1,42 @@
+namespace os.drivers.i2c
+
+pub const DESIGNWARE_COMPONENT_REG: u32 = 0xFC
+
+pub const DESIGNWARE_COMPONENT: u32 = 0x4457_0140
+
+@derive(Copy, Eq, Show)
+pub enum I2cError {
+    NotDesignWare
+    Unclocked
+    Busy
+    Timeout
+    Abort(u32)
+    Invalid
+}
+
+priv const ABRT_7B_ADDR_NOACK: u32 = 1u32 << 0
+
+@derive(Copy, Eq)
+pub struct I2cState {
+    pub status: u32
+    pub enable: u32
+    pub raw: u32
+    pub abort: u32
+    pub txflr: u32
+    pub rxflr: u32
+}
+
+impl std.Show for I2cState {
+    fn show(this: I2cState, mut formatter: str) {
+        formatter.push("status 0x${rs.hex((this.status).to_u64(), 8)}, enable 0x${rs.hex((this.enable).to_u64(), 8)}, raw 0x${rs.hex((this.raw).to_u64(), 8)}, abort 0x${rs.hex((this.abort).to_u64(), 8)}, txflr ${this.txflr}, rxflr ${this.rxflr}")
+    }
+}
+
+pub fn I2cError.address_nack(this: I2cError) -> bool needs { hw.Hw } {
+    (this is I2cError.Abort(source) && source & ABRT_7B_ADDR_NOACK != 0)
+}
+
+
+pub fn open(controller: os.drivers.pci.I2cController) -> Result<os.drivers.i2c.designware.DesignWareI2c, I2cError> needs { hw.Hw } {
+    os.drivers.i2c.designware.DesignWareI2c.new(controller.bar)
+}

@@ -1,0 +1,74 @@
+/// Copies between the kernel and the running program. Every page is looked up in the program's own
+/// tables, so a pointer can never reach memory the program itself could not.
+namespace os.user.memory
+
+/// Physical address of `address` and how many bytes up to `end` follow it on the same page.
+priv fn lookup(address: u64, end: u64, write: bool) -> Result<(u64, u64), u64> needs { hw.Hw } {
+    match os.memory.paging.translate_user(os.user.mem.pdpt(), address, write) {
+        .Some(physical) => .Ok((physical, os.memory.paging.layout.page_chunk(address, end)))
+        .None => .Err(reject(address, end - address, write, "not mapped"))
+    }
+}
+
+priv fn window(pointer: u64, len: u64, write: bool) -> Result<u64, u64> needs { hw.Hw } {
+    if !os.user.abi.user_range(pointer, len) {
+        return .Err(reject(pointer, len, write, "outside window"))
+    }
+    .Ok(pointer + len)
+}
+
+pub fn validate_user(pointer: u64, len: u64, write: bool) -> Result<(), u64> needs { hw.Hw } {
+    if len == 0 {
+        return .Ok(())
+    }
+    let end = window(pointer, len, write)?
+    let address = pointer
+    while address < end {
+        let (_, chunk) = lookup(address, end, write)?
+        address += chunk
+    }
+    .Ok(())
+}
+
+pub fn read_user(pointer: u64, mut out: [u8]) -> Result<(), u64> needs { hw.Hw } {
+    let len = out.len()
+    if len == 0 {
+        return .Ok(())
+    }
+    let end = window(pointer, len, false)?
+    let done: u64 = 0
+    while done < len {
+        let (physical, chunk) = lookup(pointer + done, end, false)?
+        hw.Hw.mem_get(physical, mut out[done..done + chunk])
+        done += chunk
+    }
+    .Ok(())
+}
+
+priv fn put(pointer: u64, data: [u8], write: bool) -> Result<(), u64> needs { hw.Hw } {
+    if data.is_empty() {
+        return .Ok(())
+    }
+    let end = window(pointer, data.len(), write)?
+    let done: u64 = 0
+    while done < data.len() {
+        let (physical, chunk) = lookup(pointer + done, end, write)?
+        hw.Hw.mem_put(physical, data[done..done + chunk])
+        done += chunk
+    }
+    .Ok(())
+}
+
+pub fn write_user(pointer: u64, data: [u8]) -> Result<(), u64> needs { hw.Hw } {
+    put(pointer, data, true)
+}
+
+/// For pages the program may only read, while the kernel fills them.
+pub fn write_user_readonly(pointer: u64, data: [u8]) -> Result<(), u64> needs { hw.Hw } {
+    put(pointer, data, false)
+}
+
+priv fn reject(address: u64, len: u64, write: bool, reason: str) -> u64 needs { hw.Hw } {
+    os.user.audit.fault(address, len, write, reason)
+    os.user.abi.EFAULT
+}

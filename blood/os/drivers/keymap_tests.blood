@@ -1,0 +1,94 @@
+namespace os.drivers.keymap
+
+
+test "ps2 and hid agree on letters" {
+    assert ps2_physical(0x10) == .Some(PhysicalKey.KeyQ)
+    assert hid_physical(0x14) == .Some(PhysicalKey.KeyQ)
+    assert ps2_physical(0x1E) == .Some(PhysicalKey.KeyA)
+    assert hid_physical(0x04) == .Some(PhysicalKey.KeyA)
+    assert ps2_physical(0x32) == .Some(PhysicalKey.KeyM)
+    assert hid_physical(0x10) == .Some(PhysicalKey.KeyM)
+    assert hid_physical(0x64) == .Some(PhysicalKey.Backslash)
+    assert ps2_physical(0x56) == .Some(PhysicalKey.Backslash)
+}
+
+test "ps2 and hid agree on digits and punctuation" {
+    let v2 = [
+        (0x02u8, 0x1Eu8, PhysicalKey.Digit1),
+        (0x0B, 0x27, PhysicalKey.Digit0),
+        (0x0C, 0x2D, PhysicalKey.Minus),
+        (0x1A, 0x2F, PhysicalKey.BracketLeft),
+        (0x28, 0x34, PhysicalKey.Quote),
+        (0x29, 0x35, PhysicalKey.Grave),
+        (0x2B, 0x31, PhysicalKey.Backslash),
+        (0x33, 0x36, PhysicalKey.Comma),
+        (0x35, 0x38, PhysicalKey.Slash),
+        (0x39, 0x2C, PhysicalKey.Space),
+    ]
+    for (code, usage, key) in v2 {
+        assert ps2_physical(code) == .Some(key)
+        assert hid_physical(usage) == .Some(key)
+    }
+}
+
+test "english letters respect shift and caps" {
+    let en = KeyboardLayout.En
+    assert char_for(en, PhysicalKey.KeyQ, false, false) == 'q'
+    assert char_for(en, PhysicalKey.KeyQ, true, false) == 'Q'
+    assert char_for(en, PhysicalKey.KeyQ, false, true) == 'Q'
+    assert char_for(en, PhysicalKey.KeyQ, true, true) == 'q'
+}
+
+test "english punctuation ignores caps" {
+    let en = KeyboardLayout.En
+    assert char_for(en, PhysicalKey.Semicolon, false, true) == ';'
+    assert char_for(en, PhysicalKey.Semicolon, true, false) == ':'
+    assert char_for(en, PhysicalKey.Digit1, true, true) == '!'
+}
+
+test "ukrainian letters follow physical rows" {
+    let uk = KeyboardLayout.Uk
+    assert char_for(uk, PhysicalKey.KeyQ, false, false) == 0x439
+    assert char_for(uk, PhysicalKey.KeyW, false, false) == 0x446
+    assert char_for(uk, PhysicalKey.KeyA, false, false) == 0x444
+    assert char_for(uk, PhysicalKey.Semicolon, false, false) == 0x436
+    assert char_for(uk, PhysicalKey.Quote, false, false) == 0x454
+    assert char_for(uk, PhysicalKey.Backslash, false, false) == '\\'
+    assert char_for(uk, PhysicalKey.Backslash, true, false) == '|'
+    assert char_for(uk, PhysicalKey.Grave, true, false) == 0x491
+    assert char_for(uk, PhysicalKey.Slash, false, false) == '.'
+    assert char_for(uk, PhysicalKey.Slash, true, false) == ','
+}
+
+test "ukrainian uppercase uses shift or caps" {
+    let uk = KeyboardLayout.Uk
+    assert char_for(uk, PhysicalKey.KeyQ, true, false) == 0x419
+    assert char_for(uk, PhysicalKey.KeyQ, false, true) == 0x419
+    assert char_for(uk, PhysicalKey.KeyQ, true, true) == 0x439
+    assert char_for(uk, PhysicalKey.BracketRight, true, false) == 0x407
+}
+
+test "ukrainian digits stay ascii" {
+    let uk = KeyboardLayout.Uk
+    assert char_for(uk, PhysicalKey.Digit4, false, false) == '4'
+    assert char_for(uk, PhysicalKey.Digit4, true, false) == '$'
+    assert char_for(uk, PhysicalKey.Space, false, false) == ' '
+}
+
+test "layout cycle toggles between two layouts" {
+    provide { hw.Hw } {
+        set_layout(KeyboardLayout.En)
+        assert layout() == KeyboardLayout.En
+        assert cycle_layout() == KeyboardLayout.Uk
+        assert layout() == KeyboardLayout.Uk
+        assert cycle_layout() == KeyboardLayout.En
+    }
+}
+
+test "unknown scancodes have no physical key" {
+    assert ps2_physical(0x00) == .None
+    assert ps2_physical(0x7F) == .None
+    assert hid_physical(0x00) == .None
+    assert hid_physical(0x70) == .None
+}
+

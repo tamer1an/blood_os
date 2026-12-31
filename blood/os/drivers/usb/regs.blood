@@ -1,0 +1,435 @@
+namespace os.drivers.usb.regs
+
+pub const CAP_HC_S_PARAMS: u64 = 0x04
+
+pub const CAP_HC_C_PARAMS: u64 = 0x08
+
+pub const HC_S_PARAMS_PORTS_MASK: u32 = 0x0f
+
+pub const HC_S_PARAMS_PPC: u32 = 1u32 << 4
+
+pub const HC_S_PARAMS_N_CC_SHIFT: u32 = 12
+
+pub const HC_S_PARAMS_N_CC_MASK: u32 = 0x0f
+
+pub const HC_C_PARAMS_EECP_MASK: u32 = 0xff00
+
+pub const HC_C_PARAMS_EECP_SHIFT: u32 = 8
+
+pub const HC_C_PARAMS_64BIT: u32 = 1u32 << 0
+
+pub const USBCMD: u64 = 0x00
+
+pub const USBSTS: u64 = 0x04
+
+pub const USBINTR: u64 = 0x08
+
+pub const FRINDEX: u64 = 0x0C
+
+pub const CTRL_DS_SEGMENT: u64 = 0x10
+
+pub const PERIODIC_LIST_BASE: u64 = 0x14
+
+pub const ASYNC_LIST_ADDR: u64 = 0x18
+
+pub const CONFIG_FLAG: u64 = 0x40
+
+pub const PORT_SC_BASE: u64 = 0x44
+
+pub const USBCMD_RUN: u32 = 1u32 << 0
+
+pub const USBCMD_HCRST: u32 = 1u32 << 1
+
+pub const USBCMD_PSE: u32 = 1u32 << 4
+
+pub const USBCMD_ASE: u32 = 1u32 << 5
+
+pub const USBSTS_USBINT: u32 = 1u32 << 0
+
+pub const USBSTS_USBERRINT: u32 = 1u32 << 1
+
+pub const USBSTS_PCD: u32 = 1u32 << 2
+
+pub const USBSTS_FLR: u32 = 1u32 << 3
+
+pub const USBSTS_HSE: u32 = 1u32 << 4
+
+pub const USBSTS_IAA: u32 = 1u32 << 5
+
+pub const USBSTS_HALT: u32 = 1u32 << 12
+
+pub const USBSTS_PS: u32 = 1u32 << 14
+
+pub const USBSTS_ASS: u32 = 1u32 << 15
+
+pub const USBSTS_CLEAR: u32 = USBSTS_USBINT | USBSTS_USBERRINT | USBSTS_PCD | USBSTS_FLR | USBSTS_HSE | USBSTS_IAA
+
+pub const PORT_SC_CONNECT: u32 = 1u32 << 0
+
+pub const PORT_SC_CSC: u32 = 1u32 << 1
+
+pub const PORT_SC_PED: u32 = 1u32 << 2
+
+pub const PORT_SC_PRESET: u32 = 1u32 << 8
+
+pub const PORT_SC_LINE_K: u32 = 0x1u32 << 10
+
+pub const PORT_SC_LINE_J: u32 = 0x2u32 << 10
+
+pub const PORT_SC_PPOWER: u32 = 1u32 << 12
+
+pub const PORT_SC_POWNER: u32 = 1u32 << 13
+
+pub const EOC_ID_LEGACY: u8 = 1
+
+pub const LEGSUP_BIOS_OWNED: u32 = 1u32 << 16
+
+pub const LEGSUP_OS_OWNED: u32 = 1u32 << 24
+
+pub const LEGSUP_ID_MASK: u32 = 0xff
+
+pub const UHCI_USBCMD: u16 = 0x00
+
+pub const UHCI_USBSTS: u16 = 0x02
+
+pub const UHCI_USBINTR: u16 = 0x04
+
+pub const UHCI_USBFRNUM: u16 = 0x06
+
+pub const UHCI_USBFLBASEADD: u16 = 0x08
+
+pub const UHCI_SOFMOD: u16 = 0x0c
+
+pub const UHCI_USBPORTSC1: u16 = 0x10
+
+pub const UHCI_CMD_RS: u16 = 1u16 << 0
+
+pub const UHCI_CMD_HCRESET: u16 = 1u16 << 1
+
+pub const UHCI_CMD_CF: u16 = 1u16 << 6
+
+pub const UHCI_CMD_MAXP: u16 = 1u16 << 7
+
+pub const UHCI_STS_HCHALTED: u16 = 1u16 << 5
+
+pub const UHCI_PORT_CCS: u16 = 1u16 << 0
+
+pub const UHCI_PORT_CSC: u16 = 1u16 << 1
+
+pub const UHCI_PORT_EN: u16 = 1u16 << 2
+
+pub const UHCI_PORT_ENC: u16 = 1u16 << 3
+
+pub const UHCI_PORT_LSDA: u16 = 1u16 << 8
+
+pub const UHCI_PORT_RESET: u16 = 1u16 << 9
+
+pub const UHCI_PORTS: u64 = 2
+
+pub const UHCI_TD_CRC_TIMEOUT: u32 = 1u32 << 18
+
+pub const UHCI_TD_NAK: u32 = 1u32 << 19
+
+pub const UHCI_TD_BABBLE: u32 = 1u32 << 20
+
+pub const UHCI_TD_BUF_ERR: u32 = 1u32 << 21
+
+pub const UHCI_TD_STALL: u32 = 1u32 << 22
+
+pub const UHCI_TD_ACTIVE: u32 = 1u32 << 23
+
+pub const UHCI_TD_LS: u32 = 1u32 << 26
+
+pub const UHCI_TD_CERR: u32 = 3u32 << 27
+
+pub const UHCI_LINK_TERMINATE: u32 = 1
+
+pub const UHCI_LINK_QH: u32 = 1u32 << 1
+
+pub const UHCI_LINK_DEPTH_FIRST: u32 = 1u32 << 2
+
+pub const UHCI_PID_SETUP: u32 = 0x2d
+
+pub const UHCI_PID_IN: u32 = 0x69
+
+pub const UHCI_PID_OUT: u32 = 0xe1
+
+pub const XHCI_CAP_HCSPARAMS1: u64 = 0x04
+
+pub const XHCI_CAP_HCSPARAMS2: u64 = 0x08
+
+pub const XHCI_CAP_HCCPARAMS1: u64 = 0x10
+
+pub const XHCI_CAP_DBOFF: u64 = 0x14
+
+pub const XHCI_CAP_RTSOFF: u64 = 0x18
+
+pub const XHCI_MAX_SLOTS_MASK: u32 = 0xff
+
+pub const XHCI_MAX_PORTS_SHIFT: u32 = 24
+
+pub const XHCI_MAX_PORTS_MASK: u32 = 0xff
+
+pub const XHCI_SCRATCHPAD_SHIFT: u32 = 21
+
+pub const XHCI_SCRATCHPAD_MASK: u32 = 0x1f
+
+pub const XHCI_CSZ: u32 = 1u32 << 2
+
+pub const XHCI_XECP_SHIFT: u32 = 16
+
+pub const XHCI_XECP_MASK: u32 = 0xffff
+
+pub const XHCI_ECP_ID_LEGACY: u8 = 1
+
+pub const XHCI_ECP_ID_SUPPORTED_PROTOCOL: u8 = 2
+
+pub const XHCI_LEGACY_BIOS_OWNED: u32 = 1u32 << 16
+
+pub const XHCI_LEGACY_OS_OWNED: u32 = 1u32 << 24
+
+pub const XHCI_ECP_REVISION_MAJOR_SHIFT: u32 = 24
+
+pub const XHCI_ECP_NEXT_MASK: u32 = 0xff
+
+pub const XHCI_ECP_NEXT_SHIFT: u32 = 8
+
+pub const XHCI_PROTOCOL_PORT_OFFSET_MASK: u32 = 0xff
+
+pub const XHCI_PROTOCOL_PORT_COUNT_SHIFT: u32 = 8
+
+pub const XHCI_PROTOCOL_PORT_COUNT_MASK: u32 = 0xff
+
+pub const XHCI_PROTOCOL_PSI_COUNT_SHIFT: u32 = 28
+
+pub const XHCI_PROTOCOL_PSI_COUNT_MASK: u32 = 0x0f
+
+pub const XHCI_PROTOCOL_REVISION_USB2: u8 = 2
+
+pub const XHCI_PROTOCOL_REVISION_USB3: u8 = 3
+
+pub const XHCI_PROTOCOL_WORDS: u64 = 2
+
+pub const XHCI_OP_USBCMD: u64 = 0x00
+
+pub const XHCI_OP_USBSTS: u64 = 0x04
+
+pub const XHCI_OP_CRCR: u64 = 0x18
+
+pub const XHCI_OP_DCBAAP: u64 = 0x30
+
+pub const XHCI_OP_CONFIG: u64 = 0x38
+
+pub const XHCI_OP_PORTSC: u64 = 0x400
+
+pub const XHCI_CMD_RUN: u32 = 1u32 << 0
+
+pub const XHCI_CMD_RESET: u32 = 1u32 << 1
+
+pub const XHCI_CONFIG_SLOTS_MASK: u32 = 0xff
+
+pub const XHCI_STS_HALTED: u32 = 1u32 << 0
+
+pub const XHCI_STS_HSE: u32 = 1u32 << 1
+
+pub const XHCI_STS_EINT: u32 = 1u32 << 2
+
+pub const XHCI_STS_PCD: u32 = 1u32 << 3
+
+pub const XHCI_STS_SSS: u32 = 1u32 << 4
+
+pub const XHCI_STS_NOT_READY: u32 = 1u32 << 11
+
+pub const XHCI_STS_CLEAR: u32 = XHCI_STS_HSE | XHCI_STS_EINT | XHCI_STS_PCD | XHCI_STS_SSS
+
+pub const XHCI_CRCR_RCS: u32 = 1u32 << 0
+
+pub const XHCI_PORT_CCS: u32 = 1u32 << 0
+
+pub const XHCI_PORT_PED: u32 = 1u32 << 1
+
+pub const XHCI_PORT_OCA: u32 = 1u32 << 3
+
+pub const XHCI_PORT_PR: u32 = 1u32 << 4
+
+pub const XHCI_PORT_PLS_SHIFT: u32 = 5
+
+pub const XHCI_PORT_PLS_MASK: u32 = 0x0f
+
+pub const XHCI_PORT_PP: u32 = 1u32 << 9
+
+pub const XHCI_PORT_SPEED_SHIFT: u32 = 10
+
+pub const XHCI_PORT_SPEED_MASK: u32 = 0x0f
+
+pub const XHCI_PORT_LWS: u32 = 1u32 << 16
+
+pub const XHCI_PORT_CSC: u32 = 1u32 << 17
+
+pub const XHCI_PORT_PEC: u32 = 1u32 << 18
+
+pub const XHCI_PORT_WRC: u32 = 1u32 << 19
+
+pub const XHCI_PORT_OCC: u32 = 1u32 << 20
+
+pub const XHCI_PORT_PRC: u32 = 1u32 << 21
+
+pub const XHCI_PORT_PLC: u32 = 1u32 << 22
+
+pub const XHCI_PORT_CEC: u32 = 1u32 << 23
+
+pub const XHCI_PORT_PLS_U0: u32 = 0
+
+pub const XHCI_PORT_PLS_U3: u32 = 3
+
+pub const XHCI_PORT_PLS_HOT_RESET: u32 = 9
+
+pub const XHCI_PORT_PLS_RESUME: u32 = 15
+
+pub const XHCI_PORT_RO_MASK: u32 = 1u32 << 0 | 1u32 << 3 | 0xfu32 << 10 | 1u32 << 30
+
+pub const XHCI_PORT_RWS_MASK: u32 = 0xfu32 << 5 | 1u32 << 9 | 0x3u32 << 14 | 0x7u32 << 25
+
+pub const XHCI_PORT_CHANGES: u32 = XHCI_PORT_CSC | XHCI_PORT_PEC | XHCI_PORT_WRC | XHCI_PORT_OCC | XHCI_PORT_PRC | XHCI_PORT_PLC | XHCI_PORT_CEC
+
+pub const XHCI_RT_IMAN: u64 = 0x20
+
+pub const XHCI_RT_IMOD: u64 = 0x24
+
+pub const XHCI_RT_ERSTSZ: u64 = 0x28
+
+pub const XHCI_RT_ERSTBA: u64 = 0x30
+
+pub const XHCI_RT_ERDP: u64 = 0x38
+
+pub const XHCI_ERDP_EHB: u32 = 1u32 << 3
+
+pub struct XhciRegs {
+    pub cap_base: u64
+    pub op_base: u64
+    pub runtime_base: u64
+    pub doorbell_base: u64
+}
+
+pub fn XhciRegs.new(mmio: u64) -> XhciRegs needs { hw.Hw } {
+    let cap_length = hw.Hw.r8(mmio).to_u64()
+    let dboff: u32 = hw.Hw.r32(mmio + XHCI_CAP_DBOFF) & ~0x3
+    let rtsoff: u32 = hw.Hw.r32(mmio + XHCI_CAP_RTSOFF) & ~0x1f
+    XhciRegs {
+        cap_base: mmio,
+        op_base: mmio + cap_length,
+        runtime_base: mmio + rtsoff.to_u64(),
+        doorbell_base: mmio + dboff.to_u64(),
+    }
+}
+
+pub fn XhciRegs.read_cap32(this: XhciRegs, offset: u64) -> u32 needs { hw.Hw } {
+    hw.Hw.r32(this.cap_base + offset)
+}
+
+pub fn XhciRegs.write_cap32(this: XhciRegs, offset: u64, value: u32) needs { hw.Hw } {
+    hw.Hw.w32(this.cap_base + offset, value)
+}
+
+pub fn XhciRegs.read_op32(this: XhciRegs, offset: u64) -> u32 needs { hw.Hw } {
+    hw.Hw.r32(this.op_base + offset)
+}
+
+pub fn XhciRegs.write_op32(this: XhciRegs, offset: u64, value: u32) needs { hw.Hw } {
+    hw.Hw.w32(this.op_base + offset, value)
+}
+
+pub fn XhciRegs.set_op32(this: XhciRegs, offset: u64, mask: u32) needs { hw.Hw } {
+    this.write_op32(offset, this.read_op32(offset) | mask)
+}
+
+pub fn XhciRegs.clear_op32(this: XhciRegs, offset: u64, mask: u32) needs { hw.Hw } {
+    this.write_op32(offset, this.read_op32(offset) & ~mask)
+}
+
+pub fn XhciRegs.write_rt32(this: XhciRegs, offset: u64, value: u32) needs { hw.Hw } {
+    hw.Hw.w32(this.runtime_base + offset, value)
+}
+
+pub fn XhciRegs.write_op64(this: XhciRegs, offset: u64, value: u64) needs { hw.Hw } {
+    this.write_op32(offset, value.to_u32())
+    this.write_op32(offset + 4, (value >> 32).to_u32())
+}
+
+pub fn XhciRegs.read_op64(this: XhciRegs, offset: u64) -> u64 needs { hw.Hw } {
+    this.read_op32(offset).to_u64() | this.read_op32(offset + 4).to_u64() << 32
+}
+
+pub fn XhciRegs.write_rt64(this: XhciRegs, offset: u64, value: u64) needs { hw.Hw } {
+    this.write_rt32(offset, value.to_u32())
+    this.write_rt32(offset + 4, (value >> 32).to_u32())
+}
+
+pub fn XhciRegs.ring_doorbell(this: XhciRegs, slot: u8, value: u32) needs { hw.Hw } {
+    hw.Hw.w32(this.doorbell_base + slot.to_u64() * 4, value)
+}
+
+pub fn XhciRegs.read_port32(this: XhciRegs, port: u64) -> u32 needs { hw.Hw } {
+    this.read_op32(XHCI_OP_PORTSC + port * 0x10)
+}
+
+pub fn XhciRegs.write_port32(this: XhciRegs, port: u64, value: u32) needs { hw.Hw } {
+    this.write_op32(XHCI_OP_PORTSC + port * 0x10, value)
+}
+
+pub fn XhciRegs.write_port_pmsc(this: XhciRegs, port: u64, value: u32) needs { hw.Hw } {
+    this.write_op32(XHCI_OP_PORTSC + port * 0x10 + 4, value)
+}
+
+
+pub struct EhciRegs {
+    pub cap_base: u64
+    pub op_base: u64
+}
+
+pub fn EhciRegs.new(mmio: u64) -> EhciRegs needs { hw.Hw } {
+    let cap_length = hw.Hw.r8(mmio).to_u64()
+    EhciRegs { cap_base: mmio, op_base: mmio + cap_length }
+}
+
+pub fn EhciRegs.read32(this: EhciRegs, offset: u64) -> u32 needs { hw.Hw } {
+    hw.Hw.r32(this.cap_base + offset)
+}
+
+pub fn EhciRegs.read_op(this: EhciRegs, offset: u64) -> u32 needs { hw.Hw } {
+    hw.Hw.r32(this.op_base + offset)
+}
+
+pub fn EhciRegs.write_op(this: EhciRegs, offset: u64, value: u32) needs { hw.Hw } {
+    hw.Hw.w32(this.op_base + offset, value)
+}
+
+pub fn EhciRegs.set_op_bits(this: EhciRegs, offset: u64, mask: u32) needs { hw.Hw } {
+    this.write_op(offset, this.read_op(offset) | mask)
+}
+
+pub fn EhciRegs.clear_op_bits(this: EhciRegs, offset: u64, mask: u32) needs { hw.Hw } {
+    this.write_op(offset, this.read_op(offset) & ~mask)
+}
+
+pub fn EhciRegs.port_sc_offset(port: u64) -> u64 {
+    PORT_SC_BASE + port * 4
+}
+
+pub fn EhciRegs.read_port_sc(this: EhciRegs, port: u64) -> u32 needs { hw.Hw } {
+    this.read_op(EhciRegs.port_sc_offset(port))
+}
+
+pub fn EhciRegs.write_port_sc(this: EhciRegs, port: u64, value: u32) needs { hw.Hw } {
+    this.write_op(EhciRegs.port_sc_offset(port), value)
+}
+
+pub fn EhciRegs.set_port_sc_bits(this: EhciRegs, port: u64, mask: u32) needs { hw.Hw } {
+    this.write_port_sc(port, this.read_port_sc(port) | mask)
+}
+
+pub fn EhciRegs.clear_port_sc_bits(this: EhciRegs, port: u64, mask: u32) needs { hw.Hw } {
+    this.write_port_sc(port, this.read_port_sc(port) & ~mask)
+}
+
+

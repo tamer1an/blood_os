@@ -1,0 +1,52 @@
+namespace os.ui
+
+priv const BASE_W: i32 = 1280
+
+priv const BASE_H: i32 = 800
+
+priv const FIXED_ONE: i32 = 16
+
+priv const LARGE_FONT_SCALE: i32 = 18
+
+priv const GROW_NUM: i32 = 11
+
+priv const GROW_DEN: i32 = 10
+
+@derive(Copy)
+pub struct Metrics {
+    pub scale16: i32
+}
+
+pub fn Metrics.compute(screen_w: i32, screen_h: i32) -> Metrics {
+    let sx = screen_w.saturating_mul(FIXED_ONE) / BASE_W
+    let sy = screen_h.saturating_mul(FIXED_ONE) / BASE_H
+    let scale16 = std.num.max(std.num.min(sx, sy), FIXED_ONE)
+    if scale16 > FIXED_ONE {
+        scale16 = scale16 * GROW_NUM / GROW_DEN
+    }
+    Metrics { scale16 }
+}
+
+pub fn Metrics.scale(this: Metrics, v: i32) -> i32 {
+    v * this.scale16 / FIXED_ONE
+}
+
+pub fn Metrics.large_fonts(this: Metrics) -> bool {
+    this.scale16 >= LARGE_FONT_SCALE
+}
+
+pub fn Metrics.line_height(this: Metrics) -> i32 {
+    if this.large_fonts() {
+        24
+    } else {
+        18
+    }
+}
+
+pub fn Metrics.face(this: Metrics) -> os.font.Face {
+    if this.large_fonts() { .Large } else { .Small }
+}
+
+pub fn Metrics.terminal_text_width(this: Metrics, text: str) -> i32 needs { hw.Hw } {
+    os.font.width(this.face(), text)
+}

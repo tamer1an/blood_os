@@ -1,0 +1,22 @@
+namespace os.lm_.summary
+
+priv const FIRST_READ: u64 = 1024 * 1024
+
+/// The header is read into memory; no known model has one near this size.
+priv const HEAD_LIMIT: u64 = 16 * 1024 * 1024
+
+pub fn describe(vfs: os.fs.vfs.VfsManager, target: str) -> Result<common.lm_.Summary, os.lm_.error.LmError> needs { hw.Hw } {
+    let file = os.lm_.source.ModelFile.open(vfs, target).map_err({ move x => os.lm_.error.LmError.Fs(x) })?
+    let most = std.num.min(file.len, HEAD_LIMIT)
+    let size = std.num.min(most, FIRST_READ)
+    loop {
+        let bytes: Vec<u8> = Vec.filled(size, 0u8)
+        file.read_at(0, mut bytes).map_err({ move _ => os.lm_.error.LmError.Source })?
+        let result = common.lm_.summarize(lm.source.Head { bytes, len: file.len })
+        // The header goes on behind what was read.
+        if !(result is .Err(lm.gguf.GgufError.Source)) || size >= most {
+            return result.map_err({ move error => os.lm_.error.LmError.Gguf(error) })
+        }
+        size = std.num.min(most, size * 4)
+    }
+}

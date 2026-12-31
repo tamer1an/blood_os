@@ -21,7 +21,7 @@ $(OUT)/BOOTX64.EFI: $(OUT)/host.obj $(OUT)/cpu.obj $(OUT)/kernel.lib
 	lld-link /nologo /subsystem:efi_application /entry:efi_main /nodefaultlib /opt:ref /out:$@ $^
 
 test:
-	blood check . && blood test .
+	python3 tools/slots.py && blood check . && blood test .
 boot-test: build
 	python3 tools/boot_test.py $(OUT)
 clean:

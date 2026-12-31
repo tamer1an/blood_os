@@ -1,0 +1,144 @@
+namespace os.user.abi
+
+test "syscall numbers stay stable" {
+    assert SYS_OPEN == 5
+    assert SYS_CLOSE == 6
+    assert SYS_MMAP == 7
+    assert SYS_MUNMAP == 8
+    assert SYS_BRK == 9
+    assert SYS_GETCWD == 10
+    assert SYS_CHDIR == 11
+    assert SYS_READDIR == 12
+    assert SYS_MKDIR == 13
+    assert SYS_UNLINK == 14
+    assert SYS_LANG == 15
+    assert SYS_STYLE == 16
+    assert SYS_TERM == 17
+    assert SYS_SET_LANG == 18
+    assert SYS_REBOOT == 19
+    assert SYS_KEYS == 20
+    assert SYS_BUILD == 21
+    assert SYS_INFO == 22
+    assert SYS_DRIVE == 23
+    assert SYS_RMDIR == 24
+    assert SYS_EXEC == 25
+    assert SYS_SPAWN == 26
+    assert SYS_WAIT == 27
+    assert SYS_GETPID == 28
+    assert SYS_CAP_DROP == 29
+    assert SYS_CAP_GET == 30
+    assert SYS_EDIT == 32
+    assert SYS_LSEEK == 33
+    assert SYS_PROGRESS == 34
+    assert SYS_MMAP_FILE == 35
+    assert SYS_MAP_FILL == 36
+    assert SYS_ARGS == 37
+    assert SYS_PROMPT == 38
+    assert SYS_BUSY == 39
+    assert SYS_CANCEL == 40
+    assert SYS_AVAIL == 43
+    assert SYS_THEME == 44
+    assert SYS_PAGER == 45
+    assert EXIT_FAULT_BASE == 0x100
+}
+
+test "open flags split into access and modifiers" {
+    assert O_ACCMODE == 3
+    assert access_mode(O_RDONLY | O_CREAT) == 0
+    assert access_mode(O_WRONLY | O_TRUNC) == 1
+    assert access_mode(O_RDWR | O_CREAT | O_TRUNC) == 2
+    assert O_VALID == 0x643
+}
+
+test "mapping protection reads individual bits" {
+    assert writable_mapping(PROT_READ | PROT_WRITE)
+    assert !writable_mapping(PROT_READ)
+    assert executable_mapping(PROT_READ | PROT_EXEC)
+    assert !executable_mapping(PROT_WRITE)
+    assert PROT_VALID == PROT_READ | PROT_WRITE | PROT_EXEC
+}
+
+test "mapping protection is valid only for wxorx" {
+    assert mapping_protection_valid(0)
+    assert mapping_protection_valid(PROT_READ)
+    assert mapping_protection_valid(PROT_READ | PROT_WRITE)
+    assert mapping_protection_valid(PROT_READ | PROT_EXEC)
+    assert !mapping_protection_valid(PROT_WRITE | PROT_EXEC)
+    assert !mapping_protection_valid(PROT_READ | PROT_WRITE | PROT_EXEC)
+    assert !mapping_protection_valid(0x8)
+}
+
+test "errno is the negated code" {
+    assert errno(EPERM) == 0u64.wrapping_sub(1)
+    assert errno(ENOENT) == 0u64.wrapping_sub(2)
+    assert errno(ECHILD) == 0u64.wrapping_sub(10)
+    assert errno(EAGAIN) == 0u64.wrapping_sub(11)
+    assert errno(EACCES) == 0u64.wrapping_sub(13)
+    assert errno(ENOSYS) == 0u64.wrapping_sub(38)
+}
+
+test "accepts addresses inside the user window" {
+    assert user_range(USER_VA_BASE, 0)
+    assert user_range(USER_VA_BASE, 0x2000)
+    assert user_range(USER_VA_BASE + 0x1000, 0x2000)
+    assert user_range(USER_VA_LIMIT - 1, 1)
+}
+
+test "rejects addresses outside the user window" {
+    assert !user_range(0, 0)
+    assert !user_range(0x1000, 0x2000)
+    assert !user_range(USER_VA_BASE - 1, 1)
+    assert !user_range(USER_VA_LIMIT, 0)
+    assert !user_range(USER_VA_LIMIT, 1)
+    assert !user_range(std.u64.MAX, 0)
+    assert !user_range(0xFFFF_8000_0000_0000, 8)
+}
+
+test "user range spans pages without crossing the window" {
+    assert user_range(USER_VA_BASE, 4096)
+    assert user_range(USER_VA_BASE + 4095, 2)
+    assert user_range(USER_VA_LIMIT - 4096, 4096)
+    assert !user_range(USER_VA_LIMIT - 4095, 4096)
+}
+
+test "rejects overflow and ranges past the limit" {
+    assert !user_range(USER_VA_LIMIT - 1, 2)
+    assert !user_range(std.u64.MAX - 1, 2)
+    assert !user_range(0xFFFF_FFFF_FFFF_F000, 0x2000)
+}
+
+test "only canonical low return addresses are accepted" {
+    assert is_user_rip(0)
+    assert is_user_rip(USER_VA_LIMIT - 1)
+    assert !is_user_rip(USER_VA_LIMIT)
+    assert !is_user_rip(0xFFFF_8000_0000_0000)
+    assert !is_user_rip(std.u64.MAX)
+}
+
+test "path text accepts printable utf8 only" {
+    assert path_text(b"hello.elf") == .Some("hello.elf")
+    assert path_text(b"a/b\\c d.txt") == .Some("a/b\\c d.txt")
+    assert path_text(b"..") == .Some("..")
+    assert path_text(rs.bytes_of("ім'я.txt")) == .Some("ім'я.txt")
+    assert path_text(b"a\xc2\xa9b") == .Some("a©b")
+}
+
+test "path text rejects empty nul and control characters" {
+    assert path_text(b"") == .None
+    assert path_text(b"\x00") == .None
+    assert path_text(b"a\x00b") == .None
+    assert path_text(b"a\x0ab") == .None
+    assert path_text(b"a\x0db") == .None
+    assert path_text(b"a\x09b") == .None
+    assert path_text(b"a\x1bb") == .None
+    assert path_text(b"a\x7fb") == .None
+    assert path_text(b"a\xc2\x80b") == .None
+    assert path_text(b"a\xc2\x9fb") == .None
+}
+
+test "path text rejects invalid utf8" {
+    assert path_text(b"a\xffb") == .None
+    assert path_text(b"a\xc3") == .None
+    assert path_text(b"\xc0\xaf") == .None
+}
+

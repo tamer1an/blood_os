@@ -1,0 +1,10 @@
+namespace os.lm_.report
+
+pub fn summary_lines(summary: common.lm_.Summary) -> Vec<str> needs { hw.Hw } {
+    common.lm_.summary_lines(os.utils.i18n.current_lang(), summary)
+}
+
+pub fn scan_lines(scan: common.lm_.Scan) -> Vec<str> needs { hw.Hw } {
+    common.lm_.scan_lines(os.utils.i18n.current_lang(), scan)
+}
+

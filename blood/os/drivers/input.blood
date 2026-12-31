@@ -1,0 +1,53 @@
+namespace os.drivers.input
+
+priv const BOOT_REPORT_BYTES: u64 = 3
+
+pub const BUTTON_MASK: u8 = 0x07
+
+priv const MOUSE_SATURATION: i32 = 127
+
+pub struct MouseBatch {
+    pub dx: i32
+    pub dy: i32
+    pub wheel: i32
+    pub buttons: u8
+    pub reports: u32
+    pub saturated: u32
+}
+
+pub fn MouseBatch.new() -> MouseBatch {
+    MouseBatch { dx: 0, dy: 0, wheel: 0, buttons: 0, reports: 0, saturated: 0 }
+}
+
+pub fn MouseBatch.push_boot_report(mut this: MouseBatch, report: [u8]) {
+    let dx = report[1].to_i8().to_i32()
+    let dy = report[2].to_i8().to_i32()
+    let wheel: i32 = if report.len() > BOOT_REPORT_BYTES {
+        report[3].to_i8().to_i32()
+    } else {
+        0
+    }
+    this.buttons |= report[0] & BUTTON_MASK
+    this.push_motion(dx, dy, wheel)
+}
+
+pub fn MouseBatch.push_motion(mut this: MouseBatch, dx: i32, dy: i32, wheel: i32) {
+    this.dx += dx
+    this.dy += dy
+    this.wheel += wheel
+    this.reports += 1
+    if rs.abs_i32(dx) >= MOUSE_SATURATION || rs.abs_i32(dy) >= MOUSE_SATURATION {
+        this.saturated += 1
+    }
+}
+
+pub fn MouseBatch.absorb(mut this: MouseBatch, move other: MouseBatch) {
+    this.dx += other.dx
+    this.dy += other.dy
+    this.wheel += other.wheel
+    this.buttons |= other.buttons
+    this.reports += other.reports
+    this.saturated += other.saturated
+}
+
+

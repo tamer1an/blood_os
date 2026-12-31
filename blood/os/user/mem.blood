@@ -1,0 +1,330 @@
+/// The heap and mappings of a user program.
+namespace os.user.mem
+
+priv const PAGE: u64 = os.memory.paging.layout.PAGE_SIZE
+
+@derive(Copy, Eq)
+pub struct MmapRegion {
+    pub start: u64
+    pub pages: u64
+    pub page_size: u64
+    pub file: bool
+}
+
+pub fn MmapRegion.end(this: MmapRegion) -> u64 {
+    this.start + this.pages * this.page_size
+}
+
+pub fn MmapRegion.overlaps(this: MmapRegion, start: u64, end: u64) -> bool {
+    this.start < end && start < this.end()
+}
+
+
+pub struct ProgramMemory {
+    pub pdpt: u64
+    pub brk: u64
+    pub mapped_brk: u64
+    pub regions: Vec<MmapRegion>
+}
+
+pub fn ProgramMemory.new(pdpt: u64) -> ProgramMemory {
+    ProgramMemory {
+        pdpt,
+        brk: os.user.layout.HEAP_BASE,
+        mapped_brk: os.user.layout.HEAP_BASE,
+        regions: Vec.new(),
+    }
+}
+
+pub fn ProgramMemory.pdpt(this: ProgramMemory) -> u64 {
+    this.pdpt
+}
+
+pub fn ProgramMemory.set_brk(mut this: ProgramMemory, addr: u64) -> Result<u64, u64> needs { hw.Hw } {
+    if addr == 0 {
+        return .Ok(this.brk)
+    }
+    if addr < os.user.layout.HEAP_BASE || addr > os.user.layout.HEAP_LIMIT {
+        return .Err(os.user.abi.ENOMEM)
+    }
+    let target = os.memory.paging.layout.align_up(addr, PAGE)
+    if target > this.mapped_brk {
+        let pages = (target - this.mapped_brk) / PAGE
+        if !this.map_range(this.mapped_brk, pages, true, false) {
+            return .Err(os.user.abi.ENOMEM)
+        }
+    } else if target < this.mapped_brk {
+        let pages = (this.mapped_brk - target) / PAGE
+        this.unmap_range(target, pages, PAGE)
+    }
+    this.brk = addr
+    this.mapped_brk = target
+    .Ok(addr)
+}
+
+pub fn ProgramMemory.mmap(mut this: ProgramMemory, hint: u64, len: u64, writable: bool, executable: bool) -> Result<u64, u64> needs { hw.Hw } {
+    if len == 0 {
+        return .Err(os.user.abi.EINVAL)
+    }
+    if len > os.user.config.MMAP_MAX_BYTES {
+        return .Err(os.user.abi.ENOMEM)
+    }
+    if this.regions.len() >= os.user.config.MMAP_REGION_LIMIT {
+        return .Err(os.user.abi.ENOMEM)
+    }
+    let bytes = os.memory.paging.layout.align_up(len, PAGE)
+    let pages = bytes / PAGE
+    let start: u64 = if hint == 0 {
+        this.find_slot(bytes, PAGE)?
+    } else {
+        this.check_hint(hint, bytes)?
+    }
+    if !this.map_range(start, pages, writable, executable) {
+        return .Err(os.user.abi.ENOMEM)
+    }
+    this.insert_region(start, pages, PAGE, false)
+    .Ok(start)
+}
+
+pub fn ProgramMemory.reserve_file(mut this: ProgramMemory, len: u64) -> Result<u64, u64> {
+    if len == 0 {
+        return .Err(os.user.abi.EINVAL)
+    }
+    if len > os.user.config.MMAP_MAX_BYTES {
+        return .Err(os.user.abi.ENOMEM)
+    }
+    if this.regions.len() >= os.user.config.MMAP_REGION_LIMIT {
+        return .Err(os.user.abi.ENOMEM)
+    }
+    let page_size: u64 = if len >= os.user.config.MMAP_LARGE_MIN {
+        os.memory.paging.layout.LARGE_PAGE_SIZE
+    } else {
+        PAGE
+    }
+    let bytes = os.memory.paging.layout.align_up(len, page_size)
+    let pages = bytes / page_size
+    let start = this.find_slot(bytes, page_size)?
+    this.insert_region(start, pages, page_size, true)
+    .Ok(start)
+}
+
+pub fn ProgramMemory.fill_file_pages(this: ProgramMemory, addr: u64, data: [u8]) -> Result<(), u64> needs { hw.Hw } {
+    if data.is_empty() {
+        return .Err(os.user.abi.EINVAL)
+    }
+    let end: u64 = (try addr.checked_add(data.len())).ok().ok_or(os.user.abi.EINVAL)?
+    let .Some(region_) = rs.find(this.regions, { region_ => region_.file && region_.start <= addr && end <= region_.end() }) else {
+        return .Err(os.user.abi.EACCES)
+    }
+    let page_size = region_.page_size
+    let done: u64 = 0u64
+    while done < data.len() {
+        let va = addr + done
+        let base = va & ~(page_size - 1)
+        let within = va - base
+        let take = std.num.min((page_size - within), data.len() - done)
+        let chunk: [u8] = data[done..done + take]
+        if os.memory.paging.translate_user(this.pdpt, base, false).is_some() {
+            os.user.memory.write_user_readonly(va, chunk)?
+        } else {
+            let block: Option<u64> = if page_size == PAGE {
+                os.memory.allocate_zeroed_frame()
+            } else {
+                os.memory.FRAME_ALLOCATOR.with({ mut g => g.allocate_zeroed_large_page() })
+            }
+            let .Some(frame) = block else {
+                return .Err(os.user.abi.ENOMEM)
+            }
+            hw.Hw.mem_put(frame + within, chunk)
+            let mapped: bool = if page_size == PAGE {
+                os.memory.paging.map_user_page(this.pdpt, base, frame, false, false)
+            } else {
+                os.memory.paging.map_user_large_page(this.pdpt, base, frame, false, false)
+            }
+            if !mapped {
+                if page_size == PAGE {
+                    os.memory.free_frame(frame)
+                } else {
+                    let _ = os.memory.FRAME_ALLOCATOR.with({ mut g => g.deallocate_large_page(frame) })
+                }
+                return .Err(os.user.abi.ENOMEM)
+            }
+        }
+        done += take
+    }
+    .Ok(())
+}
+
+pub fn ProgramMemory.insert_region(mut this: ProgramMemory, start: u64, pages: u64, page_size: u64, file: bool) {
+    let region_ = MmapRegion { start, pages, page_size, file }
+    let index: u64 = rs.position(this.regions, { item => item.start > start }).unwrap_or(this.regions.len())
+    rs.insert(mut this.regions, index, region_)
+}
+
+pub fn ProgramMemory.munmap(mut this: ProgramMemory, addr: u64, len: u64) -> Result<(), u64> needs { hw.Hw } {
+    if addr % PAGE != 0 || len == 0 {
+        return .Err(os.user.abi.EINVAL)
+    }
+    let .Some(bytes) = (try len.checked_add(PAGE - 1)).ok().map({ move value => value & ~(PAGE - 1) }) else {
+        return .Err(os.user.abi.EINVAL)
+    }
+    let .Some(end) = (try addr.checked_add(bytes)).ok() else {
+        return .Err(os.user.abi.EINVAL)
+    }
+    let index: u64 = 0
+    while index < this.regions.len() {
+        let region_ = this.regions[index]
+        if !region_.overlaps(addr, end) {
+            index += 1
+            continue
+        }
+        let start = std.num.max(region_.start, os.memory.paging.layout.align_down(addr, region_.page_size))
+        let stop = std.num.min(region_.end(), os.memory.paging.layout.align_up(end, region_.page_size))
+        let left: Option<MmapRegion> = if region_.start < start {
+            .Some(MmapRegion {
+                start: region_.start,
+                pages: (start - region_.start) / region_.page_size,
+                page_size: region_.page_size,
+                file: region_.file,
+            })
+        } else {
+            .None
+        }
+        let right: Option<MmapRegion> = if stop < region_.end() {
+            .Some(MmapRegion {
+                start: stop,
+                pages: (region_.end() - stop) / region_.page_size,
+                page_size: region_.page_size,
+                file: region_.file,
+            })
+        } else {
+            .None
+        }
+        if left.is_some() && right.is_some() && this.regions.len() >= os.user.config.MMAP_REGION_LIMIT {
+            return .Err(os.user.abi.ENOMEM)
+        }
+        this.unmap_range(start, (stop - start) / region_.page_size, region_.page_size)
+        let _ = rs.remove(mut this.regions, index)
+        if left is .Some(left) {
+            rs.insert(mut this.regions, index, left)
+            index += 1
+        }
+        if right is .Some(right) {
+            rs.insert(mut this.regions, index, right)
+            index += 1
+        }
+    }
+    .Ok(())
+}
+
+pub fn ProgramMemory.find_slot(this: ProgramMemory, bytes: u64, align: u64) -> Result<u64, u64> {
+    let start = os.memory.paging.layout.align_up(os.user.layout.MMAP_BASE, align)
+    for region_ in this.regions {
+        let .Some(next) = (try start.checked_add(bytes)).ok() else {
+            return .Err(os.user.abi.ENOMEM)
+        }
+        if next <= region_.start {
+            break
+        }
+        if region_.end() > start {
+            start = os.memory.paging.layout.align_up(region_.end(), align)
+        }
+    }
+    let .Some(end) = (try start.checked_add(bytes)).ok() else {
+        return .Err(os.user.abi.ENOMEM)
+    }
+    if end > os.user.layout.MMAP_LIMIT {
+        return .Err(os.user.abi.ENOMEM)
+    }
+    .Ok(start)
+}
+
+pub fn ProgramMemory.check_hint(this: ProgramMemory, hint: u64, bytes: u64) -> Result<u64, u64> {
+    if hint % PAGE != 0 || hint < os.user.layout.MMAP_BASE {
+        return .Err(os.user.abi.EINVAL)
+    }
+    let .Some(end) = (try hint.checked_add(bytes)).ok() else {
+        return .Err(os.user.abi.EINVAL)
+    }
+    if end > os.user.layout.MMAP_LIMIT {
+        return .Err(os.user.abi.EINVAL)
+    }
+    if (rs.any(this.regions, { region_ => region_.overlaps(hint, end) })) {
+        return .Err(os.user.abi.EINVAL)
+    }
+    .Ok(hint)
+}
+
+
+/// Unmaps and frees everything.
+pub fn ProgramMemory.release(mut this: ProgramMemory) needs { hw.Hw } {
+    let small_pages = rs.fold([x1 for x1 in this.regions if (x1).page_size == PAGE], 0u64, { total, region_ => total.saturating_add(region_.pages) }).saturating_add(this.mapped_brk.saturating_sub(os.user.layout.HEAP_BASE) / PAGE)
+    let notify = common.progress.should_show_unload(small_pages) && !os.services.console.progress_active()
+    if notify {
+        os.services.console.set_progress_wait(common.progress.UNLOAD)
+    }
+    for region_ in this.regions {
+        this.unmap_range(region_.start, region_.pages, region_.page_size)
+    }
+    this.regions.clear()
+    if this.mapped_brk > os.user.layout.HEAP_BASE {
+        this.unmap_range(os.user.layout.HEAP_BASE, (this.mapped_brk - os.user.layout.HEAP_BASE) / PAGE, PAGE)
+    }
+    if notify {
+        os.services.console.clear_progress()
+    }
+}
+
+
+pub fn ProgramMemory.map_range(this: ProgramMemory, start: u64, pages: u64, writable: bool, executable: bool) -> bool needs { hw.Hw } {
+    let mapped: u64 = 0u64
+    while mapped < pages {
+        let va = start + mapped * PAGE
+        if !this.map_zeroed(va, writable, executable) {
+            this.unmap_range(start, mapped, PAGE)
+            return false
+        }
+        mapped += 1
+    }
+    true
+}
+
+pub fn ProgramMemory.map_zeroed(this: ProgramMemory, va: u64, writable: bool, executable: bool) -> bool needs { hw.Hw } {
+    let .Some(frame) = os.memory.allocate_zeroed_frame() else {
+        return false
+    }
+    if os.memory.paging.map_user_page(this.pdpt, va, frame, writable, executable) {
+        true
+    } else {
+        os.memory.free_frame(frame)
+        false
+    }
+}
+
+pub fn ProgramMemory.unmap_range(this: ProgramMemory, start: u64, pages: u64, page_size: u64) needs { hw.Hw } {
+    for index in 0..pages {
+        let va = start + index * page_size
+        if page_size == PAGE {
+            if os.memory.paging.unmap_user_page(this.pdpt, va) is .Some(frame) {
+                os.memory.free_frame(frame)
+            }
+        } else if os.memory.paging.unmap_user_large_page(this.pdpt, va) is .Some(block) {
+            let _ = os.memory.FRAME_ALLOCATOR.with({ mut g => g.deallocate_large_page(block) })
+        }
+    }
+}
+
+
+/// Memory map of the program running on each CPU, and the address of its page tables or 0.
+pub const ACTIVE: hw.Locks<ProgramMemory> = hw.Locks<ProgramMemory> { slot: 571, len: 32, key: std.hot.box_key<ProgramMemory>() }
+
+pub const PDPT: hw.AtomicsU64 = hw.AtomicsU64 { slot: 539, len: 32 }
+
+pub fn pdpt() -> u64 needs { hw.Hw } {
+    PDPT.at(os.cpu_.current()).load()
+}
+
+/// The running program's memory map.
+pub fn with<R>(f: |mut ProgramMemory| -> R from { f }) -> R needs { hw.Hw } {
+    ACTIVE.at(os.cpu_.current()).with(f)
+}

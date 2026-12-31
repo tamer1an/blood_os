@@ -1,0 +1,36 @@
+namespace os.user.edit
+
+pub struct Job {
+    pub owner: os.user.table.Owner
+    pub path: str
+    pub context: os.fs.context.FsContext
+    pub content: Vec<u8>
+}
+
+pub const PENDING: hw.Lock<Vec<Job>> = hw.Lock<Vec<Job>> { slot: 250, key: std.hot.box_key<Vec<Job>>() }
+
+pub fn prepare(
+    vfs: os.fs.vfs.VfsManager,
+    owner: os.user.table.Owner,
+    context: os.fs.context.FsContext,
+    move path: str,
+) -> Result<Job, u64> needs { hw.Hw } {
+    let content: Vec<u8> = vfs.read_file_in(context, path, os.terminal.editor.EDITOR_MAX_BYTES).map({ move p1 =>
+        let (_, data) = p1
+        data
+    }).map_err({ move x => os.user.file.fs_errno(x) })?
+    .Ok(Job { owner, path, context: context.clone(), content })
+}
+
+pub fn queue(move job: Job) needs { hw.Hw } {
+    hw.push(PENDING, job)
+}
+
+pub fn take() -> Option<Job> needs { hw.Hw } {
+    PENDING.with({ mut g => (try g.pop()).ok() })
+}
+
+pub fn clear() needs { hw.Hw } {
+    PENDING.with({ mut g => g.clear() })
+}
+

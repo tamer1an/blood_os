@@ -1,0 +1,75 @@
+namespace os.utils.text
+
+pub fn wrap_line(line: str, width: u64) -> Vec<str> {
+    let width = std.num.max(width, 1)
+    let out: Vec<str> = Vec.new()
+    let rest = line.clone()
+    loop {
+        let v1 = rs.str_chars(rest)
+        if v1.len() <= width {
+            out.push(rest.clone())
+            break
+        }
+        let count: u64 = 0
+        let end = rest.len()
+        let space: Option<u64> = .None
+        let v2 = rs.str_char_indices(rest)
+        for (idx, ch) in v2 {
+            if count == width {
+                end = idx
+                break
+            }
+            if ch == ' ' {
+                space = .Some(idx)
+            }
+            count += 1
+        }
+        let cut: u64 = space.filter({ pos => pos > 0 }).unwrap_or(end)
+        out.push(rest[..cut].trim_end().clone())
+        rest = rest[cut..].trim_start()
+        if rest.is_empty() {
+            break
+        }
+    }
+    out
+}
+
+pub fn wrap_px(line: str, max_px: i32, char_w: (u32) -> i32) -> Vec<str> {
+    let max_px = std.num.max(max_px, 1)
+    let out: Vec<str> = Vec.new()
+    let current: str = rs.empty_str()
+    let width: i32 = 0i32
+    let first_line: bool = true
+    let v1 = rs.str_chars(line)
+    for ch in v1 {
+        if ch == ' ' && current.is_empty() && !first_line {
+            continue
+        }
+        let advance = std.num.max(char_w(ch), 0)
+        if width + advance > max_px && !current.is_empty() {
+            first_line = false
+            if ch == ' ' {
+                out.push(std.mem.take(mut current))
+                width = 0
+                continue
+            }
+            match (try current.rfind(std.text.from_scalar(' '))).ok() {
+                .Some(pos) if pos > 0 => {
+                    let tail = current[pos + 1..].trim_start().clone()
+                    out.push(current[..pos].trim_end().clone())
+                    current = tail
+                    let v2 = rs.str_chars(current)
+                    width = rs.sum_i32([std.num.max(char_w((x1)), 0) for x1 in v2])
+                }
+                _ => {
+                    out.push(std.mem.take(mut current))
+                    width = 0
+                }
+            }
+        }
+        current.push_scalar(ch)
+        width += advance
+    }
+    out.push(move current)
+    out
+}

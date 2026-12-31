@@ -26,7 +26,7 @@ test "scan covers the whole source once" {
     let data = minimal_gguf()
     let seen: Vec<u64> = Vec.new()
     let ticks: u64 = 0
-    let scan = rs.unwrap_ok(scan_source(data, { =>
+    let scan = rs.unwrap_ok(scan_source(data.len(), { at, mut out => read_bytes(data, at, mut out) }, { =>
         ticks += 1
         ticks
     }, { done, total =>
@@ -40,7 +40,7 @@ test "scan covers the whole source once" {
 
 test "scan without progress matches the data crc" {
     let data = minimal_gguf()
-    let scan = rs.unwrap_ok(scan_source(data, { => 0 }, { _, _ => {} }))
+    let scan = rs.unwrap_ok(scan_source(data.len(), { at, mut out => read_bytes(data, at, mut out) }, { => 0 }, { _, _ => {} }))
     let crc = lm.crc32.Crc32.new()
     crc.update(data)
     assert scan.crc32 == crc.finish()
@@ -62,3 +62,8 @@ test "summarize rejects a bad magic" {
     assert "${error}" == "file is not a GGUF model"
 }
 
+
+priv fn read_bytes(data: [u8], at: u64, mut out: [u8]) -> Result<(), lm.source.SourceError> {
+    rs.copy(mut out, data[at..at + out.len()])
+    .Ok(())
+}

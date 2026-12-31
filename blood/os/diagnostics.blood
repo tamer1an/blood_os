@@ -1,0 +1,8 @@
+namespace os.diagnostics
+
+pub fn save_log(vfs: os.fs.vfs.VfsManager) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    os.drivers.usb.log_interrupt_state()
+    os.drivers.i2c_hid.log_state()
+    vfs.write_boot_log(os.utils.bootlog.snapshot())
+}
+

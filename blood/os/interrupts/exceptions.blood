@@ -1,0 +1,141 @@
+/// CPU exceptions: a program that raises one is ended, the kernel itself stops with a report.
+namespace os.interrupts.exceptions
+
+pub const EXC_DIVIDE_ERROR: str = "#DE Divide Error"
+
+pub const EXC_NMI: str = "#NMI Non-Maskable Interrupt"
+
+pub const EXC_HV_INJECTION: str = "#HV Hypervisor Injection Exception"
+
+pub const EXC_CP_PROTECTION: str = "#CP Control Protection Exception"
+
+pub const EXC_VMM_COMMUNICATION: str = "#VC VMM Communication Exception"
+
+pub const EXC_OVERFLOW: str = "#OF Overflow"
+
+pub const EXC_BOUND_RANGE: str = "#BR Bound Range Exceeded"
+
+pub const EXC_INVALID_OPCODE: str = "#UD Invalid Opcode"
+
+pub const EXC_DEVICE_NOT_AVAILABLE: str = "#NM Device Not Available"
+
+pub const EXC_X87_FPE: str = "#MF x87 Floating-Point Error"
+
+pub const EXC_MACHINE_CHECK: str = "#MC Machine Check"
+
+pub const EXC_SIMD_FPE: str = "#XM SIMD Floating-Point Exception"
+
+pub const EXC_VIRTUALIZATION: str = "#VE Virtualization Exception"
+
+pub const EXC_INVALID_TSS: str = "#TS Invalid TSS"
+
+pub const EXC_SEGMENT_NOT_PRESENT: str = "#NP Segment Not Present"
+
+pub const EXC_STACK_SEGMENT_FAULT: str = "#SS Stack Segment Fault"
+
+pub const EXC_GPF: str = "#GP General Protection Fault"
+
+pub const EXC_ALIGNMENT_CHECK: str = "#AC Alignment Check"
+
+pub const EXC_SECURITY_EXCEPTION: str = "#SX Security Exception"
+
+pub const EXC_PAGE_FAULT: str = "#PF Page Fault"
+
+pub const EXC_DOUBLE_FAULT: str = "#DF Double Fault"
+
+priv const TRAP_FLAG: u64 = 1 << 8
+
+priv const FRAME_RFLAGS: u64 = os.user.context.FRAME_IRET + 16
+
+/// What a program that raises this vector is reported to have died of. `.None` for the ones that
+/// are never a program's own doing.
+priv fn kind(vector: u64) -> Option<u64> {
+    match vector {
+        0 => .Some(os.user.fault.KIND_DIVIDE_ERROR)
+        4 => .Some(os.user.fault.KIND_OVERFLOW)
+        5 => .Some(os.user.fault.KIND_BOUND_RANGE)
+        6 => .Some(os.user.fault.KIND_INVALID_OPCODE)
+        7 => .Some(os.user.fault.KIND_DEVICE_NOT_AVAILABLE)
+        10 => .Some(os.user.fault.KIND_INVALID_TSS)
+        11 => .Some(os.user.fault.KIND_SEGMENT_NOT_PRESENT)
+        12 => .Some(os.user.fault.KIND_STACK_SEGMENT_FAULT)
+        13 => .Some(os.user.fault.KIND_GENERAL_PROTECTION)
+        14 => .Some(os.user.fault.KIND_PAGE_FAULT)
+        16 => .Some(os.user.fault.KIND_X87_FPE)
+        17 => .Some(os.user.fault.KIND_ALIGNMENT_CHECK)
+        19 => .Some(os.user.fault.KIND_SIMD_FPE)
+        20 => .Some(os.user.fault.KIND_VIRTUALIZATION)
+        21 => .Some(os.user.fault.KIND_CP_PROTECTION)
+        28 => .Some(os.user.fault.KIND_HV_INJECTION)
+        29 => .Some(os.user.fault.KIND_VMM_COMMUNICATION)
+        30 => .Some(os.user.fault.KIND_SECURITY_EXCEPTION)
+        _ => .None
+    }
+}
+
+pub fn known(vector: u64) -> bool {
+    vector == 1 || vector == 2 || vector == 3 || vector == 8 || vector == 18 || kind(vector).is_some()
+}
+
+pub fn raised(vector: u64, frame: u64, from_user: bool) -> u64 needs { hw.Hw } {
+    let error = hw.Hw.r64(frame + os.user.context.FRAME_ERROR)
+    match vector {
+        1 | 3 => {
+            if from_user {
+                // A program single-stepping itself would otherwise log a line per instruction.
+                hw.Hw.w64(frame + FRAME_RFLAGS, hw.Hw.r64(frame + FRAME_RFLAGS) & ~TRAP_FLAG)
+            } else {
+                os.utils.bootlog.log("IDT: debug event ${vector} in the kernel, execution resumed\n")
+            }
+            return os.interrupts.dispatch.RESUME
+        }
+        2 => fatal(frame, EXC_NMI, error)
+        8 => fatal(frame, EXC_DOUBLE_FAULT, error)
+        18 => fatal(frame, EXC_MACHINE_CHECK, error)
+        _ => {
+            let kind = kind(vector) ?? 0
+            if from_user {
+                let address: u64 = if vector == 14 { hw.Hw.read_cr2() } else { 0 }
+                os.user.fault.record(kind, error, hw.Hw.r64(frame + os.user.context.FRAME_IRET), address)
+                return os.interrupts.dispatch.LEAVE
+            }
+            fatal(frame, os.user.fault.name(kind), error)
+        }
+    }
+    os.interrupts.dispatch.RESUME
+}
+
+priv fn report(frame: u64, name: str, error: u64) -> Vec<str> needs { hw.Hw } {
+    let c = os.user.context.from_frame(frame)
+    [
+        "Exception : ${name}",
+        "Error code: 0x${rs.hex(error, 16)}",
+        "RIP   = 0x${rs.hex(c.rip, 16)}",
+        "CS    = 0x${rs.hex(c.cs, 4)}   SS = 0x${rs.hex(c.ss, 4)}",
+        "RFLAGS= 0x${rs.hex(c.rflags, 16)}",
+        "RSP   = 0x${rs.hex(c.rsp, 16)}",
+        "CR2   = 0x${rs.hex(hw.Hw.read_cr2(), 16)}",
+        "Kernel halted. Reset the machine to continue.",
+    ]
+}
+
+/// Reports a fault in the kernel and stops this CPU for good.
+priv fn fatal(frame: u64, name: str, error: u64) needs { hw.Hw } {
+    os.utils.serial.write_str("IDT: unhandled CPU exception: ")
+    os.utils.serial.write_str(name)
+    os.utils.serial.write_str("\n")
+    let lines = report(frame, name, error)
+    for line in lines {
+        os.utils.serial.write_str(line)
+        os.utils.serial.write_str("\n")
+    }
+    os.panic_screen.fault(lines)
+    halt_forever()
+}
+
+pub fn halt_forever() needs { hw.Hw } {
+    while true {
+        hw.Hw.cli()
+        hw.Hw.hlt()
+    }
+}

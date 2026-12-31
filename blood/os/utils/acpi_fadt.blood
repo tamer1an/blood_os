@@ -1,0 +1,54 @@
+namespace os.utils.acpi_fadt
+
+pub const FADT_LEGACY_LENGTH: u64 = 44
+
+pub const FADT_EXTENDED_LENGTH: u64 = 148
+
+priv const LEGACY_DSDT_OFFSET: u64 = 40
+
+priv const EXTENDED_DSDT_OFFSET: u64 = 140
+
+priv const PM1A_CNT_BLK_OFFSET: u64 = 64
+
+priv const PM1B_CNT_BLK_OFFSET: u64 = 68
+
+priv const PM1_CNT_LEN_OFFSET: u64 = 89
+
+pub fn pm1a_cnt_block(fadt: [u8]) -> Option<u16> {
+    pm1_cnt_block(fadt, PM1A_CNT_BLK_OFFSET)
+}
+
+pub fn pm1b_cnt_block(fadt: [u8]) -> Option<u16> {
+    pm1_cnt_block(fadt, PM1B_CNT_BLK_OFFSET)
+}
+
+priv fn pm1_cnt_block(fadt: [u8], offset: u64) -> Option<u16> {
+    if fadt.len() <= PM1_CNT_LEN_OFFSET || fadt[PM1_CNT_LEN_OFFSET] < 2 {
+        return .None
+    }
+    let address = rs.u32_le(fadt[offset..offset + 4])
+    if address == 0 || address > std.u16.MAX.to_u32() {
+        .None
+    } else {
+        .Some(address.to_u16())
+    }
+}
+
+pub fn dsdt_address(fadt: [u8]) -> Option<u64> {
+    if fadt.len() < FADT_LEGACY_LENGTH {
+        return .None
+    }
+    if fadt.len() >= FADT_EXTENDED_LENGTH {
+        let extended = std.bytes.load_u64_le(fadt, EXTENDED_DSDT_OFFSET)
+        if extended != 0 {
+            return .Some(extended)
+        }
+    }
+    let legacy = std.bytes.load_u32_le(fadt, LEGACY_DSDT_OFFSET)
+    if legacy == 0 {
+        .None
+    } else {
+        .Some(legacy.to_u64())
+    }
+}
+

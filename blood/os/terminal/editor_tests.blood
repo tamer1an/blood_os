@@ -1,0 +1,221 @@
+namespace os.terminal.editor
+
+priv fn open(text: str) -> Editor {
+    rs.unwrap_ok(Editor.from_bytes("notes.txt", text))
+}
+
+priv fn unit(_p1: u32) -> i32 {
+    1
+}
+
+test "new editor is empty and unmodified" {
+    let editor = open("")
+    assert editor.path() == "notes.txt"
+    assert editor.line_count() == 1
+    assert editor.line(0) == ""
+    assert editor.row() == 0
+    assert editor.col() == 0
+    assert !editor.modified()
+    assert editor.to_bytes() == b""
+}
+
+test "load preserves trailing newline as empty line" {
+    let editor = open("one\ntwo\n")
+    assert editor.line_count() == 3
+    assert editor.line(2) == ""
+    assert editor.to_bytes() == b"one\x0atwo\x0a"
+}
+
+test "load normalizes crlf and lone cr" {
+    let editor = open("a\r\nb\rc")
+    assert editor.line_count() == 3
+    assert editor.line(0) == "a"
+    assert editor.line(1) == "b"
+    assert editor.line(2) == "c"
+    assert editor.to_bytes() == b"a\x0ab\x0ac"
+}
+
+test "load expands tabs" {
+    let editor = open("a\tb")
+    assert editor.line(0) == "a    b"
+}
+
+test "binary and invalid utf8 are rejected" {
+    assert rs.unwrap_err(Editor.from_bytes("x", [0x00u8, 0x01])) == EditorError.Binary
+    assert rs.unwrap_err(Editor.from_bytes("x", [0xFFu8, 0xFE])) == EditorError.Binary
+}
+
+test "oversized file is rejected" {
+    let data: Vec<u8> = Vec.filled(EDITOR_MAX_BYTES + 1, 97u8)
+    assert rs.unwrap_err(Editor.from_bytes("x", data)) == EditorError.TooLarge
+}
+
+test "typing advances cursor and marks modified" {
+    let editor = open("")
+    assert editor.insert_char('a')
+    assert editor.insert_char(0x431)
+    assert editor.line(0) == "aб"
+    assert editor.col() == 3
+    assert editor.modified()
+    assert editor.bytes() == 3
+}
+
+test "newline splits current line" {
+    let editor = open("abcd")
+    let _ = editor.click(0, 2, unit)
+    assert editor.newline()
+    assert editor.line(0) == "ab"
+    assert editor.line(1) == "cd"
+    assert editor.row() == 1
+    assert editor.col() == 0
+    assert editor.to_bytes() == b"ab\x0acd"
+}
+
+test "backspace joins lines and counts multibyte" {
+    let editor = open("aб\ncd")
+    let _ = editor.click(1, 0, unit)
+    assert editor.backspace()
+    assert editor.line_count() == 1
+    assert editor.line(0) == "aбcd"
+    assert editor.col() == 3
+    assert editor.bytes() == 5
+    assert editor.backspace()
+    assert editor.line(0) == "acd"
+    assert editor.bytes() == 3
+}
+
+test "delete joins next line" {
+    let editor = open("ab\ncd")
+    let _ = editor.click(0, 2, unit)
+    assert editor.delete()
+    assert editor.line(0) == "abcd"
+    assert editor.line_count() == 1
+    assert editor.bytes() == 4
+}
+
+test "arrows walk lines and clamp columns" {
+    let editor = open("abcdef\nаб")
+    let _ = editor.click(0, 5, unit)
+    assert editor.down()
+    assert editor.row() == 1
+    assert editor.col() == 4
+    assert editor.up()
+    assert editor.col() == 2
+}
+
+test "home end and horizontal moves" {
+    let editor = open("aбc")
+    assert editor.end()
+    assert editor.col() == 4
+    assert editor.left()
+    assert editor.col() == 3
+    assert editor.home()
+    assert editor.col() == 0
+    assert editor.right()
+    assert editor.col() == 1
+}
+
+test "click maps x to nearest boundary" {
+    let editor = open("abcd")
+    assert editor.click(0, 2, unit)
+    assert editor.col() == 2
+    assert !editor.click(0, 2, unit)
+    assert editor.click(99, 99, unit)
+    assert editor.col() == 4
+}
+
+test "ensure visible scrolls to cursor" {
+    let editor = open("0\n1\n2\n3\n4\n5")
+    let _ = editor.click(5, 0, unit)
+    assert editor.ensure_visible(3)
+    assert editor.scroll() == 3
+    let _ = editor.click(0, 0, unit)
+    assert editor.ensure_visible(3)
+    assert editor.scroll() == 0
+}
+
+test "save roundtrip matches original bytes" {
+    let source = "Перший рядок\nдругий\n"
+    let editor = open(source)
+    assert editor.to_bytes() == rs.bytes_of(source)
+}
+
+test "insert stops at byte limit" {
+    let editor = open("")
+    let chunk = std.text.repeat("a", EDITOR_MAX_BYTES - 1)
+    let v2 = rs.str_chars(chunk)
+    for ch in v2 {
+        assert editor.insert_char(ch)
+    }
+    assert editor.insert_char('b')
+    assert !editor.insert_char('c')
+    assert editor.bytes() == EDITOR_MAX_BYTES
+}
+
+test "mark saved clears modified flag" {
+    let editor = open("")
+    let _ = editor.insert_char('x')
+    assert editor.modified()
+    editor.mark_saved()
+    assert !editor.modified()
+}
+
+test "paste multiline into empty editor" {
+    let editor = open("")
+    assert editor.insert_text("one\ntwo\nthree")
+    assert editor.line_count() == 3
+    assert editor.line(0) == "one"
+    assert editor.line(2) == "three"
+    assert editor.row() == 2
+    assert editor.col() == 5
+    assert editor.to_bytes() == b"one\x0atwo\x0athree"
+}
+
+test "paste inside line keeps tail" {
+    let editor = open("ac")
+    let _ = editor.click(0, 1, unit)
+    assert editor.insert_text("X\nY")
+    assert editor.line(0) == "aX"
+    assert editor.line(1) == "Yc"
+    assert editor.row() == 1
+    assert editor.col() == 1
+    assert editor.to_bytes() == b"aX\x0aYc"
+}
+
+test "paste normalizes crlf tabs and controls" {
+    let editor = open("")
+    assert editor.insert_text("a\r\n\tb\u{7}c\rd")
+    assert editor.line(0) == "a"
+    assert editor.line(1) == "    bc"
+    assert editor.line(2) == "d"
+}
+
+test "paste keeps cyrillic and trailing newline" {
+    let editor = open("")
+    assert editor.insert_text("тест\n")
+    assert editor.line(0) == "тест"
+    assert editor.line(1) == ""
+    assert editor.row() == 1
+    assert editor.col() == 0
+    assert editor.to_bytes() == rs.bytes_of("тест\n")
+}
+
+test "paste respects byte limit" {
+    let editor = open("")
+    let full = std.text.repeat("a", EDITOR_MAX_BYTES - 2)
+    assert editor.insert_text(full)
+    assert editor.insert_text("bc")
+    assert editor.bytes() == EDITOR_MAX_BYTES
+    assert editor.line(0).len() == EDITOR_MAX_BYTES
+    assert !editor.insert_text("z")
+    assert editor.bytes() == EDITOR_MAX_BYTES
+}
+
+test "paste without newline matches insert char" {
+    let editor = open("ab")
+    let _ = editor.click(0, 1, unit)
+    assert editor.insert_text("XY")
+    assert editor.line(0) == "aXYb"
+    assert editor.col() == 3
+}
+

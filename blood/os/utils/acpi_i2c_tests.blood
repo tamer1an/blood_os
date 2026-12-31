@@ -1,0 +1,86 @@
+namespace os.utils.acpi_i2c
+
+priv fn descriptor(address: u16, speed: u32, ten_bit: bool, source: str) -> Vec<u8> {
+    let data: Vec<u8> = Vec.new()
+    data.push(2)
+    data.push(0)
+    data.push(SERIAL_BUS_I2C)
+    data.push(0)
+    rs.extend(mut data, rs.to_le_bytes_u16(rs.bool_u16(ten_bit)))
+    data.push(1)
+    rs.extend(mut data, rs.to_le_bytes_u16(6))
+    rs.extend(mut data, rs.to_le_bytes_u32(speed))
+    rs.extend(mut data, rs.to_le_bytes_u16(address))
+    data.push_bytes(source)
+    data.push(0)
+    let bytes: Vec<u8> = [SERIAL_BUS_TAG]
+    rs.extend(mut bytes, rs.to_le_bytes_u16(data.len().to_u16()))
+    rs.extend(mut bytes, data)
+    bytes
+}
+
+test "parses seven bit i2c device" {
+    let bytes = descriptor(0x15, 400_000, false, "\\_SB.PCI0.I2C0")
+    let bus = rs.unwrap(parse(bytes, 0))
+    assert bus.address == 0x15
+    assert bus.speed == 400_000
+    assert bus.source == "\\_SB.PCI0.I2C0"
+}
+
+test "masks ten bit address" {
+    let bytes = descriptor(0x02A5, 100_000, true, "I2C1")
+    let bus = rs.unwrap(parse(bytes, 0))
+    assert bus.address == 0x2A5
+}
+
+test "skips vendor data" {
+    let bytes = descriptor(0x2C, 1_000_000, false, "I2C3")
+    let length = std.bytes.load_u16_le(bytes, 1)
+    rs.copy(mut bytes[1..3], rs.to_le_bytes_u16(length + 2))
+    let type_length = 8u16
+    rs.copy(mut bytes[3u64 + 7..3u64 + 9], rs.to_le_bytes_u16(type_length))
+    let tail: Vec<u8> = [0xAAu8, 0xBB]
+    rs.extend(mut tail, b"I2C3\x00")
+    rs.splice_in(mut bytes, 18, move tail)
+    let bus = rs.unwrap(parse(bytes, 0))
+    assert bus.address == 0x2C
+    assert bus.source == "I2C3"
+}
+
+test "accepts nonzero source index" {
+    let bytes = descriptor(0x2C, 400_000, false, "I2C3")
+    bytes[4] = 1
+    let bus = rs.unwrap(parse(bytes, 0))
+    assert bus.address == 0x2C
+    assert bus.source == ""
+}
+
+test "tolerates invalid source text" {
+    let bytes = descriptor(0x2C, 400_000, false, "I2C3")
+    let start = bytes.len() - 5
+    bytes[start] = 0xFF
+    let bus = rs.unwrap(parse(bytes, 0))
+    assert bus.address == 0x2C
+    assert bus.source == ""
+}
+
+test "rejects other serial bus types" {
+    let bytes = descriptor(0x48, 400_000, false, "SPI1")
+    bytes[3u64 + 2] = 0x02
+    assert parse(bytes, 0).is_none()
+}
+
+test "rejects truncated descriptor" {
+    let bytes = descriptor(0x15, 400_000, false, "I2C0")
+    for length in 0..bytes.len() {
+        let _ = parse(bytes[..length], 0)
+    }
+    assert parse(bytes, bytes.len()).is_none()
+}
+
+test "rejects short type data" {
+    let bytes = descriptor(0x15, 400_000, false, "I2C0")
+    rs.copy(mut bytes[3u64 + 7..3u64 + 9], rs.to_le_bytes_u16(4))
+    assert parse(bytes, 0).is_none()
+}
+

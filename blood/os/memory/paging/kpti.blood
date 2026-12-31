@@ -1,0 +1,51 @@
+/// This CPU's own page: which page tables and stacks the entry code in `blood/rt/entry.S` uses.
+namespace os.memory.paging.kpti
+
+pub fn initialize_current(index: u64, kernel_cr3: u64) needs { hw.Hw } {
+    hw.Hw.percpu_set(os.memory.paging.layout.CPU, index)
+    hw.Hw.percpu_set(os.memory.paging.layout.KERNEL_CR3, kernel_cr3)
+    hw.Hw.percpu_set(os.memory.paging.layout.USER_CR3, 0)
+    hw.Hw.percpu_set(os.memory.paging.layout.SYSCALL_STACK_TOP, 0)
+    hw.Hw.percpu_set(os.memory.paging.layout.USER_RSP, 0)
+    hw.Hw.percpu_set(os.memory.paging.layout.IRET_STACK_TOP, 0)
+    hw.Hw.percpu_set(os.memory.paging.layout.FPU_PTR, 0)
+    hw.Hw.percpu_set(os.memory.paging.layout.FPU_MASK, os.fpu.mask().to_u64())
+    hw.Hw.percpu_set(os.memory.paging.layout.IRQ_DEPTH, 0)
+}
+
+pub fn set_fpu_mask(mask: u32) needs { hw.Hw } {
+    hw.Hw.percpu_set(os.memory.paging.layout.FPU_MASK, mask.to_u64())
+}
+
+pub fn set_user_root(cr3: u64) needs { hw.Hw } {
+    hw.Hw.percpu_set(os.memory.paging.layout.USER_CR3, cr3)
+}
+
+pub fn set_syscall_stack_top(top: u64) needs { hw.Hw } {
+    hw.Hw.percpu_set(os.memory.paging.layout.SYSCALL_STACK_TOP, top)
+}
+
+pub fn set_iret_stack_top(top: u64) needs { hw.Hw } {
+    hw.Hw.percpu_set(os.memory.paging.layout.IRET_STACK_TOP, top)
+}
+
+/// Whether programs run on their own page tables.
+pub fn active() -> bool needs { hw.Hw } {
+    user_cr3() != 0
+}
+
+pub fn user_cr3() -> u64 needs { hw.Hw } {
+    hw.Hw.percpu_get(os.memory.paging.layout.USER_CR3)
+}
+
+pub fn kernel_cr3() -> u64 needs { hw.Hw } {
+    hw.Hw.percpu_get(os.memory.paging.layout.KERNEL_CR3)
+}
+
+pub fn fpu_ptr() -> u64 needs { hw.Hw } {
+    hw.Hw.percpu_get(os.memory.paging.layout.FPU_PTR)
+}
+
+pub fn set_fpu_ptr(ptr: u64) needs { hw.Hw } {
+    hw.Hw.percpu_set(os.memory.paging.layout.FPU_PTR, ptr)
+}

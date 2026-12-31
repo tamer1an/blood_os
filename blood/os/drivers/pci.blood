@@ -1,0 +1,702 @@
+namespace os.drivers.pci
+
+priv const CONFIG_ADDRESS: u16 = 0xCF8
+
+priv const CONFIG_DATA: u16 = 0xCFC
+
+priv const CLASS_MASS_STORAGE: u8 = 0x01
+
+priv const SUBCLASS_SATA: u8 = 0x06
+
+priv const PROG_IF_AHCI: u8 = 0x01
+
+priv const SUBCLASS_NVM: u8 = 0x08
+
+priv const PROG_IF_NVME: u8 = 0x02
+
+priv const CMD_REGISTER: u8 = 0x04
+
+priv const CMD_MEMORY_SPACE: u16 = 0x0002
+
+priv const CMD_IO_SPACE: u16 = 0x0001
+
+priv const CMD_BUS_MASTER: u16 = 0x0004
+
+priv const CMD_INTX_DISABLE: u16 = 0x0400
+
+priv const CAP_POINTER: u8 = 0x34
+
+priv const CAP_MSI: u8 = 0x05
+
+priv const CAP_MSIX: u8 = 0x11
+
+priv const MSI_ENABLE: u16 = 1
+
+priv const MSIX_ENABLE: u16 = 1u16 << 15
+
+priv const MSI_ADDRESS_BASE: u32 = 0xFEE0_0000
+
+priv const CLASS_BRIDGE: u8 = 0x06
+
+priv const SUBCLASS_PCI_BRIDGE: u8 = 0x04
+
+priv const BRIDGE_SECONDARY_BUS: u8 = 0x19
+
+priv const MAX_BUSES: u64 = 16
+
+priv const CLASS_USB: u8 = 0x0C
+
+priv const SUBCLASS_USB: u8 = 0x03
+
+priv const PROG_IF_UHCI: u8 = 0x00
+
+priv const PROG_IF_OHCI: u8 = 0x10
+
+priv const PROG_IF_EHCI: u8 = 0x20
+
+priv const PROG_IF_XHCI: u8 = 0x30
+
+priv const CLASS_SIGNAL_PROCESSING: u8 = 0x11
+
+priv const CLASS_SERIAL_BUS: u8 = 0x0C
+
+priv const SUBCLASS_OTHER: u8 = 0x80
+
+priv const CAP_POWER_MANAGEMENT: u8 = 0x01
+
+priv const PM_CONTROL_STATUS: u8 = 4
+
+priv const PM_STATE_MASK: u16 = 0x0003
+
+priv const VENDOR_INTEL: u16 = 0x8086
+
+priv const DESIGNWARE_CON_REG: u32 = 0x00
+
+priv const DESIGNWARE_CON_VALID_BITS: u32 = 0x7FF
+
+priv fn address(bus: u8, device: u8, function: u8, offset: u8) -> u32 {
+    0x8000_0000 | bus.to_u32() << 16 | device.to_u32() << 11 | function.to_u32() << 8 | (offset & 0xFC).to_u32()
+}
+
+pub fn read_config_u32(bus: u8, device: u8, function: u8, offset: u8) -> u32 needs { hw.Hw } {
+    {
+        hw.Hw.outl(CONFIG_ADDRESS, address(bus, device, function, offset))
+        hw.Hw.inl(CONFIG_DATA)
+    }
+}
+
+pub fn write_config_u32(bus: u8, device: u8, function: u8, offset: u8, value: u32) needs { hw.Hw } {
+    {
+        hw.Hw.outl(CONFIG_ADDRESS, address(bus, device, function, offset))
+        hw.Hw.outl(CONFIG_DATA, value)
+    }
+}
+
+priv fn read_config_u16(bus: u8, device: u8, function: u8, offset: u8) -> u16 needs { hw.Hw } {
+    let word = read_config_u32(bus, device, function, offset)
+    (word >> (offset & 2).to_u32() * 8 & 0xFFFF).to_u16()
+}
+
+priv fn write_config_u16(bus: u8, device: u8, function: u8, offset: u8, value: u16) needs { hw.Hw } {
+    let aligned = offset & 0xFC
+    let word = read_config_u32(bus, device, function, aligned)
+    let shift = (offset & 2).to_u32() * 8
+    let updated = word & ~(0xFFFFu32 << shift) | value.to_u32() << shift
+    write_config_u32(bus, device, function, aligned, updated)
+}
+
+priv fn read_config_u8(bus: u8, device: u8, function: u8, offset: u8) -> u8 needs { hw.Hw } {
+    let word = read_config_u32(bus, device, function, offset)
+    (word >> (offset & 3).to_u32() * 8 & 0xFF).to_u8()
+}
+
+priv fn find_capability(bus: u8, device: u8, function: u8, cap_id: u8) -> Option<u8> needs { hw.Hw } {
+    let visited: u64 = 0u64
+    let raw = read_config_u8(bus, device, function, CAP_POINTER)
+    loop {
+        let offset = os.drivers.pci_caps.next_offset(raw, mut visited)?
+        let header = read_config_u16(bus, device, function, offset)
+        if header.to_u8() == cap_id {
+            return .Some(offset)
+        }
+        raw = (header >> 8).to_u8()
+    }
+}
+
+priv fn msi_address() -> u32 needs { hw.Hw } {
+    MSI_ADDRESS_BASE | os.interrupts.apic.lapic_id().to_u32() << 12
+}
+
+pub fn AhciController.enable_msi(this: AhciController, vector: u8) -> bool needs { hw.Hw } {
+    let .Some(offset) = find_capability(this.bus, this.device, this.function, CAP_MSI) else {
+        return false
+    }
+    let .Some(control_offset) = (try offset.checked_add(2)).ok() else {
+        return false
+    }
+    let .Some(address_offset) = (try offset.checked_add(4)).ok() else {
+        return false
+    }
+    let control = read_config_u16(this.bus, this.device, this.function, control_offset)
+    if control & 0x8000 != 0 {
+        return false
+    }
+    write_config_u32(this.bus, this.device, this.function, address_offset, msi_address())
+    let data_offset: u8 = if control & 1u16 << 7 != 0 {
+        let .Some(high_offset) = (try address_offset.checked_add(4)).ok() else {
+            return false
+        }
+        write_config_u32(this.bus, this.device, this.function, high_offset, 0)
+        let .Some(data_offset) = (try high_offset.checked_add(4)).ok() else {
+            return false
+        }
+        data_offset
+    } else {
+        let .Some(data_offset) = (try address_offset.checked_add(4)).ok() else {
+            return false
+        }
+        data_offset
+    }
+    write_config_u16(this.bus, this.device, this.function, data_offset, vector.to_u16())
+    write_config_u16(this.bus, this.device, this.function, control_offset, control | MSI_ENABLE)
+    let command = read_config_u16(this.bus, this.device, this.function, CMD_REGISTER)
+    write_config_u16(this.bus, this.device, this.function, CMD_REGISTER, command | CMD_INTX_DISABLE)
+    true
+}
+
+
+pub fn NvmeController.enable_msix(this: NvmeController, vector: u8) -> bool needs { hw.Hw } {
+    let .Some(offset) = find_capability(this.bus, this.device, this.function, CAP_MSIX) else {
+        return false
+    }
+    let .Some(control_offset) = (try offset.checked_add(2)).ok() else {
+        return false
+    }
+    let .Some(table_offset) = (try offset.checked_add(4)).ok() else {
+        return false
+    }
+    let control = read_config_u16(this.bus, this.device, this.function, control_offset)
+    if control & MSIX_ENABLE != 0 {
+        return false
+    }
+    let table = read_config_u32(this.bus, this.device, this.function, table_offset)
+    if table & 0x7 != 0 {
+        return false
+    }
+    let table_base = this.bar0 + (table & 0xFFFF_FFF8).to_u64()
+    {
+        hw.Hw.w32(table_base, msi_address())
+        hw.Hw.w32(table_base + 1 * 4, 0)
+        hw.Hw.w32(table_base + 2 * 4, vector.to_u32())
+        hw.Hw.w32(table_base + 3 * 4, 0)
+    }
+    write_config_u16(this.bus, this.device, this.function, control_offset, control | MSIX_ENABLE)
+    let command = read_config_u16(this.bus, this.device, this.function, CMD_REGISTER)
+    write_config_u16(this.bus, this.device, this.function, CMD_REGISTER, command | CMD_INTX_DISABLE)
+    true
+}
+
+
+pub struct AhciController {
+    pub bus: u8
+    pub device: u8
+    pub function: u8
+    pub abar: u64
+}
+
+pub struct NvmeController {
+    pub bus: u8
+    pub device: u8
+    pub function: u8
+    pub bar0: u64
+}
+
+priv fn class_triple(bus: u8, device: u8, function: u8) -> Option<(u8, u8, u8)> needs { hw.Hw } {
+    let vendor = read_config_u16(bus, device, function, 0)
+    if vendor == 0xFFFF {
+        return .None
+    }
+    let revision = read_config_u32(bus, device, function, 0x08)
+    .Some(((revision >> 24).to_u8(), (revision >> 16).to_u8(), (revision >> 8).to_u8()))
+}
+
+priv fn ensure_command_bits(bus: u8, device: u8, function: u8, bits: u16) needs { hw.Hw } {
+    let command = read_config_u16(bus, device, function, CMD_REGISTER)
+    let wanted = command | bits
+    if wanted == command {
+        return
+    }
+    write_config_u16(bus, device, function, CMD_REGISTER, wanted)
+    os.utils.bootlog.log("PCI: ${bus}:${rs.hex_upper((device).to_u64(), 2)}.${function} command 0x${rs.hex((command).to_u64(), 4)} -> 0x${rs.hex((wanted).to_u64(), 4)}\n")
+}
+
+priv fn ensure_memory_decode(bus: u8, device: u8, function: u8) needs { hw.Hw } {
+    ensure_command_bits(bus, device, function, CMD_MEMORY_SPACE | CMD_BUS_MASTER)
+}
+
+priv fn ensure_io_decode(bus: u8, device: u8, function: u8) needs { hw.Hw } {
+    ensure_command_bits(bus, device, function, CMD_IO_SPACE | CMD_BUS_MASTER)
+}
+
+priv fn log_mass_storage_miss(bus: u8, device: u8, function: u8, subclass: u8, prog_if: u8) needs { hw.Hw } {
+    os.utils.bootlog.log("PCI: mass-storage ${bus}:${rs.hex_upper((device).to_u64(), 2)}.${function} NOT matched: subclass 0x${rs.hex((subclass).to_u64(), 2)}, prog_if 0x${rs.hex((prog_if).to_u64(), 2)}\n")
+}
+
+priv fn probe_ahci(bus: u8, device: u8, function: u8) -> Option<AhciController> needs { hw.Hw } {
+    let (class, subclass, prog_if) = class_triple(bus, device, function)?
+    if class != CLASS_MASS_STORAGE {
+        return .None
+    }
+    if subclass != SUBCLASS_SATA || prog_if != PROG_IF_AHCI {
+        if subclass != SUBCLASS_NVM {
+            log_mass_storage_miss(bus, device, function, subclass, prog_if)
+        }
+        return .None
+    }
+    let bar = read_bar(bus, device, function, 0x24)
+    let abar: u64 = if bar.is_io {
+        0
+    } else {
+        bar.address
+    }
+    let appeared: bool = false
+    if abar == 0 {
+        ensure_memory_decode(bus, device, function)
+        let recheck = read_bar(bus, device, function, 0x24)
+        abar = if recheck.is_io {
+            0
+        } else {
+            recheck.address
+        }
+        appeared = abar != 0
+    }
+    if abar == 0 {
+        os.utils.bootlog.log("PCI: AHCI ${bus}:${rs.hex_upper((device).to_u64(), 2)}.${function} has no ABAR\n")
+        return .None
+    }
+    if !ensure_mmio(abar) {
+        os.utils.bootlog.log("PCI: AHCI ${bus}:${rs.hex_upper((device).to_u64(), 2)}.${function} ABAR 0x${rs.hex(abar, 0)} cannot be mapped\n")
+        return .None
+    }
+    ensure_memory_decode(bus, device, function)
+    if appeared {
+        os.utils.bootlog.log("PCI: AHCI ${bus}:${rs.hex_upper((device).to_u64(), 2)}.${function} ABAR appeared after enabling memory decode (0x${rs.hex(abar, 0)})\n")
+    } else {
+        os.utils.bootlog.log("PCI: AHCI controller ${bus}:${rs.hex_upper((device).to_u64(), 2)}.${function}, ABAR 0x${rs.hex(abar, 0)}\n")
+    }
+    .Some(AhciController { bus, device, function, abar })
+}
+
+@derive(Copy)
+pub struct Bar {
+    pub address: u64
+    pub is_io: bool
+}
+
+pub fn Bar.ensure_mapped(this: Bar) -> Option<u64> needs { hw.Hw } {
+    if this.is_io || ensure_mmio(this.address) {
+        .Some(this.address)
+    } else {
+        .None
+    }
+}
+
+pub fn Bar.ensure_memory_mapped(this: Bar) -> Option<u64> needs { hw.Hw } {
+    if this.is_io {
+        .None
+    } else {
+        this.ensure_mapped()
+    }
+}
+
+
+priv fn read_bar(bus: u8, device: u8, function: u8, offset: u8) -> Bar needs { hw.Hw } {
+    let low = read_config_u32(bus, device, function, offset)
+    let address = (low & 0xFFFF_FFF0).to_u64()
+    let is_io = low & 1 != 0
+    if !is_io && low & 0x6 == 0x4 {
+        let high = read_config_u32(bus, device, function, offset + 4)
+        address |= high.to_u64() << 32
+    }
+    Bar { address, is_io }
+}
+
+priv fn ensure_mmio(base: u64) -> bool needs { hw.Hw } {
+    base != 0 && os.memory.paging.ensure_device_range(base, os.memory.paging.layout.MMIO_ENSURE_BYTES)
+}
+
+priv fn probe_nvme(bus: u8, device: u8, function: u8) -> Option<NvmeController> needs { hw.Hw } {
+    let (class, subclass, prog_if) = class_triple(bus, device, function)?
+    if class != CLASS_MASS_STORAGE {
+        return .None
+    }
+    if subclass != SUBCLASS_NVM || prog_if != PROG_IF_NVME {
+        if subclass == SUBCLASS_NVM {
+            log_mass_storage_miss(bus, device, function, subclass, prog_if)
+        }
+        return .None
+    }
+    let bar0 = read_bar(bus, device, function, 0x10)
+    if bar0.address == 0 {
+        ensure_memory_decode(bus, device, function)
+        let recheck = read_bar(bus, device, function, 0x10)
+        if recheck.address == 0 {
+            os.utils.bootlog.log("PCI: NVMe ${bus}:${rs.hex_upper((device).to_u64(), 2)}.${function} has no BAR\n")
+            return .None
+        }
+        let .Some(bar0) = recheck.ensure_memory_mapped() else {
+            os.utils.bootlog.log("PCI: NVMe ${bus}:${rs.hex_upper((device).to_u64(), 2)}.${function} BAR cannot be mapped\n")
+            return .None
+        }
+        os.utils.bootlog.log("PCI: NVMe ${bus}:${rs.hex_upper((device).to_u64(), 2)}.${function} BAR appeared after enabling memory decode (0x${rs.hex(bar0, 0)})\n")
+        return .Some(NvmeController { bus, device, function, bar0 })
+    }
+    ensure_memory_decode(bus, device, function)
+    let .Some(bar0) = bar0.ensure_memory_mapped() else {
+        os.utils.bootlog.log("PCI: NVMe ${bus}:${rs.hex_upper((device).to_u64(), 2)}.${function} BAR cannot be mapped\n")
+        return .None
+    }
+    os.utils.bootlog.log("PCI: NVMe controller ${bus}:${rs.hex_upper((device).to_u64(), 2)}.${function}, BAR 0x${rs.hex(bar0, 0)}\n")
+    .Some(NvmeController { bus, device, function, bar0 })
+}
+
+pub struct UsbController {
+    pub bus: u8
+    pub device: u8
+    pub function: u8
+    pub kind: UsbKind
+    pub base: u64
+}
+
+@derive(Copy, Eq)
+pub enum UsbKind {
+    Uhci
+    Ohci
+    Ehci
+    Xhci
+}
+
+pub fn UsbKind.name(this: UsbKind) -> str {
+    match this {
+        UsbKind.Uhci => "UHCI"
+        UsbKind.Ohci => "OHCI"
+        UsbKind.Ehci => "EHCI"
+        UsbKind.Xhci => "xHCI"
+    }
+}
+
+
+priv fn probe_usb(bus: u8, device: u8, function: u8) -> Option<UsbController> needs { hw.Hw } {
+    let (class, subclass, prog_if) = class_triple(bus, device, function)?
+    if class != CLASS_USB || subclass != SUBCLASS_USB {
+        return .None
+    }
+    let kind: UsbKind = match prog_if {
+        PROG_IF_UHCI => UsbKind.Uhci
+        PROG_IF_OHCI => UsbKind.Ohci
+        PROG_IF_EHCI => UsbKind.Ehci
+        PROG_IF_XHCI => UsbKind.Xhci
+        _ => {
+            os.utils.bootlog.log("USB: ${bus}:${rs.hex_upper((device).to_u64(), 2)}.${function} unknown prog_if 0x${rs.hex((prog_if).to_u64(), 2)}\n")
+            return .None
+        }
+    }
+    let bar_offset: u8 = if kind == UsbKind.Uhci {
+        0x20
+    } else {
+        0x10
+    }
+    let bar = read_bar(bus, device, function, bar_offset)
+    if bar.address == 0 {
+        ensure_memory_decode(bus, device, function)
+        let recheck = read_bar(bus, device, function, bar_offset)
+        if recheck.address == 0 {
+            os.utils.bootlog.log("USB: ${kind.name()} ${bus}:${rs.hex_upper((device).to_u64(), 2)}.${function} has no BAR\n")
+            return .None
+        }
+        let mapped: Option<u64> = if kind == UsbKind.Uhci {
+            recheck.ensure_mapped()
+        } else {
+            recheck.ensure_memory_mapped()
+        }
+        let .Some(base) = mapped else {
+            os.utils.bootlog.log("USB: ${kind.name()} ${bus}:${rs.hex_upper((device).to_u64(), 2)}.${function} BAR cannot be mapped\n")
+            return .None
+        }
+        os.utils.bootlog.log("USB: ${kind.name()} ${bus}:${rs.hex_upper((device).to_u64(), 2)}.${function} BAR appeared after enabling memory decode (0x${rs.hex(base, 0)})\n")
+        return .Some(UsbController { bus, device, function, kind, base })
+    }
+    ensure_memory_decode(bus, device, function)
+    if kind == UsbKind.Uhci {
+        ensure_io_decode(bus, device, function)
+    }
+    let mapped: Option<u64> = if kind == UsbKind.Uhci {
+        bar.ensure_mapped()
+    } else {
+        bar.ensure_memory_mapped()
+    }
+    let .Some(base) = mapped else {
+        os.utils.bootlog.log("USB: ${kind.name()} ${bus}:${rs.hex_upper((device).to_u64(), 2)}.${function} BAR cannot be mapped\n")
+        return .None
+    }
+    let command = read_config_u16(bus, device, function, CMD_REGISTER)
+    os.utils.bootlog.log("PCI: USB ${kind.name()} ${bus}:${rs.hex_upper((device).to_u64(), 2)}.${function} command 0x${rs.hex((command).to_u64(), 4)}\n")
+    .Some(UsbController { bus, device, function, kind, base })
+}
+
+pub fn find_usb_controllers() -> Vec<UsbController> needs { hw.Hw } {
+    let controllers: Vec<UsbController> = Vec.new()
+    for_each_function({ bus, device, function =>
+        if probe_usb(bus, device, function) is .Some(controller) {
+            controllers.push(move controller)
+        }
+    })
+    for controller in controllers {
+        os.utils.bootlog.log("USB: ${controller.kind.name()} controller ${controller.bus}:${rs.hex_upper((controller.device).to_u64(), 2)}.${controller.function}, base 0x${rs.hex(controller.base, 0)}\n")
+    }
+    controllers
+}
+
+priv fn for_each_function(probe: (u8, u8, u8) -> ()) needs { hw.Hw } {
+    let buses: Vec<u8> = Vec.new()
+    let visited: Vec<u8> = Vec.new()
+    buses.push(0)
+    visited.push(0)
+    let index: u64 = 0
+    while index < buses.len() {
+        let bus = buses[index]
+        index += 1
+        scan_bus(bus, mut buses, mut visited, probe)
+    }
+}
+
+priv fn scan_bus(bus: u8, mut buses: Vec<u8>, mut visited: Vec<u8>, probe: (u8, u8, u8) -> ()) needs { hw.Hw } {
+    for device in 0..32u8 {
+        for function in 0..8u8 {
+            if class_triple(bus, device, function) is .Some((class, subclass, _)) {
+                if class == CLASS_BRIDGE && subclass == SUBCLASS_PCI_BRIDGE {
+                    let secondary = read_config_u8(bus, device, function, BRIDGE_SECONDARY_BUS)
+                    if secondary != 0 && secondary != 0xFF && !rs.has(visited, secondary) && buses.len() < MAX_BUSES {
+                        os.utils.bootlog.log("PCI: bridge ${bus}:${rs.hex_upper((device).to_u64(), 2)}.${function} -> bus ${secondary}\n")
+                        visited.push(secondary)
+                        buses.push(secondary)
+                    }
+                }
+            }
+            probe(bus, device, function)
+        }
+    }
+}
+
+pub fn find_ahci_controllers() -> Vec<AhciController> needs { hw.Hw } {
+    let controllers: Vec<AhciController> = Vec.new()
+    for_each_function({ bus, device, function =>
+        if probe_ahci(bus, device, function) is .Some(controller) {
+            controllers.push(move controller)
+        }
+    })
+    controllers
+}
+
+pub fn find_nvme_controllers() -> Vec<NvmeController> needs { hw.Hw } {
+    let controllers: Vec<NvmeController> = Vec.new()
+    for_each_function({ bus, device, function =>
+        if probe_nvme(bus, device, function) is .Some(controller) {
+            controllers.push(move controller)
+        }
+    })
+    controllers
+}
+
+pub struct I2cController {
+    pub bus: u8
+    pub device: u8
+    pub function: u8
+    pub bar: u64
+    pub addresses: Vec<u8>
+}
+
+priv fn ensure_d0(bus: u8, device: u8, function: u8) needs { hw.Hw } {
+    let .Some(offset) = find_capability(bus, device, function, CAP_POWER_MANAGEMENT) else {
+        return
+    }
+    let .Some(control_offset) = (try offset.checked_add(PM_CONTROL_STATUS)).ok() else {
+        return
+    }
+    let control = read_config_u16(bus, device, function, control_offset)
+    if control & PM_STATE_MASK == 0 {
+        return
+    }
+    write_config_u16(bus, device, function, control_offset, control & ~PM_STATE_MASK)
+    os.utils.bootlog.log("PCI: I2C ${bus}:${rs.hex_upper((device).to_u64(), 2)}.${function} power state 0x${rs.hex((control & PM_STATE_MASK).to_u64(), 4)} -> D0\n")
+    for _ in 0..1_000 {
+        let current = read_config_u16(bus, device, function, control_offset)
+        if current & PM_STATE_MASK == 0 {
+            return
+        }
+        hw.Hw.pause()
+    }
+}
+
+priv fn read_mmio_u32(address: u64) -> u32 needs { hw.Hw } {
+    hw.Hw.r32(address)
+}
+
+priv fn probe_i2c(
+    bus: u8,
+    device: u8,
+    function: u8,
+    source: Option<view os.utils.acpi.I2cSource>,
+    move addresses: Vec<u8>,
+    progress: () -> (),
+) -> Option<I2cController> needs { hw.Hw } {
+    let (class, subclass, programming) = class_triple(bus, device, function)?
+    let candidate = subclass == SUBCLASS_OTHER && (class == CLASS_SIGNAL_PROCESSING || class == CLASS_SERIAL_BUS)
+    if !candidate {
+        if class == CLASS_SERIAL_BUS && subclass != SUBCLASS_USB {
+            os.utils.bootlog.log("I2C: ${bus}:${rs.hex_upper((device).to_u64(), 2)}.${function} serial bus 0x${rs.hex((class).to_u64(), 2)}/0x${rs.hex((subclass).to_u64(), 2)} prog 0x${rs.hex((programming).to_u64(), 2)} skipped\n")
+        }
+        return .None
+    }
+    if read_config_u32(bus, device, function, 0x10) & 0x1 != 0 {
+        os.utils.bootlog.log("I2C: ${bus}:${rs.hex_upper((device).to_u64(), 2)}.${function} uses port I/O, skipped\n")
+        return .None
+    }
+    os.utils.bootlog.log("I2C: ${bus}:${rs.hex_upper((device).to_u64(), 2)}.${function} candidate, reading BAR\n")
+    progress()
+    let bar = read_bar(bus, device, function, 0x10)
+    progress()
+    if bar.address == 0 {
+        ensure_memory_decode(bus, device, function)
+        bar = read_bar(bus, device, function, 0x10)
+        if bar.address == 0 {
+            os.utils.bootlog.log("I2C: ${bus}:${rs.hex_upper((device).to_u64(), 2)}.${function} has no memory BAR\n")
+            return .None
+        }
+    }
+    let .Some(bar) = bar.ensure_memory_mapped() else {
+        os.utils.bootlog.log("I2C: ${bus}:${rs.hex_upper((device).to_u64(), 2)}.${function} BAR cannot be mapped\n")
+        return .None
+    }
+    progress()
+    ensure_memory_decode(bus, device, function)
+    ensure_d0(bus, device, function)
+    progress()
+    os.utils.bootlog.log("I2C: ${bus}:${rs.hex_upper((device).to_u64(), 2)}.${function} BAR 0x${rs.hex(bar, 0)}, memory decode and power ready\n")
+    progress()
+    let vendor = read_config_u16(bus, device, function, 0)
+    let component = read_mmio_u32(bar + os.drivers.i2c.DESIGNWARE_COMPONENT_REG.to_u64())
+    if source is .Some(source) {
+        let caps = os.drivers.i2c.lpss.caps(bar)
+        let t1: str = if source.controller is .Some(name) { name.clone() } else { "none" }
+        os.utils.bootlog.log("I2C: ${bus}:${rs.hex_upper((device).to_u64(), 2)}.${function} ACPI device \"${source.device}\", controller \"${t1}\", vendor 0x${rs.hex((vendor).to_u64(), 4)}, LPSS caps 0x${rs.hex((caps.raw).to_u64(), 8)} type ${caps.device_type()}, component 0x${rs.hex((component).to_u64(), 8)}\n")
+        progress()
+        if component != os.drivers.i2c.DESIGNWARE_COMPONENT {
+            if vendor != VENDOR_INTEL || !caps.is_i2c() {
+                os.utils.bootlog.log("I2C: ${bus}:${rs.hex_upper((device).to_u64(), 2)}.${function} not DesignWare, LPSS reset skipped (vendor 0x${rs.hex((vendor).to_u64(), 4)}, type ${caps.device_type()})\n")
+            } else {
+                component = os.drivers.i2c.lpss.bring_up(bar)
+                os.utils.bootlog.log("I2C: ${bus}:${rs.hex_upper((device).to_u64(), 2)}.${function} component 0x${rs.hex((component).to_u64(), 8)} after LPSS reset\n")
+                progress()
+            }
+        }
+    } else {
+        os.utils.bootlog.log("I2C: ${bus}:${rs.hex_upper((device).to_u64(), 2)}.${function} component 0x${rs.hex((component).to_u64(), 8)}\n")
+        progress()
+    }
+    if component != os.drivers.i2c.DESIGNWARE_COMPONENT {
+        os.utils.bootlog.log("I2C: ${bus}:${rs.hex_upper((device).to_u64(), 2)}.${function} BAR 0x${rs.hex(bar, 0)} component 0x${rs.hex((component).to_u64(), 8)} is not DesignWare\n")
+        return .None
+    }
+    let control = read_mmio_u32(bar + DESIGNWARE_CON_REG.to_u64())
+    os.utils.bootlog.log("I2C: ${bus}:${rs.hex_upper((device).to_u64(), 2)}.${function} control 0x${rs.hex((control).to_u64(), 8)}\n")
+    progress()
+    if control & ~DESIGNWARE_CON_VALID_BITS != 0 {
+        os.utils.bootlog.log("I2C: ${bus}:${rs.hex_upper((device).to_u64(), 2)}.${function} BAR 0x${rs.hex(bar, 0)} looks like another DesignWare block (con 0x${rs.hex((control).to_u64(), 8)})\n")
+        return .None
+    }
+    if source is .Some(source) {
+        let inside = rs.any(source.memory, { p2 =>
+            let (base, size) = p2
+            bar >= base && bar < base.saturating_add(size)
+        })
+        if !source.memory.is_empty() && !inside {
+            let t3: str = if source.controller is .Some(name) { name.clone() } else { "none" }
+            os.utils.bootlog.log("I2C: ${bus}:${rs.hex_upper((device).to_u64(), 2)}.${function} BAR 0x${rs.hex(bar, 0)} outside ACPI _CRS memory range(s) of controller \"${t3}\"\n")
+        }
+    }
+    let t4: str = "none"
+    if source is .Some(s) && s.controller is .Some(name) {
+        t4 = name.clone()
+    }
+    os.utils.bootlog.log("I2C: controller ${bus}:${rs.hex_upper((device).to_u64(), 2)}.${function}, BAR 0x${rs.hex(bar, 0)}, ACPI controller \"${t4}\", address candidate(s) ${addresses.len()} [${address_list(addresses)}]\n")
+    .Some(I2cController { bus, device, function, bar, addresses })
+}
+
+priv fn scan_i2c_controllers(progress: () -> ()) -> Vec<I2cController> needs { hw.Hw } {
+    let controllers: Vec<I2cController> = Vec.new()
+    for_each_function({ bus, device, function =>
+        if probe_i2c(bus, device, function, .None, Vec.new(), progress) is .Some(controller) {
+            controllers.push(move controller)
+        }
+    })
+    controllers
+}
+
+pub fn find_i2c_controllers(sources: [os.utils.acpi.I2cSource], progress: () -> ()) -> Vec<I2cController> needs { hw.Hw } {
+    if sources.is_empty() {
+        return scan_i2c_controllers(progress)
+    }
+    let controllers: Vec<I2cController> = Vec.new()
+    let matched: Vec<bool> = Vec.new()
+    rs.resize(mut matched, sources.len(), false)
+    for_each_function({ bus, device, function =>
+        let indices: Vec<u64> = Vec.new()
+        for index in 0..sources.len() {
+            let source = sources[index]
+            if source.location() == .Some((device, function)) {
+                indices.push(index)
+            }
+        }
+        if indices.is_empty() {
+            return
+        }
+        let addresses: Vec<u8> = Vec.new()
+        for index in indices {
+            for address in sources[index].addresses {
+                if !rs.has(addresses, address) {
+                    addresses.push(address)
+                }
+            }
+        }
+        let source: view os.utils.acpi.I2cSource = sources[indices[0]]
+        if probe_i2c(bus, device, function, .Some(source), move addresses, progress) is .Some(controller) {
+            for index in indices {
+                matched[index] = true
+            }
+            controllers.push(move controller)
+        }
+    })
+    let unmatched = [x2 for x2 in matched if !(x2)].len()
+    if unmatched > 0 {
+        os.utils.bootlog.log("I2C: ${unmatched} ACPI source(s) without matching PCI function\n")
+    }
+    if controllers.is_empty() {
+        os.utils.bootlog.log("I2C: ACPI mapping produced no controller, scanning all serial bus functions\n")
+        return scan_i2c_controllers(progress)
+    }
+    controllers
+}
+
+priv fn address_list(addresses: [u8]) -> str {
+    let text: str = rs.empty_str()
+    for index in 0..addresses.len() {
+        let address = addresses[index]
+        if index > 0 {
+            text.push(", ")
+        }
+        text.push("0x${rs.hex((address).to_u64(), 2)}")
+    }
+    text
+}
+

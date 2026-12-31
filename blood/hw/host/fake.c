@@ -1,6 +1,7 @@
 /* Stand-in for blood/rt when tests run on a normal machine: slots and memory are real, ports and
  * privileged instructions do nothing. */
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <x86intrin.h>
 
@@ -33,6 +34,10 @@ void hw_mem_get(uint64_t from, uint8_t *to, size_t n) { if (n) memcpy(to, (void 
 void hw_mem_put(uint64_t to, const uint8_t *from, size_t n) { if (n) memcpy((void *)to, from, n); }
 void hw_mem_copy(uint64_t to, uint64_t from, uint64_t n) { if (n) memmove((void *)to, (void *)from, n); }
 void hw_mem_fill(uint64_t to, uint8_t v, uint64_t n) { if (n) memset((void *)to, v, n); }
+
+void hw_fill32(uint64_t to, uint32_t v, uint64_t n) { for (uint64_t i = 0; i < n; i++) ((uint32_t *)to)[i] = v; }
+uint64_t hw_efi_call(uint64_t f, const uint64_t *a, size_t n) { (void)f; (void)a; (void)n; return 1ull << 63 | 3; }
+void hw_trap(void) {}
 
 void hw_outw(uint16_t p, uint16_t v) { (void)p; (void)v; }
 void hw_outl(uint16_t p, uint32_t v) { (void)p; (void)v; }
@@ -70,3 +75,24 @@ uint64_t hw_read_cr4(void) { return 0; }
 void hw_write_cr4(uint64_t v) { (void)v; }
 void hw_invlpg(uint64_t a) { (void)a; }
 void hw_clflush(uint64_t a) { (void)a; }
+
+uint64_t hw_dma_alloc(uint64_t n, uint64_t align) {
+    void *p = aligned_alloc(align, (n + align - 1) & ~(align - 1));
+    if (p) memset(p, 0, n);
+    return (uint64_t)p;
+}
+void hw_dma_free(uint64_t a) { free((void *)a); }
+
+void hw_load_gdt(uint64_t b, uint16_t l) { (void)b; (void)l; }
+void hw_load_idt(uint64_t b, uint16_t l) { (void)b; (void)l; }
+uint64_t hw_xsetbv(uint64_t v) { return v; }
+static uint64_t percpu[512];
+uint64_t hw_percpu_get(uint64_t at) { return percpu[at / 8]; }
+void hw_percpu_set(uint64_t at, uint64_t v) { percpu[at / 8] = v; }
+void hw_percpu_start(void) {}
+uint64_t hw_cpu(void) { return 0; }
+void hw_user_resume(uint64_t c) { (void)c; }
+uint64_t hw_symbol(uint64_t w) { (void)w; return 0; }
+uint64_t hw_heap_size(void) { return 32u << 20; }
+uint64_t hw_heap_used(void) { return 1u << 20; }
+uint64_t hw_heap_peak(void) { return 2u << 20; }

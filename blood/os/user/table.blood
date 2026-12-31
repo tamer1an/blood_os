@@ -1,0 +1,249 @@
+/// The processes that exist, who started them and what each is waiting for.
+namespace os.user.table
+
+pub const ROOT_PID: u32 = os.user.pid.ROOT_PID
+
+@derive(Copy, Eq)
+pub enum Status {
+    Ready
+    Running
+    Waiting(Option<u32>)
+    Editing
+    Paging
+    Zombie(u64)
+}
+
+enum Wait {
+    Ready { pid: u32, code: u64 }
+    Blocked
+    NoChild
+}
+
+/// One process, for as long as it lives. Process numbers are used again, tickets never are, so what
+/// a finished process left behind cannot be taken for its successor's.
+@derive(Copy, Eq)
+pub struct Owner {
+    pub pid: u32
+    pub ticket: u64
+}
+
+pub struct Claim {
+    pub owner: Owner
+    pub process: os.user.process.Process
+    pub files: os.user.file.FileTable
+}
+
+/// `process` and `files` are out while the process runs and once it has ended.
+pub struct Slot {
+    pub owner: Owner
+    pub parent: Option<u32>
+    pub process: Option<os.user.process.Process>
+    pub files: Option<os.user.file.FileTable>
+    pub status: Status
+    pub wake: Option<u64>
+}
+
+pub struct Table {
+    pub slots: Vec<Slot>
+    pub next: u32
+    pub cursor: u32
+}
+
+pub const TICKETS: hw.AtomicU64 = hw.AtomicU64 { slot: 611 }
+
+priv fn slot(pid: u32, parent: Option<u32>, move process: os.user.process.Process) -> Slot needs { hw.Hw } {
+    Slot {
+        owner: Owner { pid, ticket: TICKETS.fetch_add(1) },
+        parent,
+        process: .Some(process),
+        files: .Some(os.user.file.FileTable.new()),
+        status: .Ready,
+        wake: .None,
+    }
+}
+
+pub fn Table.new(move process: os.user.process.Process) -> Table needs { hw.Hw } {
+    Table { slots: [slot(ROOT_PID, .None, process)], next: ROOT_PID + 1, cursor: ROOT_PID }
+}
+
+/// Gives a process and its files back to the system.
+pub fn discard(move process: os.user.process.Process, move files: os.user.file.FileTable) needs { hw.Hw } {
+    process.release()
+    files.flush()
+}
+
+priv fn Table.index(this: Table, owner: Owner) -> Option<u64> {
+    rs.position(this.slots, { s => s.owner == owner })
+}
+
+/// Takes the next ready process after the one that ran last.
+pub fn Table.claim(mut this: Table, allow_root: bool, allow_user: bool) -> Option<Claim> needs { hw.Hw } {
+    let index = this.next_ready(this.cursor, allow_root, allow_user)?
+    if this.slots[index].process.is_none() || this.slots[index].files.is_none() {
+        return .None
+    }
+    let owner = this.slots[index].owner
+    this.cursor = owner.pid
+    let process = rs.unwrap(std.mem.replace(mut this.slots[index].process, .None))
+    let files = rs.unwrap(std.mem.replace(mut this.slots[index].files, .None))
+    if this.slots[index].wake is .Some(value) {
+        process.resume_with(value)
+    }
+    this.slots[index].wake = .None
+    this.slots[index].status = .Running
+    .Some(Claim { owner, process, files })
+}
+
+/// Returns a claimed process. If its slot is gone, the process goes too. A process that wants to
+/// wait for a child is made ready at once when that child ended while its parent was running; the
+/// answer is then the child's number and exit code.
+pub fn Table.put(mut this: Table, owner: Owner, move process: os.user.process.Process, move files: os.user.file.FileTable, status: Status, wake: Option<u64>) -> Option<(u32, u64)> needs { hw.Hw } {
+    let .Some(i) = this.index(owner) else {
+        discard(process, files)
+        return .None
+    }
+    this.slots[i].status = status
+    this.slots[i].wake = wake
+    this.slots[i].process = .Some(process)
+    this.slots[i].files = .Some(files)
+    let .Waiting(target) = status else {
+        return .None
+    }
+    match this.wait(owner, target) {
+        .Ready { pid, code } => {
+            let _ = this.wake(owner, code, status)
+            .Some((pid, code))
+        }
+        .NoChild => {
+            let _ = this.wake(owner, os.user.abi.errno(os.user.abi.ECHILD), status)
+            .None
+        }
+        .Blocked => .None
+    }
+}
+
+/// Makes `owner` ready again if it is still in `status`; its call returns `value`.
+pub fn Table.wake(mut this: Table, owner: Owner, value: u64, status: Status) -> bool {
+    let .Some(i) = this.index(owner) else {
+        return false
+    }
+    if this.slots[i].status != status {
+        return false
+    }
+    this.slots[i].wake = .Some(value)
+    this.slots[i].status = .Ready
+    true
+}
+
+/// Finds a number for a new child of `parent`; `adopt` then adds it.
+pub fn Table.reserve(mut this: Table, parent: Owner) -> Result<u32, u64> {
+    if this.index(parent).is_none() {
+        return .Err(os.user.abi.ECHILD)
+    }
+    if this.slots.len() >= os.user.config.PROCESS_LIMIT {
+        return .Err(os.user.abi.EAGAIN)
+    }
+    let used = [s.owner.pid for s in this.slots]
+    os.user.pid.allocate(mut this.next, os.user.config.PROCESS_LIMIT.to_u32(), { pid => rs.has(used, pid) }).ok_or(os.user.abi.EAGAIN)
+}
+
+/// Adds a process under a number `reserve` gave out.
+pub fn Table.adopt(mut this: Table, parent: Owner, pid: u32, move process: os.user.process.Process) needs { hw.Hw } {
+    this.slots.push(slot(pid, .Some(parent.pid), process))
+}
+
+priv fn Table.wait(mut this: Table, parent: Owner, target: Option<u32>) -> Wait needs { hw.Hw } {
+    let children = [s.owner.pid for s in this.slots if s.parent == .Some(parent.pid) && rs.none_or(target, { pid => s.owner.pid == pid })]
+    if this.index(parent).is_none() || children.is_empty() {
+        return .NoChild
+    }
+    for s in this.slots {
+        if s.status is .Zombie(code) && rs.has(children, s.owner.pid) {
+            let pid = s.owner.pid
+            this.remove(pid)
+            return .Ready { pid, code }
+        }
+    }
+    .Blocked
+}
+
+/// Records the end of a process. Returns its parent when that was waiting and is now ready.
+pub fn Table.finish(mut this: Table, owner: Owner, code: u64) -> Option<u32> needs { hw.Hw } {
+    let i = this.index(owner)?
+    this.slots[i].status = .Zombie(code)
+    if owner.pid == ROOT_PID {
+        return .None
+    }
+    let parent = this.slots[i].parent?
+    let p = rs.position(this.slots, { s => s.owner.pid == parent })?
+    let waiting = match this.slots[p].status {
+        .Waiting(target) => target.is_none() || target == .Some(owner.pid)
+        _ => false
+    }
+    if !waiting {
+        return .None
+    }
+    let woken = this.slots[p].owner
+    let status = this.slots[p].status
+    this.remove(owner.pid)
+    let _ = this.wake(woken, code, status)
+    .Some(parent)
+}
+
+pub fn Table.has_ready(this: Table, allow_root: bool) -> bool {
+    rs.any(this.slots, { s => s.status == .Ready && (allow_root || s.owner.pid != ROOT_PID) })
+}
+
+priv fn Table.next_ready(this: Table, after: u32, allow_root: bool, allow_user: bool) -> Option<u64> {
+    let first: Option<u64> = .None
+    for i in 0..this.slots.len() {
+        let pid = this.slots[i].owner.pid
+        if this.slots[i].status != .Ready || !(if pid == ROOT_PID { allow_root } else { allow_user }) {
+            continue
+        }
+        if pid > after {
+            return .Some(i)
+        }
+        if first.is_none() {
+            first = .Some(i)
+        }
+    }
+    first
+}
+
+/// Removes a process and everything it started, directly or not.
+priv fn Table.remove(mut this: Table, pid: u32) needs { hw.Hw } {
+    let victims: Vec<u32> = [pid]
+    let index: u64 = 0
+    while index < victims.len() {
+        for s in this.slots {
+            if s.parent == .Some(victims[index]) && !rs.has(victims, s.owner.pid) {
+                victims.push(s.owner.pid)
+            }
+        }
+        index += 1
+    }
+    let i: u64 = 0
+    while i < this.slots.len() {
+        if rs.has(victims, this.slots[i].owner.pid) {
+            let gone = rs.remove(mut this.slots, i)
+            gone.release()
+        } else {
+            i += 1
+        }
+    }
+}
+
+priv fn Slot.release(move this: Slot) needs { hw.Hw } {
+    let Slot { process, files, .. } = this
+    if process.is_some() && files.is_some() {
+        discard(rs.unwrap(process), rs.unwrap(files))
+    }
+}
+
+/// Ends every process that is not running at this moment; those that are end in `put`.
+pub fn Table.release(mut this: Table) needs { hw.Hw } {
+    while !this.slots.is_empty() {
+        rs.remove(mut this.slots, 0).release()
+    }
+}

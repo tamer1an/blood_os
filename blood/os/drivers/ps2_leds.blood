@@ -1,0 +1,83 @@
+namespace os.drivers.ps2_leds
+
+priv const CMD_SET_LEDS: u8 = 0xED
+
+priv const DEVICE_ACK: u8 = 0xFA
+
+priv const DEVICE_RESEND: u8 = 0xFE
+
+priv const ACK_TIMEOUT_CYCLES: u64 = 1u64 << 26
+
+priv const COMMAND_ATTEMPTS: u8 = 2
+
+priv const MAX_FAILURES: u8 = 3
+
+pub struct LedSync {
+    pub sent: Option<u8>
+    pub target: Option<u8>
+    pub failures: u8
+}
+
+pub const STATE: hw.Lock<LedSync> = hw.Lock<LedSync> { slot: 30, key: std.hot.box_key<LedSync>() }
+
+pub fn sync() needs { hw.Hw } {
+    let want = os.drivers.led_state.ps2_byte()
+    let (state_lease, state) = STATE.lock()
+    defer STATE.unlock(move state_lease, move state)
+    if state.sent == .Some(want) {
+        return
+    }
+    if state.target != .Some(want) {
+        state.target = .Some(want)
+        state.failures = 0
+    }
+    if state.failures >= MAX_FAILURES {
+        return
+    }
+    if send(want) {
+        state.sent = .Some(want)
+        state.failures = 0
+        os.utils.bootlog.log("KEYBOARD: PS/2 LEDs 0x${rs.hex((want).to_u64(), 2)}\n")
+    } else {
+        state.failures += 1
+        if state.failures == MAX_FAILURES {
+            os.utils.bootlog.log("KEYBOARD: PS/2 LEDs 0x${rs.hex((want).to_u64(), 2)} not accepted\n")
+        }
+    }
+}
+
+priv fn send(value: u8) -> bool needs { hw.Hw } {
+    for _ in 0..COMMAND_ATTEMPTS {
+        if write_acknowledged(CMD_SET_LEDS) && write_acknowledged(value) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn write_acknowledged(value: u8) -> bool needs { hw.Hw } {
+    os.drivers.ps2.write_data(value) && wait_acknowledged()
+}
+
+priv fn wait_acknowledged() -> bool needs { hw.Hw } {
+    let start = os.utils.timer.read_tsc()
+    loop {
+        if os.utils.timer.read_tsc().wrapping_sub(start) >= ACK_TIMEOUT_CYCLES {
+            return false
+        }
+        let .Some((byte, aux)) = os.drivers.ps2.poll_byte() else {
+            hw.Hw.pause()
+            continue
+        }
+        if aux {
+            os.drivers.ps2.restore_mouse_byte(byte)
+            continue
+        }
+        match byte {
+            DEVICE_ACK => return true
+            DEVICE_RESEND => return false
+            other => os.drivers.ps2.restore_keyboard_byte(other)
+        }
+    }
+}
+

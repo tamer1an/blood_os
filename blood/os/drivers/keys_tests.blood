@@ -1,0 +1,75 @@
+namespace os.drivers.keys
+
+priv const DIGITS: [(Numpad, u32); 10] = [
+    (Numpad.Num0, '0'), (Numpad.Num1, '1'), (Numpad.Num2, '2'), (Numpad.Num3, '3'),
+    (Numpad.Num4, '4'), (Numpad.Num5, '5'), (Numpad.Num6, '6'), (Numpad.Num7, '7'),
+    (Numpad.Num8, '8'), (Numpad.Num9, '9'),
+]
+
+priv fn types(pad: Numpad, num_lock: bool, expected: u32) -> bool {
+    (numpad_key(pad, num_lock) is .Some(Key.Char(c)) && c == expected)
+}
+
+test "num lock on types digits" {
+    for (pad, digit) in DIGITS {
+        assert types(pad, true, digit)
+    }
+    assert types(Numpad.Dot, true, '.')
+}
+
+test "num lock off turns digits into navigation" {
+    assert (numpad_key(Numpad.Num8, false) is .Some(Key.Up))
+    assert (numpad_key(Numpad.Num2, false) is .Some(Key.Down))
+    assert (numpad_key(Numpad.Num4, false) is .Some(Key.Left))
+    assert (numpad_key(Numpad.Num6, false) is .Some(Key.Right))
+    assert (numpad_key(Numpad.Num7, false) is .Some(Key.Home))
+    assert (numpad_key(Numpad.Num1, false) is .Some(Key.End))
+    assert (numpad_key(Numpad.Dot, false) is .Some(Key.Delete))
+}
+
+test "num lock off hides digits without navigation" {
+    let v1 = [Numpad.Num0, Numpad.Num3, Numpad.Num5, Numpad.Num9]
+    for pad in v1 {
+        assert numpad_key(pad, false).is_none()
+    }
+}
+
+test "operators ignore num lock" {
+    let operators: [(Numpad, u32); 4] = [(Numpad.Slash, '/'), (Numpad.Star, '*'), (Numpad.Minus, '-'), (Numpad.Plus, '+')]
+    for (pad, character) in operators {
+        assert types(pad, true, character)
+        assert types(pad, false, character)
+    }
+}
+
+test "numpad enter ignores num lock" {
+    assert (numpad_key(Numpad.Enter, true) is .Some(Key.Enter))
+    assert (numpad_key(Numpad.Enter, false) is .Some(Key.Enter))
+}
+
+test "encodes text and control keys" {
+    assert rs.unwrap(Key.Char('a').encode()).as_bytes() == b"a"
+    assert rs.unwrap(Key.Char(0x42F).encode()).as_bytes() == rs.bytes_of("Я")
+    assert rs.unwrap(Key.Enter.encode()).as_bytes() == b"\x0a"
+    assert rs.unwrap(Key.Backspace.encode()).as_bytes() == b"\x7f"
+    assert rs.unwrap(Key.Tab.encode()).as_bytes() == b"\x09"
+    assert rs.unwrap(Key.Escape.encode()).as_bytes() == b"\x1b"
+}
+
+test "encodes navigation as ansi sequences" {
+    assert rs.unwrap(Key.Up.encode()).as_bytes() == b"\x1b[A"
+    assert rs.unwrap(Key.Down.encode()).as_bytes() == b"\x1b[B"
+    assert rs.unwrap(Key.Right.encode()).as_bytes() == b"\x1b[C"
+    assert rs.unwrap(Key.Left.encode()).as_bytes() == b"\x1b[D"
+    assert rs.unwrap(Key.Home.encode()).as_bytes() == b"\x1b[H"
+    assert rs.unwrap(Key.End.encode()).as_bytes() == b"\x1b[F"
+    assert rs.unwrap(Key.Delete.encode()).as_bytes() == b"\x1b[3~"
+}
+
+test "hides non text keys" {
+    let v2 = [Key.Save, Key.Layout, Key.Copy, Key.Paste, Key.F11]
+    for key in v2 {
+        assert key.encode().is_none()
+    }
+}
+

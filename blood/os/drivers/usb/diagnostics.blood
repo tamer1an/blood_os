@@ -1,0 +1,33 @@
+namespace os.drivers.usb.diagnostics
+
+pub fn report(vfs: os.fs.vfs.VfsManager) -> Vec<str> needs { hw.Hw } {
+    let lines: Vec<str> = Vec.new()
+    let (hosts_lease, hosts) = os.drivers.usb.HOSTS.lock()
+    defer os.drivers.usb.HOSTS.unlock(move hosts_lease, move hosts)
+    lines.push("USB hosts: ${hosts.len()}")
+    for index in 0..hosts.len() {
+        let host = hosts[index]
+        let (bus, device, function) = host.location()
+        lines.push("[${index}] ${host.name()} ${rs.hex((bus).to_u64(), 2)}:${rs.hex((device).to_u64(), 2)}.${function} ${host.summary()}")
+        host.diagnostics({ line => lines.push("  ${line}") })
+        let v1 = host.devices()
+        for entry in v1 {
+            lines.push("  dev ${entry.address} ${entry.speed.name()} vid ${rs.hex((entry.vendor_id).to_u64(), 4)} pid ${rs.hex((entry.product_id).to_u64(), 4)} class ${rs.hex((entry.device_class).to_u64(), 2)} port ${entry.root_port} path ${rs.hex((entry.path().encode()).to_u64(), 0)}")
+        }
+    }
+    os.drivers.usb.msc.diagnostics({ line => lines.push("  ${line}") })
+    let (keyboards, mice) = os.drivers.usb.hid.counts()
+    lines.push("HID: keyboards ${keyboards}, mice ${mice}")
+    lines.push("VFS: ${vfs.drives().len()} drive(s), boot ${vfs.boot_drive_id()}")
+    let v2 = vfs.drives()
+    for drive in v2 {
+        lines.push("  drive ${std.text.from_scalar(('A' + drive.id % 26).to_u32())}: online ${rs.bool_u8(drive.is_online())} removable ${rs.bool_u8(drive.is_removable())}")
+    }
+    lines.push("Recent events: ${os.drivers.usb.events.count()}")
+    let v3 = os.drivers.usb.events.recent(24)
+    for event in v3 {
+        lines.push("  ${event.line()}")
+    }
+    lines
+}
+

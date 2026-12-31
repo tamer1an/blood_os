@@ -1,0 +1,24 @@
+/// CPU numbers and the page each CPU keeps its own state in.
+namespace os.cpu_
+
+pub const MAX_CPUS: u64 = 32
+
+pub const MSR_GS_BASE: u32 = 0xC000_0101
+
+pub const MSR_KERNEL_GS_BASE: u32 = 0xC000_0102
+
+/// Number of the CPU this runs on; the boot CPU is 0.
+pub fn current() -> u64 needs { hw.Hw } {
+    hw.Hw.cpu()
+}
+
+pub fn data_va(index: u64) -> u64 {
+    os.memory.paging.layout.KPTI_DATA_VA + index * os.memory.paging.layout.PAGE_SIZE
+}
+
+/// Points GS at the page of CPU `index`. The entry code swaps it with the program's own GS base,
+/// which starts at zero.
+pub fn bind_gs(index: u64) needs { hw.Hw } {
+    hw.Hw.wrmsr(MSR_GS_BASE, data_va(index))
+    hw.Hw.wrmsr(MSR_KERNEL_GS_BASE, 0)
+}

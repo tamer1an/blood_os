@@ -1,0 +1,33 @@
+/// Waiting for hardware.
+namespace os.task
+
+/// Checks before the CPU starts to sleep between them.
+priv const SPIN_POLLS: u32 = 32_768
+
+/// Runs `check` until it answers or `ms` pass; running out of time is `false`.
+pub fn wait_until(ms: u64, check: || -> Option<bool>) -> bool needs { hw.Hw } {
+    let deadline = os.utils.timer.deadline_ms(ms)
+    let polls: u32 = 0
+    loop {
+        if check() is .Some(answer) {
+            return answer
+        }
+        if os.utils.timer.has_time_source() {
+            if os.utils.timer.timeout_elapsed(deadline) {
+                return false
+            }
+        } else if polls >= os.utils.timer.FALLBACK_SPINS {
+            return false
+        }
+        polls = polls.saturating_add(1)
+        if polls > SPIN_POLLS && os.utils.timer.ticks_recent() && hw.interrupts_enabled() {
+            hw.Hw.hlt()
+        } else {
+            hw.Hw.pause()
+        }
+    }
+}
+
+pub fn sleep_ms(ms: u64) needs { hw.Hw } {
+    let _ = wait_until(ms, { => Option<bool>.None })
+}

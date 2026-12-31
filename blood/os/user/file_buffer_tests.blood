@@ -1,0 +1,33 @@
+namespace os.user.file_buffer
+
+test "reads inside the buffer" {
+    let data = b"hello"
+    let offset = 1
+    let out = [0u8; 8]
+    assert read_buffered(data, mut offset, mut out, 8) == 4
+    assert out[..4] == b"ello"
+    assert offset == 5
+}
+
+test "offset past end returns zero without panicking" {
+    let data = b""
+    let offset = 1
+    let out = [0u8; 4]
+    assert read_buffered(data, mut offset, mut out, 4) == 0
+    assert offset == 1
+    let data = b"abc"
+    let offset = 7
+    assert read_buffered(data, mut offset, mut out, 4) == 0
+    assert offset == 7
+}
+
+test "offset at end and chunk limit stay bounded" {
+    let data = b"abcdef"
+    let offset = 6
+    let out = [0u8; 4]
+    assert read_buffered(data, mut offset, mut out, 4) == 0
+    offset = 0
+    assert read_buffered(data, mut offset, mut out, 2) == 2
+    assert offset == 2
+}
+

@@ -1,0 +1,375 @@
+namespace os.drivers.ahci
+
+priv const TIMEOUT_MS: u64 = 3000
+
+priv const LINK_TIMEOUT_MS: u64 = 1000
+
+priv const SIG_TIMEOUT_MS: u64 = 300
+
+priv const COMRESET_HOLD_MS: u64 = 120
+
+priv const LINK_DISABLE_MS: u64 = 20
+
+priv const AHCI_VECTOR: u64 = 0x42
+
+priv const MAX_DMA_SECTORS: u16 = 128
+
+/// Bit of a command header: the disk reads memory.
+priv const CMD_HEADER_WRITE: u32 = 1 << 6
+
+pub const HANDLER_READY: hw.AtomicBool = hw.AtomicBool { slot: 16 }
+
+pub const PORT_IS_ADDRS: hw.Lock<Vec<u64>> = hw.Lock<Vec<u64>> { slot: 17, key: std.hot.box_key<Vec<u64>>() }
+
+priv fn register_handler() -> bool needs { hw.Hw } {
+    if HANDLER_READY.load() {
+        return true
+    }
+    if os.interrupts.dispatch.register(AHCI_VECTOR, "ahci", .Ahci) {
+        os.interrupts.idt.install(AHCI_VECTOR)
+        HANDLER_READY.store(true)
+        true
+    } else {
+        false
+    }
+}
+
+/// Bytes one command can move: commands always go through this buffer, never through the caller's
+/// memory, so a late transfer cannot write into memory that has another owner by then.
+priv const DATA_BYTES: u64 = 65_536
+
+priv const DATA_OFFSET: u64 = 4096
+
+pub struct PortMemory {
+    pub phys_base: u64
+}
+
+pub fn PortMemory.new() -> Option<PortMemory> needs { hw.Hw } {
+    assert os.drivers.ahci.regs.COMMAND_LIST_BYTES + os.drivers.ahci.regs.FIS_RECEIVE_BYTES + os.drivers.ahci.regs.COMMAND_TABLE_BYTES <= DATA_OFFSET
+    let base = hw.Hw.dma_alloc(DATA_OFFSET + DATA_BYTES, 4096)
+    if base == 0 {
+        return .None
+    }
+    .Some(PortMemory { phys_base: base })
+}
+
+pub fn PortMemory.clb(this: PortMemory) -> u64 {
+    this.phys_base
+}
+
+pub fn PortMemory.fb(this: PortMemory) -> u64 {
+    this.phys_base + os.drivers.ahci.regs.COMMAND_LIST_BYTES
+}
+
+pub fn PortMemory.table(this: PortMemory) -> u64 {
+    this.fb() + os.drivers.ahci.regs.FIS_RECEIVE_BYTES
+}
+
+pub fn PortMemory.data(this: PortMemory) -> u64 {
+    this.phys_base + DATA_OFFSET
+}
+
+pub struct AhciDrive {
+    pub id: u8
+    pub model: str
+    pub sectors_total: u32
+    pub lba48: bool
+    pub port: os.drivers.ahci.regs.VolatileRegs
+    pub memory: PortMemory
+}
+
+pub fn AhciDrive.init(move regs: os.drivers.ahci.regs.VolatileRegs, move memory: PortMemory, id: u8, port_index: u32) -> Option<AhciDrive> needs { hw.Hw } {
+    AhciDrive.stop_engine(regs)
+    regs.write(os.drivers.ahci.regs.PORT_SERR, 0xFFFF_FFFF)
+    let det = regs.read(os.drivers.ahci.regs.PORT_SSTS) & 0x0F
+    if det != os.drivers.ahci.regs.PORT_SSTS_DET_PRESENT {
+        let sig = regs.read(os.drivers.ahci.regs.PORT_SIG)
+        if det == os.drivers.ahci.regs.PORT_SSTS_DET_NONE || det == os.drivers.ahci.regs.PORT_SSTS_DET_OFFLINE && sig == os.drivers.ahci.regs.PORT_SIG_UNASSIGNED {
+            os.utils.bootlog.log("AHCI: port ${port_index}: no device attached (ssts.det=${det}, sig=0x${rs.hex((sig).to_u64(), 8)})\n")
+            return .None
+        }
+        os.utils.bootlog.log("AHCI: port ${port_index}: device presence detected but link down (ssts.det=${det}), waiting\n")
+        if det == os.drivers.ahci.regs.PORT_SSTS_DET_OFFLINE {
+            os.utils.bootlog.log("AHCI: port ${port_index}: interface offline (det=4), cycling link power\n")
+            AhciDrive.cycle_link(regs)
+        }
+        if !AhciDrive.wait_det(regs, LINK_TIMEOUT_MS) {
+            AhciDrive.comreset(regs)
+        }
+        if regs.read(os.drivers.ahci.regs.PORT_SSTS) & 0x0F != os.drivers.ahci.regs.PORT_SSTS_DET_PRESENT {
+            os.utils.bootlog.log("AHCI: port ${port_index}: link never came up (ssts.det=${regs.read(os.drivers.ahci.regs.PORT_SSTS) & 0x0F}, sig=0x${rs.hex((regs.read(os.drivers.ahci.regs.PORT_SIG)).to_u64(), 8)}, tfd=0x${rs.hex((regs.read(os.drivers.ahci.regs.PORT_TFD) & 0xFF).to_u64(), 2)})\n")
+            return .None
+        }
+    }
+    let sig = regs.read(os.drivers.ahci.regs.PORT_SIG)
+    if sig == 0xFFFF_FFFF {
+        let _ = os.task.wait_until(SIG_TIMEOUT_MS, { => if regs.read(os.drivers.ahci.regs.PORT_SIG) != 0xFFFF_FFFF { Option<bool>.Some(true) } else { .None } })
+        sig = regs.read(os.drivers.ahci.regs.PORT_SIG)
+    }
+    os.utils.bootlog.log("AHCI: port ${port_index}: link up (ssts.det=${regs.read(os.drivers.ahci.regs.PORT_SSTS) & 0x0F}, sig=0x${rs.hex((sig).to_u64(), 8)})\n")
+    if sig != os.drivers.ahci.regs.PORT_SIG_SATA {
+        os.utils.bootlog.log("AHCI: port ${port_index}: not a SATA drive (sig=0x${rs.hex((sig).to_u64(), 8)}, expected 0x${rs.hex((os.drivers.ahci.regs.PORT_SIG_SATA).to_u64(), 8)})\n")
+        return .None
+    }
+    regs.write(os.drivers.ahci.regs.PORT_CLB, os.drivers.ahci.regs.split_address(memory.clb()).0)
+    regs.write(os.drivers.ahci.regs.PORT_CLBU, os.drivers.ahci.regs.split_address(memory.clb()).1)
+    regs.write(os.drivers.ahci.regs.PORT_FB, os.drivers.ahci.regs.split_address(memory.fb()).0)
+    regs.write(os.drivers.ahci.regs.PORT_FBU, os.drivers.ahci.regs.split_address(memory.fb()).1)
+    regs.write(os.drivers.ahci.regs.PORT_IS, 0xFFFF_FFFF)
+    AhciDrive.start_engine(regs)
+    let drive = AhciDrive { id, model: "AHCI Harddisk", sectors_total: 0, lba48: false, port: regs, memory }
+    if !drive.run(os.drivers.ahci.regs.build_command_fis(os.drivers.ahci.regs.ATA_CMD_IDENTIFY, 0xE0, 0, 1, false), os.drivers.block.SECTOR_SIZE, false) {
+        os.utils.bootlog.log("AHCI: port ${port_index}: IDENTIFY failed (tfd=0x${rs.hex((drive.port.read(os.drivers.ahci.regs.PORT_TFD) & 0xFF).to_u64(), 2)}, ci=0x${rs.hex((drive.port.read(os.drivers.ahci.regs.PORT_CI)).to_u64(), 0)})\n")
+        return .None
+    }
+    let identify = hw.bytes(drive.memory.data(), os.drivers.block.SECTOR_SIZE)
+    let words = [std.bytes.load_u16_le(identify, i * 2) for i in 0..256]
+    let info = os.drivers.ata_identify.parse(words)?
+    if !info.model.is_empty() {
+        drive.model = info.model
+    }
+    drive.sectors_total = info.sectors
+    drive.lba48 = info.lba48
+    .Some(drive)
+}
+
+pub fn AhciDrive.stop_engine(regs: os.drivers.ahci.regs.VolatileRegs) needs { hw.Hw } {
+    let cmd = regs.read(os.drivers.ahci.regs.PORT_CMD)
+    cmd &= ~(os.drivers.ahci.regs.PORT_CMD_ST | os.drivers.ahci.regs.PORT_CMD_FRE)
+    regs.write(os.drivers.ahci.regs.PORT_CMD, cmd)
+    let _ = os.task.wait_until(TIMEOUT_MS, { => if regs.read(os.drivers.ahci.regs.PORT_CMD) & (os.drivers.ahci.regs.PORT_CMD_CR | os.drivers.ahci.regs.PORT_CMD_FR) == 0 { Option<bool>.Some(true) } else { .None } })
+}
+
+/// Runs one command. Data goes through `memory.data()`; `bytes` 0 means a command without any.
+priv fn AhciDrive.run(this: AhciDrive, fis: [u8; 64], bytes: u64, write: bool) -> bool needs { hw.Hw } {
+    assert bytes <= DATA_BYTES
+    let table = this.memory.table()
+    os.drivers.ahci.regs.write_command_table(table, fis, this.memory.data(), bytes.saturating_sub(1).to_u32())
+    let options = os.drivers.ahci.regs.CMD_HEADER_OPTS_CFL_READ
+    if write {
+        options |= CMD_HEADER_WRITE
+    }
+    if bytes > 0 {
+        options |= 1u32 << os.drivers.ahci.regs.CMD_HEADER_PRDTL_SHIFT
+    }
+    let clb = this.memory.clb()
+    hw.Hw.w32(clb, options)
+    hw.Hw.w32(clb + 4, 0)
+    hw.Hw.w64(clb + os.drivers.ahci.regs.PORT_CTBA, table)
+    hw.Hw.mfence()
+    this.port.write(os.drivers.ahci.regs.PORT_IS, 0xFFFF_FFFF)
+    this.port.write(os.drivers.ahci.regs.PORT_CI, 1)
+    if this.wait_command_done() && this.port.read(os.drivers.ahci.regs.PORT_TFD) & os.drivers.ahci.regs.PORT_TFD_ERR == 0 {
+        return true
+    }
+    this.recover()
+    false
+}
+
+/// After a failed command the port ignores new ones until its engine has been stopped and started.
+priv fn AhciDrive.recover(this: AhciDrive) needs { hw.Hw } {
+    AhciDrive.stop_engine(this.port)
+    this.port.write(os.drivers.ahci.regs.PORT_SERR, 0xFFFF_FFFF)
+    this.port.write(os.drivers.ahci.regs.PORT_IS, 0xFFFF_FFFF)
+    AhciDrive.start_engine(this.port)
+}
+
+priv fn AhciDrive.start_engine(regs: os.drivers.ahci.regs.VolatileRegs) needs { hw.Hw } {
+    regs.write(os.drivers.ahci.regs.PORT_CMD, regs.read(os.drivers.ahci.regs.PORT_CMD) | os.drivers.ahci.regs.PORT_CMD_FRE)
+    regs.write(os.drivers.ahci.regs.PORT_CMD, regs.read(os.drivers.ahci.regs.PORT_CMD) | os.drivers.ahci.regs.PORT_CMD_ST)
+}
+
+/// Moves `count` sectors between the disk and `memory.data()`.
+priv fn AhciDrive.dma(this: AhciDrive, write: bool, lba: u32, count: u16) -> bool needs { hw.Hw } {
+    let (command, device, lba48): (u8, u8, bool) = if this.lba48 {
+        let command: u8 = if write {
+            os.drivers.ahci.regs.ATA_CMD_WRITE_DMA_EXT
+        } else {
+            os.drivers.ahci.regs.ATA_CMD_READ_DMA_EXT
+        }
+        (command, 0xE0, true)
+    } else {
+        let command: u8 = if write {
+            os.drivers.ahci.regs.ATA_CMD_WRITE_DMA
+        } else {
+            os.drivers.ahci.regs.ATA_CMD_READ_DMA
+        }
+        (command, 0xE0 | (lba >> 24 & 0x0F).to_u8(), false)
+    }
+    this.run(os.drivers.ahci.regs.build_command_fis(command, device, lba.to_u64(), count, lba48), count.to_u64() * os.drivers.block.SECTOR_SIZE, write)
+}
+
+pub fn AhciDrive.flush(this: AhciDrive) -> bool needs { hw.Hw } {
+    this.run(os.drivers.ahci.regs.build_command_fis(os.drivers.ahci.regs.ATA_CMD_FLUSH_CACHE_EXT, 0xE0, 0, 0, true), 0, false)
+}
+
+pub fn AhciDrive.wait_command_done(this: AhciDrive) -> bool needs { hw.Hw } {
+    os.task.wait_until(TIMEOUT_MS, { => if this.port.read(os.drivers.ahci.regs.PORT_CI) & 1 == 0 { Option<bool>.Some(true) } else { .None } })
+}
+
+pub fn AhciDrive.wait_det(regs: os.drivers.ahci.regs.VolatileRegs, timeout_ms: u64) -> bool needs { hw.Hw } {
+    os.task.wait_until(timeout_ms, { => if regs.read(os.drivers.ahci.regs.PORT_SSTS) & 0x0F == os.drivers.ahci.regs.PORT_SSTS_DET_PRESENT { Option<bool>.Some(true) } else { .None } })
+}
+
+pub fn AhciDrive.comreset(regs: os.drivers.ahci.regs.VolatileRegs) needs { hw.Hw } {
+    os.utils.bootlog.log("AHCI: issuing COMRESET to restart the link\n")
+    let sctl = regs.read(os.drivers.ahci.regs.PORT_SCTL) & ~0x0F
+    regs.write(os.drivers.ahci.regs.PORT_SCTL, sctl | 0x01)
+    os.task.sleep_ms(COMRESET_HOLD_MS)
+    regs.write(os.drivers.ahci.regs.PORT_SCTL, sctl)
+}
+
+pub fn AhciDrive.cycle_link(regs: os.drivers.ahci.regs.VolatileRegs) needs { hw.Hw } {
+    let sctl = regs.read(os.drivers.ahci.regs.PORT_SCTL) & ~0x0F
+    regs.write(os.drivers.ahci.regs.PORT_SCTL, sctl)
+    os.task.sleep_ms(LINK_DISABLE_MS)
+    regs.write(os.drivers.ahci.regs.PORT_SCTL, sctl | 0x01)
+    os.task.sleep_ms(COMRESET_HOLD_MS)
+    regs.write(os.drivers.ahci.regs.PORT_SCTL, sctl)
+}
+
+
+pub fn AhciDrive.id(this: AhciDrive) -> u8 {
+    this.id
+}
+
+pub fn AhciDrive.model(this: AhciDrive) -> str {
+    this.model.clone()
+}
+
+pub fn AhciDrive.sectors(this: AhciDrive) -> u32 {
+    this.sectors_total
+}
+
+pub fn AhciDrive.read_sector(this: AhciDrive, lba: u32, mut buffer: [u8]) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    this.read_sectors(lba, 1, mut buffer)
+}
+
+pub fn AhciDrive.write_sector(this: AhciDrive, lba: u32, buffer: [u8]) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    this.write_sectors(lba, 1, buffer)
+}
+
+pub fn AhciDrive.read_sectors(this: AhciDrive, start_lba: u32, count: u32, mut buf_: [u8]) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    if count == 0 {
+        return .Ok(())
+    }
+    let .Some(bytes) = os.drivers.block_range.sector_buffer_bytes(count, os.drivers.block.SECTOR_SIZE) else {
+        return .Err(os.fs.error.FsError.BufferTooSmall)
+    }
+    if buf_.len() < bytes {
+        return .Err(os.fs.error.FsError.BufferTooSmall)
+    }
+    if !os.drivers.block_range.valid_lba_range(start_lba, count, this.sectors_total) {
+        return .Err(os.fs.error.FsError.ReadError)
+    }
+    let done: u32 = 0u32
+    while done < count {
+        let run = std.num.min((count - done), MAX_DMA_SECTORS.to_u32())
+        let offset = done.to_u64() * os.drivers.block.SECTOR_SIZE
+        let len = run.to_u64() * os.drivers.block.SECTOR_SIZE
+        if !this.dma(false, start_lba + done, run.to_u16()) {
+            return .Err(os.fs.error.FsError.ReadError)
+        }
+        hw.Hw.mem_get(this.memory.data(), mut buf_[offset..offset + len])
+        done += run
+    }
+    .Ok(())
+}
+
+pub fn AhciDrive.write_sectors(this: AhciDrive, start_lba: u32, count: u32, buf_: [u8]) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    if count == 0 {
+        return .Ok(())
+    }
+    let .Some(bytes) = os.drivers.block_range.sector_buffer_bytes(count, os.drivers.block.SECTOR_SIZE) else {
+        return .Err(os.fs.error.FsError.BufferTooSmall)
+    }
+    if buf_.len() < bytes {
+        return .Err(os.fs.error.FsError.BufferTooSmall)
+    }
+    if !os.drivers.block_range.valid_lba_range(start_lba, count, this.sectors_total) {
+        return .Err(os.fs.error.FsError.WriteError)
+    }
+    let done: u32 = 0u32
+    while done < count {
+        let run = std.num.min((count - done), MAX_DMA_SECTORS.to_u32())
+        let offset = done.to_u64() * os.drivers.block.SECTOR_SIZE
+        let len = run.to_u64() * os.drivers.block.SECTOR_SIZE
+        hw.Hw.mem_put(this.memory.data(), buf_[offset..offset + len])
+        if !this.dma(true, start_lba + done, run.to_u16()) {
+            return .Err(os.fs.error.FsError.WriteError)
+        }
+        done += run
+    }
+    .Ok(())
+}
+
+pub fn AhciDrive.sync(this: AhciDrive) needs { hw.Hw } {
+    if !this.flush() {
+        os.utils.bootlog.log("AHCI: drive ${this.id} flush failed\n")
+    }
+}
+
+pub fn detect(start_id: u8) -> Vec<os.drivers.block.BlockDevice> needs { hw.Hw } {
+    let started = os.utils.timer.uptime_ms()
+    let devices: Vec<os.drivers.block.BlockDevice> = Vec.new()
+    let controllers = os.drivers.pci.find_ahci_controllers()
+    if controllers.is_empty() {
+        return devices
+    }
+    let next_id = start_id
+    for controller in controllers {
+        os.utils.bootlog.log("AHCI: probing ABAR 0x${rs.hex(controller.abar, 0)}\n")
+        let irq_ok = controller.enable_msi(AHCI_VECTOR.to_u8())
+        if irq_ok && register_handler() {
+            os.utils.bootlog.log("AHCI: MSI vector 0x${rs.hex_upper(AHCI_VECTOR, 2)}, interrupt mode\n")
+        } else {
+            irq_ok = false
+            os.utils.bootlog.log("AHCI: MSI unavailable, polling mode\n")
+        }
+        let hba = os.drivers.ahci.regs.VolatileRegs.new(controller.abar)
+        let ghc = hba.read(os.drivers.ahci.regs.HBA_GHC)
+        if ghc & os.drivers.ahci.regs.HBA_GHC_AE == 0 {
+            hba.write(os.drivers.ahci.regs.HBA_GHC, ghc | os.drivers.ahci.regs.HBA_GHC_AE)
+        }
+        if irq_ok {
+            hba.write(os.drivers.ahci.regs.HBA_GHC, hba.read(os.drivers.ahci.regs.HBA_GHC) | os.drivers.ahci.regs.HBA_GHC_IE)
+        }
+        let implemented = hba.read(os.drivers.ahci.regs.HBA_PI)
+        os.utils.bootlog.log("AHCI: ports implemented mask 0x${rs.hex((implemented).to_u64(), 8)}\n")
+        for port_index in 0..32u32 {
+            if implemented & 1u32 << port_index == 0 {
+                continue
+            }
+            let port_base = controller.abar + os.drivers.ahci.regs.PORT_REGS_OFFSET + port_index.to_u64() * os.drivers.ahci.regs.PORT_STRIDE
+            let regs = os.drivers.ahci.regs.VolatileRegs.new(port_base)
+            let .Some(memory) = PortMemory.new() else {
+                os.utils.bootlog.log("AHCI: port ${port_index}: no memory for command structures\n")
+                continue
+            }
+            if irq_ok {
+                regs.write(os.drivers.ahci.regs.PORT_IE, os.drivers.ahci.regs.PORT_IE_DHRE)
+                hw.quiet({ => PORT_IS_ADDRS.with({ mut g => g.push(port_base + os.drivers.ahci.regs.PORT_IS) }) })
+            }
+            if AhciDrive.init(move regs, move memory, next_id, port_index) is .Some(drive) {
+                os.utils.bootlog.log("AHCI: SATA drive on port ${port_index}: ${drive.model()} (${drive.sectors()} sectors)\n")
+                devices.push(os.drivers.block.BlockDevice.new(next_id, drive.model(), .Ahci(drive)))
+                next_id += 1
+            }
+        }
+    }
+    os.utils.bootlog.log("AHCI: probe done in ${os.utils.timer.uptime_ms().wrapping_sub(started)} ms\n")
+    devices
+}
+
+/// Clears what each port reports, so that the controller lowers its interrupt.
+pub fn on_interrupt() needs { hw.Hw } {
+    PORT_IS_ADDRS.with({ mut ports =>
+        for addr in ports {
+            let pending = hw.Hw.r32(addr)
+            if pending != 0 {
+                hw.Hw.w32(addr, pending)
+            }
+        }
+    })
+}
+

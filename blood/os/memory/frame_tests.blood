@@ -1,0 +1,260 @@
+namespace os.memory.frame
+
+priv const PAGES: u64 = 8
+
+/// A block of real memory to hand out; `release` ends it.
+priv struct Arena {
+    ptr: u64
+    pages: u64
+}
+
+priv fn Arena.new() -> Arena needs { hw.Hw } {
+    Arena { ptr: hw.Hw.dma_alloc(PAGES * 4096, 4096), pages: PAGES }
+}
+
+priv fn Arena.large() -> Arena needs { hw.Hw } {
+    Arena { ptr: hw.Hw.dma_alloc(LARGE_PAGES * LARGE_BLOCK_BYTES, LARGE_BLOCK_BYTES), pages: LARGE_PAGES * LARGE_BLOCK_PAGES }
+}
+
+priv fn Arena.region(this: Arena) -> PhysicalMemoryRegion {
+    PhysicalMemoryRegion { start: this.ptr, pages: this.pages }
+}
+
+priv fn Arena.release(this: Arena) needs { hw.Hw } {
+    hw.Hw.dma_free(this.ptr)
+}
+
+priv fn allocator_of(arena: Arena) -> FrameAllocator needs { hw.Hw } {
+    let allocator = FrameAllocator.empty()
+    allocator.init([arena.region()], .None)
+    allocator
+}
+
+priv const LARGE_PAGES: u64 = 4
+
+test "large pages are aligned and distinct" {
+    provide { hw.Hw } {
+        let arena = Arena.large()
+        let allocator = allocator_of(arena)
+        let first = rs.unwrap(allocator.allocate_large_page())
+        let second = rs.unwrap(allocator.allocate_large_page())
+        assert first % LARGE_BLOCK_BYTES == 0
+        assert second % LARGE_BLOCK_BYTES == 0
+        assert first != second
+        let base = arena.ptr
+        assert (first >= base && first + LARGE_BLOCK_BYTES <= base + 4 * LARGE_BLOCK_BYTES)
+        assert (second >= base && second + LARGE_BLOCK_BYTES <= base + 4 * LARGE_BLOCK_BYTES)
+        assert allocator.stats().allocated == 2 * LARGE_BLOCK_PAGES
+        arena.release()
+    }
+}
+
+test "large page grows down from the top" {
+    provide { hw.Hw } {
+        let arena = Arena.large()
+        let allocator = allocator_of(arena)
+        let block = rs.unwrap(allocator.allocate_large_page())
+        assert block == arena.ptr + 3 * LARGE_BLOCK_BYTES
+        arena.release()
+    }
+}
+
+test "bump allocation stops at the large pool" {
+    provide { hw.Hw } {
+        let arena = Arena.large()
+        let allocator = allocator_of(arena)
+        rs.unwrap(allocator.allocate_large_page())
+        let free_pages = 3 * LARGE_BLOCK_PAGES
+        for index in 0..free_pages {
+            let frame = rs.unwrap(allocator.allocate_frame())
+            assert frame == arena.ptr + index * PAGE_SIZE
+        }
+        assert allocator.allocate_frame() == .None
+        assert allocator.stats().allocated == 4 * LARGE_BLOCK_PAGES
+        arena.release()
+    }
+}
+
+test "freed large page is reused" {
+    provide { hw.Hw } {
+        let arena = Arena.large()
+        let allocator = allocator_of(arena)
+        let block = rs.unwrap(allocator.allocate_large_page())
+        assert allocator.deallocate_large_page(block)
+        assert allocator.stats().allocated == 0
+        assert rs.unwrap(allocator.allocate_large_page()) == block
+        assert allocator.stats().allocated == LARGE_BLOCK_PAGES
+        arena.release()
+    }
+}
+
+test "large pool is bounded by the region" {
+    provide { hw.Hw } {
+        let arena = Arena.large()
+        let allocator = allocator_of(arena)
+        for _ in 0..LARGE_PAGES {
+            assert allocator.allocate_large_page().is_some()
+        }
+        assert allocator.allocate_large_page() == .None
+        assert allocator.allocate_frame() == .None
+        arena.release()
+    }
+}
+
+test "deallocate large rejects foreign blocks" {
+    provide { hw.Hw } {
+        let arena = Arena.large()
+        let allocator = allocator_of(arena)
+        assert !allocator.deallocate_large_page(arena.ptr - PAGE_SIZE * 512)
+        let unaligned = (arena.ptr + PAGE_SIZE)
+        assert !allocator.deallocate_large_page(unaligned)
+        arena.release()
+    }
+}
+
+test "init resets the large pool" {
+    provide { hw.Hw } {
+        let arena = Arena.large()
+        let allocator = allocator_of(arena)
+        for _ in 0..LARGE_PAGES {
+            assert allocator.allocate_large_page().is_some()
+        }
+        allocator.init([arena.region()], .None)
+        assert allocator.stats().allocated == 0
+        assert rs.unwrap(allocator.allocate_large_page()) == arena.ptr + 3 * LARGE_BLOCK_BYTES
+        arena.release()
+    }
+}
+
+test "bump allocation is sequential" {
+    provide { hw.Hw } {
+        let arena = Arena.new()
+        let allocator = allocator_of(arena)
+        let first = rs.unwrap(allocator.allocate_frame())
+        let second = rs.unwrap(allocator.allocate_frame())
+        assert first == arena.ptr
+        assert second == first + 4096
+        assert allocator.stats().allocated == 2
+        arena.release()
+    }
+}
+
+test "zeroed frame clears previous contents" {
+    provide { hw.Hw } {
+        let arena = Arena.new()
+        let allocator = allocator_of(arena)
+        hw.Hw.mem_fill(arena.ptr, 0xAA, PAGES * 4096)
+        let frame = rs.unwrap(allocator.allocate_zeroed_frame())
+        let bytes = hw.bytes(frame, 4096)
+        assert rs.all(bytes, { byte => byte == 0 })
+        arena.release()
+    }
+}
+
+test "freed frames are reused lifo" {
+    provide { hw.Hw } {
+        let arena = Arena.new()
+        let allocator = allocator_of(arena)
+        let first = rs.unwrap(allocator.allocate_frame())
+        let second = rs.unwrap(allocator.allocate_frame())
+        assert allocator.deallocate_frame(first)
+        assert allocator.deallocate_frame(second)
+        assert rs.unwrap(allocator.allocate_frame()) == second
+        assert rs.unwrap(allocator.allocate_frame()) == first
+        let stats = allocator.stats()
+        assert stats.allocated == 2
+        assert stats.free == PAGES - 2
+        arena.release()
+    }
+}
+
+test "deallocate rejects foreign or unaligned frames" {
+    provide { hw.Hw } {
+        let arena = Arena.new()
+        let allocator = allocator_of(arena)
+        assert !allocator.deallocate_frame(arena.ptr - PAGE_SIZE * 512)
+        assert !allocator.deallocate_frame((arena.ptr + 1))
+        arena.release()
+    }
+}
+
+test "contiguous allocation skips nothing" {
+    provide { hw.Hw } {
+        let arena = Arena.new()
+        let allocator = allocator_of(arena)
+        let block = rs.unwrap(allocator.allocate_contiguous_frames(4))
+        assert block == arena.ptr
+        let next = rs.unwrap(allocator.allocate_frame())
+        assert next == block + 4u64 * 4096
+        assert allocator.stats().allocated == 5
+        arena.release()
+    }
+}
+
+test "stats report region capacity" {
+    provide { hw.Hw } {
+        let arena = Arena.new()
+        let allocator = allocator_of(arena)
+        let stats = allocator.stats()
+        assert stats.total == PAGES
+        assert stats.allocated == 0
+        assert stats.free == PAGES
+        arena.release()
+    }
+}
+
+test "init clears previous state" {
+    provide { hw.Hw } {
+        let arena = Arena.new()
+        let allocator = allocator_of(arena)
+        let frame = rs.unwrap(allocator.allocate_frame())
+        assert allocator.deallocate_frame(frame)
+        allocator.init([arena.region()], .None)
+        let stats = allocator.stats()
+        assert stats.allocated == 0
+        assert stats.free == PAGES
+        arena.release()
+    }
+}
+
+test "legacy low page is never allocated" {
+    provide { hw.Hw } {
+        let allocator = FrameAllocator.empty()
+        allocator.init([PhysicalMemoryRegion { start: 0, pages: 4 }], .None)
+        assert allocator.stats().total == 3
+        assert rs.unwrap(allocator.allocate_frame()) == PAGE_SIZE
+    }
+}
+
+test "region above legacy page is untouched" {
+    provide { hw.Hw } {
+        let allocator = FrameAllocator.empty()
+        allocator.init([PhysicalMemoryRegion { start: PAGE_SIZE, pages: 4 }], .None)
+        assert allocator.stats().total == 4
+        assert rs.unwrap(allocator.allocate_frame()) == PAGE_SIZE
+    }
+}
+
+test "reserved low page is removed from the bump region" {
+    provide { hw.Hw } {
+        let allocator = FrameAllocator.empty()
+        allocator.init([PhysicalMemoryRegion { start: PAGE_SIZE, pages: 4 }], .Some(0x2000))
+        assert allocator.take_low_page() == .Some(0x2000)
+        assert allocator.take_low_page() == .None
+        assert allocator.stats().total == 3
+        assert rs.unwrap(allocator.allocate_frame()) == PAGE_SIZE
+        assert rs.unwrap(allocator.allocate_frame()) == 0x3000
+        assert rs.unwrap(allocator.allocate_frame()) == 0x4000
+    }
+}
+
+test "a single page region disappears when reserved" {
+    provide { hw.Hw } {
+        let allocator = FrameAllocator.empty()
+        allocator.init([PhysicalMemoryRegion { start: PAGE_SIZE, pages: 1 }], .Some(PAGE_SIZE))
+        assert allocator.stats().total == 0
+        assert allocator.allocate_frame() == .None
+        assert allocator.take_low_page() == .Some(PAGE_SIZE)
+    }
+}
+

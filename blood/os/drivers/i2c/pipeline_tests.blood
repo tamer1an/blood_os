@@ -1,0 +1,37 @@
+namespace os.drivers.i2c.pipeline
+
+test "room never underflows" {
+    assert read_room(64, 0) == 64
+    assert read_room(64, 30) == 34
+    assert read_room(64, 64) == 0
+    assert read_room(64, 90) == 0
+}
+
+test "issues only into free fifo space" {
+    assert may_issue_read(64, 0, 356)
+    assert may_issue_read(64, 63, 356)
+    assert !may_issue_read(64, 64, 356)
+    assert !may_issue_read(0, 0, 356)
+}
+
+test "issues only needed bytes" {
+    assert may_issue_read(64, 0, 1)
+    assert !may_issue_read(64, 1, 1)
+    assert !may_issue_read(64, 0, 0)
+}
+
+test "completion requires stop and all bytes" {
+    assert transfer_complete(358, 358, 356, 356, true)
+    assert !transfer_complete(358, 358, 356, 356, false)
+    assert !transfer_complete(357, 358, 356, 356, true)
+    assert !transfer_complete(358, 358, 355, 356, true)
+    assert transfer_complete(4, 4, 0, 0, true)
+}
+
+test "short read detected only after stop" {
+    assert transfer_short(358, 358, 300, 356, true)
+    assert !transfer_short(358, 358, 300, 356, false)
+    assert !transfer_short(300, 358, 300, 356, true)
+    assert !transfer_short(358, 358, 356, 356, true)
+}
+

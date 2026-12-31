@@ -1,0 +1,40 @@
+/// One submission ring and its completion ring.
+namespace os.drivers.nvme.queue
+
+pub struct QueuePair {
+    pub sq: u64
+    pub cq: u64
+    pub size: u32
+    pub tail: u32
+    pub head: u32
+    /// The phase bit that marks an entry the controller has written in this lap.
+    pub phase: u8
+}
+
+pub fn QueuePair.new(sq: u64, cq: u64, size: u32) -> QueuePair {
+    QueuePair { sq, cq, size, tail: 0, head: 0, phase: 1 }
+}
+
+pub fn QueuePair.push(mut this: QueuePair, entry: os.drivers.nvme.regs.SubmissionEntry) needs { hw.Hw } {
+    let target = this.sq + this.tail.to_u64() * os.drivers.nvme.regs.QUEUE_ENTRY_SQ_BYTES
+    for i in 0..entry.f0.len() {
+        hw.Hw.w32(target + i * 4, entry.f0[i])
+    }
+    this.tail = (this.tail + 1) % this.size
+}
+
+pub fn QueuePair.pop(mut this: QueuePair) -> Option<os.drivers.nvme.regs.CompletionEntry> needs { hw.Hw } {
+    let from = this.cq + this.head.to_u64() * os.drivers.nvme.regs.QUEUE_ENTRY_CQ_BYTES
+    // The last word carries the phase bit; the others are valid only once it has flipped.
+    let last = hw.Hw.r32(from + 12)
+    if (last >> 16 & 1).to_u8() != this.phase {
+        return .None
+    }
+    hw.Hw.mfence()
+    let entry = os.drivers.nvme.regs.CompletionEntry { f0: [hw.Hw.r32(from), hw.Hw.r32(from + 4), hw.Hw.r32(from + 8), last] }
+    this.head = (this.head + 1) % this.size
+    if this.head == 0 {
+        this.phase ^= 1
+    }
+    .Some(entry)
+}

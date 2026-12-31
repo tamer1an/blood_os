@@ -1,0 +1,56 @@
+namespace os.memory.paging.table
+
+@derive(Copy)
+pub struct PageTable {
+    pub phys: u64
+}
+
+pub fn PageTable.allocate() -> Option<PageTable> needs { hw.Hw } {
+    let frame = os.memory.FRAME_ALLOCATOR.with({ mut g => g.allocate_zeroed_frame() })?
+    .Some(PageTable { phys: frame })
+}
+
+pub fn PageTable.from_phys(phys: u64) -> PageTable {
+    PageTable { phys }
+}
+
+pub fn PageTable.phys(this: PageTable) -> u64 {
+    this.phys
+}
+
+pub fn PageTable.entry(this: PageTable, index: u64) -> u64 needs { hw.Hw } {
+    hw.Hw.r64(this.ptr() + index * 8)
+}
+
+pub fn PageTable.set_entry(this: PageTable, index: u64, value: u64) needs { hw.Hw } {
+    {
+        hw.Hw.w64(this.ptr() + index * 8, value)
+    }
+}
+
+pub fn PageTable.is_present(this: PageTable, index: u64) -> bool needs { hw.Hw } {
+    this.entry(index) & os.memory.paging.layout.PRESENT != 0
+}
+
+pub fn PageTable.child(this: PageTable, index: u64) -> Option<PageTable> needs { hw.Hw } {
+    if this.is_present(index) {
+        .Some(PageTable.from_phys(this.entry(index) & os.memory.paging.layout.ADDR_MASK))
+    } else {
+        .None
+    }
+}
+
+pub fn PageTable.link(this: PageTable, index: u64, child: PageTable) needs { hw.Hw } {
+    this.set_entry(index, child.phys() | os.memory.paging.layout.PRESENT | os.memory.paging.layout.WRITABLE)
+}
+
+pub fn PageTable.link_user(this: PageTable, index: u64, child: PageTable) needs { hw.Hw } {
+    this.set_entry(index, child.phys() | os.memory.paging.layout.PRESENT | os.memory.paging.layout.WRITABLE | os.memory.paging.layout.USER)
+}
+
+pub fn PageTable.ptr(this: PageTable) -> u64 {
+    assert this.phys % 4096 == 0
+    this.phys
+}
+
+

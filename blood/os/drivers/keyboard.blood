@@ -1,0 +1,281 @@
+namespace os.drivers.keyboard
+
+priv const QUEUE_LIMIT: u64 = 16
+
+priv const PROBE_TIMEOUT_MS: u64 = 80
+
+priv const DEVICE_IDENTIFY: u8 = 0xF2
+
+priv const DEVICE_ACK: u8 = 0xFA
+
+priv const DEVICE_RESEND: u8 = 0xFE
+
+pub const ATTACHED: hw.AtomicBool = hw.AtomicBool { slot: 24 }
+
+pub const STATE: hw.Lock<KbdState> = hw.Lock<KbdState> { slot: 25, key: std.hot.box_key<KbdState>() }
+
+pub struct KbdState {
+    pub decoder: Ps2Decoder
+    pub queue: Vec<os.drivers.keys.Key>
+}
+
+pub struct Ps2Decoder {
+    pub shift: bool
+    pub extended: bool
+    pub ctrl: bool
+    pub alt: bool
+}
+
+priv fn numpad_scancode(code: u8) -> Option<os.drivers.keys.Numpad> {
+    .Some(match code {
+        0x47 => os.drivers.keys.Numpad.Num7
+        0x48 => os.drivers.keys.Numpad.Num8
+        0x49 => os.drivers.keys.Numpad.Num9
+        0x4B => os.drivers.keys.Numpad.Num4
+        0x4C => os.drivers.keys.Numpad.Num5
+        0x4D => os.drivers.keys.Numpad.Num6
+        0x4F => os.drivers.keys.Numpad.Num1
+        0x50 => os.drivers.keys.Numpad.Num2
+        0x51 => os.drivers.keys.Numpad.Num3
+        0x52 => os.drivers.keys.Numpad.Num0
+        0x53 => os.drivers.keys.Numpad.Dot
+        0x37 => os.drivers.keys.Numpad.Star
+        0x4A => os.drivers.keys.Numpad.Minus
+        0x4E => os.drivers.keys.Numpad.Plus
+        _ => return .None
+    })
+}
+
+pub fn Ps2Decoder.new() -> Ps2Decoder {
+    Ps2Decoder { shift: false, extended: false, ctrl: false, alt: false }
+}
+
+pub fn Ps2Decoder.decode(mut this: Ps2Decoder, scancode: u8) -> Option<os.drivers.keys.Key> needs { hw.Hw } {
+    if scancode == 0xE0 {
+        this.extended = true
+        return .None
+    }
+    if this.extended {
+        this.extended = false
+        return match scancode {
+            0x1D => {
+                this.ctrl = true
+                .None
+            }
+            0x9D => {
+                this.ctrl = false
+                .None
+            }
+            0x38 => {
+                let _ = this.press_alt()
+                .None
+            }
+            0xB8 => {
+                this.alt = false
+                .None
+            }
+            0x48 => .Some(if this.ctrl {
+                os.drivers.keys.Key.PageUp
+            } else {
+                os.drivers.keys.Key.Up
+            })
+            0x50 => .Some(if this.ctrl {
+                os.drivers.keys.Key.PageDown
+            } else {
+                os.drivers.keys.Key.Down
+            })
+            0x4B => .Some(os.drivers.keys.Key.Left)
+            0x4D => .Some(os.drivers.keys.Key.Right)
+            0x47 => .Some(os.drivers.keys.Key.Home)
+            0x4F => .Some(os.drivers.keys.Key.End)
+            0x49 => .Some(os.drivers.keys.Key.PageUp)
+            0x51 => .Some(os.drivers.keys.Key.PageDown)
+            0x53 => .Some(os.drivers.keys.Key.Delete)
+            0x1C => os.drivers.keys.numpad_key(os.drivers.keys.Numpad.Enter, os.drivers.led_state.num())
+            0x35 => os.drivers.keys.numpad_key(os.drivers.keys.Numpad.Slash, os.drivers.led_state.num())
+            _ => .None
+        }
+    }
+    match scancode {
+        0x2A | 0x36 => rs.then_some(this.press_shift(), os.drivers.keys.Key.Layout)
+        0xAA | 0xB6 => {
+            this.shift = false
+            .None
+        }
+        0x38 => rs.then_some(this.press_alt(), os.drivers.keys.Key.Layout)
+        0xB8 => {
+            this.alt = false
+            .None
+        }
+        0x01 => .Some(os.drivers.keys.Key.Escape)
+        0x0F if !this.alt => .Some(os.drivers.keys.Key.Tab)
+        0x3A => {
+            os.drivers.led_state.toggle_caps()
+            .None
+        }
+        0x45 => {
+            os.drivers.led_state.toggle_num()
+            .None
+        }
+        0x46 => {
+            os.drivers.led_state.toggle_scroll()
+            .None
+        }
+        0x1D => {
+            this.ctrl = true
+            .None
+        }
+        0x9D => {
+            this.ctrl = false
+            .None
+        }
+        0x0E if !this.ctrl => .Some(os.drivers.keys.Key.Backspace)
+        0x1C if !this.ctrl => .Some(os.drivers.keys.Key.Enter)
+        0x57 => .Some(os.drivers.keys.Key.F11)
+        code if code < 0x80 => {
+            if this.ctrl {
+                match code {
+                    0x2E => .Some(os.drivers.keys.Key.Copy)
+                    0x2F => .Some(os.drivers.keys.Key.Paste)
+                    0x1F => .Some(os.drivers.keys.Key.Save)
+                    _ => .None
+                }
+            } else if numpad_scancode(code) is .Some(pad) {
+                os.drivers.keys.numpad_key(pad, os.drivers.led_state.num())
+            } else {
+                this.map_scancode(code).map({ move x => os.drivers.keys.Key.Char(move x) })
+            }
+        }
+        _ => .None
+    }
+}
+
+pub fn Ps2Decoder.press_shift(mut this: Ps2Decoder) -> bool needs { hw.Hw } {
+    if this.shift {
+        return false
+    }
+    this.shift = true
+    if this.alt {
+        let _ = os.drivers.keymap.cycle_layout()
+        return true
+    }
+    false
+}
+
+pub fn Ps2Decoder.press_alt(mut this: Ps2Decoder) -> bool needs { hw.Hw } {
+    if this.alt {
+        return false
+    }
+    this.alt = true
+    if this.shift {
+        let _ = os.drivers.keymap.cycle_layout()
+        return true
+    }
+    false
+}
+
+pub fn Ps2Decoder.map_scancode(this: Ps2Decoder, code: u8) -> Option<u32> needs { hw.Hw } {
+    let physical = os.drivers.keymap.ps2_physical(code)?
+    .Some(os.drivers.keymap.char_for(os.drivers.keymap.layout(), physical, this.shift, os.drivers.led_state.caps()))
+}
+
+
+pub fn probe() -> bool needs { hw.Hw } {
+    let found = probe_device()
+    ATTACHED.store(found)
+    if found {
+        os.drivers.ps2_leds.sync()
+    }
+    found
+}
+
+priv fn probe_device() -> bool needs { hw.Hw } {
+    if !os.drivers.ps2.write_command(os.drivers.ps2.CMD_ENABLE_KEYBOARD) {
+        return false
+    }
+    let deadline = os.utils.timer.deadline_ms(PROBE_TIMEOUT_MS)
+    let resend: i32 = 0
+    if !os.drivers.ps2.write_data(DEVICE_IDENTIFY) {
+        return false
+    }
+    loop {
+        let .Some(byte) = os.drivers.ps2.read_device_byte(deadline, false) else {
+            return false
+        }
+        match byte {
+            DEVICE_ACK => {
+                let id: [u8; 2] = [0u8; 2]
+                let got: u64 = 0u64
+                while got < id.len() {
+                    let .Some(value) = os.drivers.ps2.read_device_byte(deadline, false) else {
+                        break
+                    }
+                    id[got] = value
+                    got += 1
+                }
+                if got == id.len() && id[0] == 0xAB {
+                    os.utils.bootlog.log("KEYBOARD: PS/2 identify 0x${rs.hex((id[0]).to_u64(), 2)} 0x${rs.hex((id[1]).to_u64(), 2)}\n")
+                    return true
+                }
+                os.utils.bootlog.log("KEYBOARD: PS/2 identify incomplete, ${got} byte(s)\n")
+                return false
+            }
+            DEVICE_RESEND if resend == 0 => {
+                resend += 1
+                if !os.drivers.ps2.write_data(DEVICE_IDENTIFY) {
+                    return false
+                }
+            }
+            DEVICE_RESEND | 0x00 => return false
+            _ => {}
+        }
+    }
+}
+
+pub fn present() -> bool needs { hw.Hw } {
+    ATTACHED.load()
+}
+
+pub fn shift_held() -> bool needs { hw.Hw } {
+    hw.quiet({ => let (state_lease, state) = STATE.lock()
+        defer STATE.unlock(move state_lease, move state)
+        state.drain_bytes()
+        state.decoder.shift })
+}
+
+pub fn poll() -> Option<os.drivers.keys.Key> needs { hw.Hw } {
+    hw.quiet({ => let key: Option<os.drivers.keys.Key> = {
+            let (state_lease, state) = STATE.lock()
+            defer STATE.unlock(move state_lease, move state)
+            state.drain_bytes()
+            rs.pop_front(mut state.queue)
+        }
+        if ATTACHED.load() {
+            os.drivers.ps2_leds.sync()
+        }
+        key })
+}
+
+pub fn flush() needs { hw.Hw } {
+    hw.quiet({ => os.drivers.ps2.drain()
+        os.drivers.ps2.flush_keyboard()
+        let (state_lease, state) = STATE.lock()
+        defer STATE.unlock(move state_lease, move state)
+        state.decoder.extended = false
+        state.decoder.ctrl = false
+        state.decoder.alt = false
+        state.queue.clear() })
+}
+
+pub fn KbdState.drain_bytes(mut this: KbdState) needs { hw.Hw } {
+    os.drivers.ps2.drain()
+    while os.drivers.ps2.take_keyboard_byte() is .Some(scancode) {
+        if this.decoder.decode(scancode) is .Some(key) {
+            if this.queue.len() < QUEUE_LIMIT {
+                this.queue.push(key)
+            }
+        }
+    }
+}
+
+

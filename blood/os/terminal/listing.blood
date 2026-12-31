@@ -1,0 +1,8 @@
+namespace os.terminal.listing
+
+pub fn layout(items: [common.listing.Item], total_chars: u64) -> Vec<(str, common.listing.RowKind)> {
+    let rows: Vec<(str, common.listing.RowKind)> = Vec.new()
+    common.listing.layout_rows(items, total_chars, { text, kind => rows.push((text.clone(), kind)) })
+    rows
+}
+

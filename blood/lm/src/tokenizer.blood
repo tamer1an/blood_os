@@ -156,8 +156,8 @@ pub fn Tokenizer.from_gguf<S: lm.source.TensorSource>(gguf: lm.gguf.Gguf<S>) -> 
             let index: std.BTreeMap<str, u32> = rs.btree_from([(tokens[i1].clone(), i1.to_u32()) for i1 in 0..tokens.len()])
             for byte in 0..256u64 {
                 let symbol: u32 = rs.char_from_u32(byte_chars[byte]).ok_or(TokenizerError.MissingByteToken(byte.to_u8()))?
-                let TODO_MUT_text = std.text.from_scalar(symbol)
-                byte_ids[byte] = index.get_cloned(TODO_MUT_text)
+                let symbol_text = std.text.from_scalar(symbol)
+                byte_ids[byte] = index.get_cloned(symbol_text)
             }
             let entries: Vec<lm.tokenizer.bpe.MergeEntry> = Vec.with_capacity(merge_lines.len())
             for rank in 0..merge_lines.len() {

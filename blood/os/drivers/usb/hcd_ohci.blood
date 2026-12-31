@@ -1,0 +1,892 @@
+namespace os.drivers.usb.hcd_ohci
+
+priv const PAGE_HCCA: u64 = 0
+
+priv const PAGE_CONTROL: u64 = 1
+
+priv const PAGE_PIPES: u64 = 2
+
+priv const PAGE_BULK: u64 = 3
+
+priv const PAGE_COUNT: u64 = 4
+
+priv const CONTROL_ED: u64 = 0
+
+priv const CONTROL_TD_SETUP: u64 = 16
+
+priv const CONTROL_TD_DATA: u64 = 32
+
+priv const CONTROL_TD_STATUS: u64 = 48
+
+priv const CONTROL_TD_TAIL: u64 = 64
+
+priv const CONTROL_SETUP_BUF: u64 = 128
+
+priv const CONTROL_DATA_BUF: u64 = 256
+
+priv const CONTROL_DATA_BYTES: u64 = os.drivers.usb.dma.DMA_PAGE_BYTES - CONTROL_DATA_BUF
+
+priv const PIPE_TD_BASE: u64 = 128
+
+priv const PIPE_TD_STRIDE: u64 = 32
+
+priv const PIPE_BUF_BASE: u64 = 512
+
+priv const PIPE_BUF_BYTES: u64 = 256
+
+priv const RESET_TIMEOUT_MS: u64 = 500
+
+priv const CONTROL_TIMEOUT_MS: u64 = 1000
+
+priv const BULK_TIMEOUT_MS: u64 = 2000
+
+priv const PORT_RESET_HOLD_MS: u64 = 50
+
+priv const PORT_RESET_TIMEOUT_MS: u64 = 300
+
+priv const PORT_SETTLE_MS: u64 = 20
+
+priv const PORT_RETRY_DELAY_MS: u64 = 150
+
+@derive(Copy)
+pub struct OhciEndpoint {
+    pub address: u8
+    pub kind: os.drivers.usb.device.PipeKind
+    pub ed: u64
+    pub td: u64
+    pub tail: u64
+    pub buffer: u64
+    pub length: u64
+    pub interval: u64
+    pub direction: os.drivers.usb.ohci_desc.Direction
+    pub active: bool
+}
+
+pub struct OhciHost {
+    pub base: u64
+    pub location: (u8, u8, u8)
+    pub mem: os.drivers.usb.dma.DmaMemory
+    pub addresses: os.drivers.usb.pool.AddressPool
+    pub devices: Vec<os.drivers.usb.device.UsbDevice>
+    pub endpoints: Vec<OhciEndpoint>
+    pub claimed: u16
+    pub attach_reported: u16
+    pub ports: u64
+    pub budget: os.drivers.usb.Budget
+}
+
+pub fn OhciHost.label(this: OhciHost) -> str {
+    "${this.location.0}:${rs.hex_upper((this.location.1).to_u64(), 2)}.${this.location.2}"
+}
+
+pub fn OhciHost.read(this: OhciHost, offset: u64) -> u32 needs { hw.Hw } {
+    hw.Hw.r32(this.base + offset)
+}
+
+pub fn OhciHost.write(this: OhciHost, offset: u64, value: u32) needs { hw.Hw } {
+    hw.Hw.w32(this.base + offset, value)
+}
+
+pub fn OhciHost.wait_for(this: OhciHost, timeout_ms: u64, check: () -> bool) -> bool needs { hw.Hw } {
+    os.task.wait_until(timeout_ms, { => if check() {
+            .Some(true)
+        } else {
+            .None
+        } })
+}
+
+pub fn OhciHost.hcca(this: OhciHost) -> u64 {
+    this.mem.page(PAGE_HCCA)
+}
+
+pub fn OhciHost.control_page(this: OhciHost) -> u64 {
+    this.mem.page(PAGE_CONTROL)
+}
+
+pub fn OhciHost.pipe_page(this: OhciHost) -> u64 {
+    this.mem.page(PAGE_PIPES)
+}
+
+pub fn OhciHost.bulk_page(this: OhciHost) -> u64 {
+    this.mem.page(PAGE_BULK)
+}
+
+pub fn OhciHost.clear_done(this: OhciHost) needs { hw.Hw } {
+    os.drivers.usb.dma.write_dword_at(this.hcca() + os.drivers.usb.ohci_regs.HCCA_DONE_HEAD, 0)
+    this.write(os.drivers.usb.ohci_regs.REG_INTERRUPT_STATUS, os.drivers.usb.ohci_regs.INTERRUPT_WDH)
+}
+
+pub fn OhciHost.td_info(this: OhciHost, td: u64) -> u32 needs { hw.Hw } {
+    os.drivers.usb.dma.read_dword_at(td + os.drivers.usb.ohci_regs.TD_INFO)
+}
+
+pub fn OhciHost.td_current_buffer(this: OhciHost, td: u64) -> u32 needs { hw.Hw } {
+    os.drivers.usb.dma.read_dword_at(td + os.drivers.usb.ohci_regs.TD_CURRENT_BUFFER)
+}
+
+pub fn OhciHost.write_td(this: OhciHost, td: u64, info: u32, buffer: u64, length: u64, next: u64) needs { hw.Hw } {
+    let (current, end): (u32, u32) = if length == 0 {
+        (0, 0)
+    } else {
+        (buffer.to_u32(), (buffer + length - 1).to_u32())
+    }
+    os.drivers.usb.dma.write_dword_at(td + os.drivers.usb.ohci_regs.TD_INFO, info)
+    os.drivers.usb.dma.write_dword_at(td + os.drivers.usb.ohci_regs.TD_CURRENT_BUFFER, current)
+    os.drivers.usb.dma.write_dword_at(td + os.drivers.usb.ohci_regs.TD_NEXT, next.to_u32())
+    os.drivers.usb.dma.write_dword_at(td + os.drivers.usb.ohci_regs.TD_BUFFER_END, end)
+}
+
+pub fn OhciHost.write_ed(this: OhciHost, ed: u64, info: u32, head: u64, tail: u64, next: u64) needs { hw.Hw } {
+    os.drivers.usb.dma.write_dword_at(ed + os.drivers.usb.ohci_regs.ED_TAIL, tail.to_u32())
+    os.drivers.usb.dma.write_dword_at(ed + os.drivers.usb.ohci_regs.ED_NEXT, next.to_u32())
+    os.drivers.usb.dma.write_dword_at(ed + os.drivers.usb.ohci_regs.ED_INFO, info)
+    os.drivers.usb.dma.write_dword_at(ed + os.drivers.usb.ohci_regs.ED_HEAD, head.to_u32())
+}
+
+pub fn OhciHost.arm_endpoint(this: OhciHost, endpoint: OhciEndpoint, info: u32, buffer: u64, length: u64) needs { hw.Hw } {
+    os.drivers.usb.dma.write_dword_at(endpoint.tail + os.drivers.usb.ohci_regs.TD_INFO, 0)
+    os.drivers.usb.dma.write_dword_at(endpoint.tail + os.drivers.usb.ohci_regs.TD_CURRENT_BUFFER, 0)
+    os.drivers.usb.dma.write_dword_at(endpoint.tail + os.drivers.usb.ohci_regs.TD_NEXT, 0)
+    os.drivers.usb.dma.write_dword_at(endpoint.tail + os.drivers.usb.ohci_regs.TD_BUFFER_END, 0)
+    this.write_td(endpoint.td, info, buffer, length, endpoint.tail)
+    let head = os.drivers.usb.dma.read_dword_at(endpoint.ed + os.drivers.usb.ohci_regs.ED_HEAD)
+    os.drivers.usb.dma.write_dword_at(endpoint.ed + os.drivers.usb.ohci_regs.ED_HEAD, head & os.drivers.usb.ohci_desc.ED_TOGGLE | endpoint.td.to_u32())
+}
+
+pub fn OhciHost.clear_toggle(this: OhciHost, endpoint: OhciEndpoint) needs { hw.Hw } {
+    let head = os.drivers.usb.dma.read_dword_at(endpoint.ed + os.drivers.usb.ohci_regs.ED_HEAD)
+    os.drivers.usb.dma.write_dword_at(endpoint.ed + os.drivers.usb.ohci_regs.ED_HEAD, head & ~os.drivers.usb.ohci_desc.ED_TOGGLE)
+}
+
+pub fn OhciHost.usb_error(code: u8) -> os.drivers.usb.error.UsbError {
+    match code {
+        os.drivers.usb.ohci_desc.CC_STALL => os.drivers.usb.error.UsbError.Halted
+        os.drivers.usb.ohci_desc.CC_DEVICE_NOT_RESPONDING => os.drivers.usb.error.UsbError.NoDevice
+        os.drivers.usb.ohci_desc.CC_DATA_OVERRUN | os.drivers.usb.ohci_desc.CC_BUFFER_OVERRUN => os.drivers.usb.error.UsbError.Babble
+        os.drivers.usb.ohci_desc.CC_BUFFER_UNDERRUN => os.drivers.usb.error.UsbError.Buffer
+        _ => os.drivers.usb.error.UsbError.Transaction
+    }
+}
+
+pub fn OhciHost.dump_control(this: OhciHost, error: os.drivers.usb.error.UsbError) needs { hw.Hw } {
+    let page = this.control_page()
+    os.utils.bootlog.log("USB: OHCI ${this.label()} control error ${error}, HEAD 0x${rs.hex((this.read(os.drivers.usb.ohci_regs.REG_CONTROL_HEAD_ED)).to_u64(), 8)}, TDs 0x${rs.hex((this.td_info(page + CONTROL_TD_SETUP)).to_u64(), 8)} 0x${rs.hex((this.td_info(page + CONTROL_TD_DATA)).to_u64(), 8)} 0x${rs.hex((this.td_info(page + CONTROL_TD_STATUS)).to_u64(), 8)}, CONTROL 0x${rs.hex((this.read(os.drivers.usb.ohci_regs.REG_CONTROL)).to_u64(), 8)} COMMAND 0x${rs.hex((this.read(os.drivers.usb.ohci_regs.REG_COMMAND)).to_u64(), 8)} INTR 0x${rs.hex((this.read(os.drivers.usb.ohci_regs.REG_INTERRUPT_STATUS)).to_u64(), 8)}\n")
+}
+
+pub fn OhciHost.check_phase(this: OhciHost, td: u64, allow_underrun: bool, required: bool) -> Result<(), os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    let code = os.drivers.usb.ohci_desc.condition_code(this.td_info(td))
+    if code == os.drivers.usb.ohci_desc.CC_NOT_ACCESSED {
+        return if required {
+            .Err(os.drivers.usb.error.UsbError.Transaction)
+        } else {
+            .Ok(())
+        }
+    }
+    if code == 0 || allow_underrun && os.drivers.usb.ohci_desc.is_success(code) {
+        return .Ok(())
+    }
+    .Err(OhciHost.usb_error(code))
+}
+
+pub fn OhciHost.await_control(this: OhciHost, has_data: bool) -> Result<(), os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    let page = this.control_page()
+    let ed = page + CONTROL_ED
+    let status_td = page + CONTROL_TD_STATUS
+    let timeout = this.budget.control_timeout_ms(CONTROL_TIMEOUT_MS)
+    let completed = this.wait_for(timeout, { => let head = os.drivers.usb.dma.read_dword_at(ed + os.drivers.usb.ohci_regs.ED_HEAD)
+        head & os.drivers.usb.ohci_desc.ED_HALTED != 0 || os.drivers.usb.ohci_desc.condition_code(this.td_info(status_td)) != os.drivers.usb.ohci_desc.CC_NOT_ACCESSED })
+    if !completed {
+        this.dump_control(os.drivers.usb.error.UsbError.Timeout)
+        return .Err(os.drivers.usb.error.UsbError.Timeout)
+    }
+    let result: Result<(), os.drivers.usb.error.UsbError> = this.check_phase(page + CONTROL_TD_SETUP, false, true).and_then({ move _ =>
+        if has_data {
+            this.check_phase(page + CONTROL_TD_DATA, true, true)
+        } else {
+            .Ok(())
+        }
+    }).and_then({ move _ => this.check_phase(status_td, false, true) })
+    if result is .Err(error) {
+        this.dump_control(error)
+        return .Err(error)
+    }
+    .Ok(())
+}
+
+pub fn OhciHost.control_transfer(
+    this: OhciHost,
+    target: os.drivers.usb.device.UsbTarget,
+    setup: os.drivers.usb.protocol.SetupPacket,
+    data_out: [u8],
+    mut data_in: [u8],
+) -> Result<(), os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    if data_out.len() > CONTROL_DATA_BYTES || data_in.len() > CONTROL_DATA_BYTES {
+        return .Err(os.drivers.usb.error.UsbError.Buffer)
+    }
+    let page = this.control_page()
+    let setup_buffer = page + CONTROL_SETUP_BUF
+    let data_buffer = page + CONTROL_DATA_BUF
+    let v1 = setup.encode()
+    for index in 0..v1.len() {
+        let byte = v1[index]
+        hw.Hw.w8(setup_buffer + index, byte)
+    }
+    for index in 0..data_out.len() {
+        hw.Hw.w8(data_buffer + index, data_out[index])
+    }
+    let data_length = if data_out.is_empty() { data_in.len() } else { data_out.len() }
+    let data_direction: Option<os.drivers.usb.ohci_desc.Direction> = if data_length == 0 {
+        .None
+    } else if !data_out.is_empty() {
+        .Some(os.drivers.usb.ohci_desc.Direction.Out)
+    } else {
+        .Some(os.drivers.usb.ohci_desc.Direction.In)
+    }
+    let status_direction: os.drivers.usb.ohci_desc.Direction = data_direction.map({ move x => os.drivers.usb.ohci_desc.Direction.flip(x) }).unwrap_or(os.drivers.usb.ohci_desc.Direction.In)
+    let tail_td = page + CONTROL_TD_TAIL
+    let status_td = page + CONTROL_TD_STATUS
+    let data_td = page + CONTROL_TD_DATA
+    let setup_td = page + CONTROL_TD_SETUP
+    this.write_td(tail_td, 0, 0, 0, 0)
+    this.write_td(status_td, os.drivers.usb.ohci_desc.status_info(status_direction), 0, 0, tail_td)
+    let after_setup: u64 = match data_direction {
+        .Some(direction) => {
+            this.write_td(data_td, os.drivers.usb.ohci_desc.data_info(direction), data_buffer, data_length, status_td)
+            data_td
+        }
+        .None => status_td
+    }
+    this.write_td(setup_td, os.drivers.usb.ohci_desc.setup_info(), setup_buffer, os.drivers.usb.protocol.SETUP_PACKET_SIZE, after_setup)
+    let info = os.drivers.usb.ohci_desc.endpoint_info(target.address, 0, .None, target.speed == os.drivers.usb.device.DeviceSpeed.Low, target.max_packet)
+    this.write_ed(page + CONTROL_ED, info, setup_td, tail_td, 0)
+    this.write(os.drivers.usb.ohci_regs.REG_COMMAND, os.drivers.usb.ohci_regs.COMMAND_CLF)
+    this.await_control(data_direction.is_some())?
+    this.clear_done()
+    if data_direction == .Some(os.drivers.usb.ohci_desc.Direction.In) {
+        let received = os.drivers.usb.ohci_desc.transferred(data_length, this.td_current_buffer(data_td), data_buffer)
+        for index in 0..std.num.min(data_in.len(), received) {
+            data_in[index] = hw.Hw.r8(data_buffer + index)
+        }
+    }
+    .Ok(())
+}
+
+pub fn OhciHost.await_endpoint(this: OhciHost, endpoint: OhciEndpoint, timeout_ms: u64) -> Result<(), os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    let completed = this.wait_for(timeout_ms, { => let head = os.drivers.usb.dma.read_dword_at(endpoint.ed + os.drivers.usb.ohci_regs.ED_HEAD)
+        head & os.drivers.usb.ohci_desc.ED_HALTED != 0 || os.drivers.usb.ohci_desc.condition_code(this.td_info(endpoint.td)) != os.drivers.usb.ohci_desc.CC_NOT_ACCESSED })
+    if !completed {
+        return .Err(os.drivers.usb.error.UsbError.Timeout)
+    }
+    let code = os.drivers.usb.ohci_desc.condition_code(this.td_info(endpoint.td))
+    if !os.drivers.usb.ohci_desc.is_success(code) {
+        return .Err(OhciHost.usb_error(code))
+    }
+    .Ok(())
+}
+
+pub fn OhciHost.interrupt_poll(this: OhciHost, endpoint: OhciEndpoint, mut out: [u8]) -> Result<Option<u64>, os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    let code = os.drivers.usb.ohci_desc.condition_code(this.td_info(endpoint.td))
+    if code == os.drivers.usb.ohci_desc.CC_NOT_ACCESSED {
+        return .Ok(.None)
+    }
+    let received = os.drivers.usb.ohci_desc.transferred(endpoint.length, this.td_current_buffer(endpoint.td), endpoint.buffer)
+    this.clear_done()
+    if !os.drivers.usb.ohci_desc.is_success(code) {
+        this.clear_toggle(endpoint)
+        this.arm_endpoint(endpoint, os.drivers.usb.ohci_desc.transfer_info(endpoint.direction), endpoint.buffer, endpoint.length)
+        return .Err(OhciHost.usb_error(code))
+    }
+    let count = std.num.min(received, out.len())
+    for index in 0..std.num.min(out.len(), count) {
+        out[index] = hw.Hw.r8(endpoint.buffer + index)
+    }
+    this.arm_endpoint(endpoint, os.drivers.usb.ohci_desc.transfer_info(endpoint.direction), endpoint.buffer, endpoint.length)
+    .Ok(.Some(count))
+}
+
+pub fn OhciHost.bulk_transfer(
+    this: OhciHost,
+    index: u8,
+    direction: os.drivers.usb.ohci_desc.Direction,
+    length: u64,
+    data: Option<[u8]>,
+) -> Result<u64, os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    let endpoint: OhciEndpoint = rs.at(this.endpoints, index.to_u64()).ok_or(os.drivers.usb.error.UsbError.NoDevice)?
+    if !endpoint.active {
+        return .Err(os.drivers.usb.error.UsbError.NoDevice)
+    }
+    if endpoint.direction != direction {
+        return .Err(os.drivers.usb.error.UsbError.Unsupported)
+    }
+    if length > os.drivers.usb.dma.DMA_PAGE_BYTES {
+        return .Err(os.drivers.usb.error.UsbError.Buffer)
+    }
+    let buffer = this.bulk_page()
+    if data is .Some(data) {
+        for offset in 0..data.len() {
+            let byte = data[offset]
+            hw.Hw.w8(buffer + offset, byte)
+        }
+    }
+    this.arm_endpoint(endpoint, os.drivers.usb.ohci_desc.transfer_info(direction), buffer, length)
+    this.write(os.drivers.usb.ohci_regs.REG_COMMAND, os.drivers.usb.ohci_regs.COMMAND_BLF)
+    if this.await_endpoint(endpoint, BULK_TIMEOUT_MS) is .Err(error) {
+        this.clear_toggle(endpoint)
+        return .Err(error)
+    }
+    let received: u64 = match direction {
+        os.drivers.usb.ohci_desc.Direction.Out => length
+        os.drivers.usb.ohci_desc.Direction.In => os.drivers.usb.ohci_desc.transferred(length, this.td_current_buffer(endpoint.td), buffer)
+    }
+    this.clear_done()
+    .Ok(received)
+}
+
+pub fn OhciHost.reset(this: OhciHost) -> bool needs { hw.Hw } {
+    this.write(os.drivers.usb.ohci_regs.REG_INTERRUPT_DISABLE, os.drivers.usb.ohci_regs.INTERRUPT_ALL)
+    this.write(os.drivers.usb.ohci_regs.REG_INTERRUPT_STATUS, os.drivers.usb.ohci_regs.INTERRUPT_ALL)
+    this.write(os.drivers.usb.ohci_regs.REG_COMMAND, os.drivers.usb.ohci_regs.COMMAND_HCR)
+    if (!this.wait_for(RESET_TIMEOUT_MS, { => this.read(os.drivers.usb.ohci_regs.REG_COMMAND) & os.drivers.usb.ohci_regs.COMMAND_HCR == 0 })) {
+        os.utils.bootlog.log("USB: OHCI ${this.label()} controller reset timed out\n")
+        return false
+    }
+    true
+}
+
+pub fn OhciHost.start(this: OhciHost) -> bool needs { hw.Hw } {
+    os.drivers.usb.dma.write_dword_at(this.hcca() + os.drivers.usb.ohci_regs.HCCA_DONE_HEAD, 0)
+    for slot in 0..os.drivers.usb.ohci_desc.PERIODIC_SLOTS {
+        os.drivers.usb.dma.write_dword_at(this.hcca() + os.drivers.usb.ohci_regs.HCCA_INTERRUPT_TABLE + slot * 4, 0)
+    }
+    this.write(os.drivers.usb.ohci_regs.REG_HCCA, this.hcca().to_u32())
+    this.write(os.drivers.usb.ohci_regs.REG_FM_INTERVAL, os.drivers.usb.ohci_regs.FM_INTERVAL)
+    this.write(os.drivers.usb.ohci_regs.REG_PERIODIC_START, os.drivers.usb.ohci_regs.PERIODIC_START)
+    this.write(os.drivers.usb.ohci_regs.REG_LS_THRESHOLD, os.drivers.usb.ohci_regs.LS_THRESHOLD)
+    this.write(os.drivers.usb.ohci_regs.REG_CONTROL_HEAD_ED, 0)
+    this.write(os.drivers.usb.ohci_regs.REG_BULK_HEAD_ED, 0)
+    this.write(os.drivers.usb.ohci_regs.REG_INTERRUPT_DISABLE, os.drivers.usb.ohci_regs.INTERRUPT_ALL)
+    this.write(os.drivers.usb.ohci_regs.REG_CONTROL, os.drivers.usb.ohci_regs.CONTROL_CBSR | os.drivers.usb.ohci_regs.CONTROL_HCFS_OPERATIONAL)
+    if (!this.wait_for(RESET_TIMEOUT_MS, { => this.read(os.drivers.usb.ohci_regs.REG_CONTROL) & os.drivers.usb.ohci_regs.CONTROL_HCFS_MASK == os.drivers.usb.ohci_regs.CONTROL_HCFS_OPERATIONAL })) {
+        os.utils.bootlog.log("USB: OHCI ${this.label()} did not enter the operational state\n")
+        return false
+    }
+    true
+}
+
+pub fn OhciHost.init_control(this: OhciHost) needs { hw.Hw } {
+    let page = this.control_page()
+    let ed = page + CONTROL_ED
+    let tail = page + CONTROL_TD_TAIL
+    this.write_td(tail, 0, 0, 0, 0)
+    let info = os.drivers.usb.ohci_desc.endpoint_info(0, 0, .None, false, 8)
+    this.write_ed(ed, info, tail, tail, 0)
+    this.write(os.drivers.usb.ohci_regs.REG_CONTROL_HEAD_ED, ed.to_u32())
+    let control = this.read(os.drivers.usb.ohci_regs.REG_CONTROL)
+    this.write(os.drivers.usb.ohci_regs.REG_CONTROL, control | os.drivers.usb.ohci_regs.CONTROL_PLE | os.drivers.usb.ohci_regs.CONTROL_CLE | os.drivers.usb.ohci_regs.CONTROL_BLE)
+}
+
+pub fn OhciHost.power_ports(this: OhciHost) needs { hw.Hw } {
+    let descriptor = this.read(os.drivers.usb.ohci_regs.REG_RH_DESCRIPTOR_A)
+    if descriptor & os.drivers.usb.ohci_regs.RH_A_NPS != 0 {
+        return
+    }
+    if descriptor & os.drivers.usb.ohci_regs.RH_A_PSM != 0 {
+        for port in 0..this.ports {
+            this.write(this.port_register(port), os.drivers.usb.ohci_regs.RH_PS_PPS)
+        }
+    } else {
+        this.write(os.drivers.usb.ohci_regs.REG_RH_STATUS, os.drivers.usb.ohci_regs.RH_HS_LPSC)
+    }
+    let good_ms = std.num.max(((descriptor >> os.drivers.usb.ohci_regs.RH_A_POTPGT_SHIFT & 0xff).to_u64() * 2), 100)
+    os.drivers.usb.delay_ms(good_ms)
+}
+
+pub fn OhciHost.port_register(this: OhciHost, port: u64) -> u64 {
+    os.drivers.usb.ohci_regs.REG_RH_PORT_BASE + port * 4
+}
+
+pub fn OhciHost.reset_port(this: OhciHost, port: u64) -> Option<(os.drivers.usb.device.DeviceSpeed, u32)> needs { hw.Hw } {
+    let register = this.port_register(port)
+    if this.read(register) & os.drivers.usb.ohci_regs.RH_PS_CCS == 0 {
+        return .None
+    }
+    this.write(register, os.drivers.usb.ohci_regs.RH_PS_PRS | os.drivers.usb.ohci_regs.RH_PS_CLEAR_CHANGES)
+    os.drivers.usb.delay_ms(PORT_RESET_HOLD_MS)
+    if (!this.wait_for(PORT_RESET_TIMEOUT_MS, { => this.read(register) & os.drivers.usb.ohci_regs.RH_PS_PRS == 0 })) {
+        os.utils.bootlog.log("USB: OHCI ${this.label()} port ${port}: reset did not complete, status 0x${rs.hex((this.read(register)).to_u64(), 8)}\n")
+        return .None
+    }
+    let status = this.read(register)
+    this.write(register, status & os.drivers.usb.ohci_regs.RH_PS_CLEAR_CHANGES)
+    if status & os.drivers.usb.ohci_regs.RH_PS_CCS == 0 {
+        return .None
+    }
+    if status & os.drivers.usb.ohci_regs.RH_PS_PES == 0 {
+        this.write(register, os.drivers.usb.ohci_regs.RH_PS_PES)
+        os.drivers.usb.delay_ms(PORT_SETTLE_MS)
+        status = this.read(register)
+    }
+    let speed: os.drivers.usb.device.DeviceSpeed = if status & os.drivers.usb.ohci_regs.RH_PS_LSDA != 0 {
+        os.drivers.usb.device.DeviceSpeed.Low
+    } else {
+        os.drivers.usb.device.DeviceSpeed.Full
+    }
+    .Some((speed, status))
+}
+
+pub fn OhciHost.trace_ports(this: OhciHost) needs { hw.Hw } {
+    let snapshot: str = rs.empty_str()
+    let connected: i32 = 0
+    for port in 0..this.ports {
+        let status = this.read(this.port_register(port))
+        if status & os.drivers.usb.ohci_regs.RH_PS_CCS != 0 {
+            connected += 1
+        }
+        if port > 0 {
+            snapshot.push_scalar(' ')
+        }
+        snapshot.push(rs.hex((status).to_u64(), 8))
+    }
+    os.utils.bootlog.log("USB: OHCI ${this.label()} ports: ${snapshot}, ${connected} connected\n")
+}
+
+pub fn OhciHost.scan_ports(mut this: OhciHost, progress: () -> ()) needs { hw.Hw } {
+    let label = this.label()
+    for port in 0..this.ports {
+        if this.budget.expired() {
+            os.utils.bootlog.log("USB: OHCI ${label} scan budget exhausted, ${this.ports - port} port(s) not scanned\n")
+            break
+        }
+        let status = this.read(this.port_register(port))
+        if status & os.drivers.usb.ohci_regs.RH_PS_CCS == 0 {
+            this.claimed &= ~(1u16 << port.to_u16())
+            continue
+        }
+        if this.claimed & 1u16 << port.to_u16() != 0 {
+            continue
+        }
+        let .Some((speed, status)) = this.reset_port(port) else {
+            os.utils.bootlog.log("USB: OHCI ${label} port ${port}: device left during reset\n")
+            continue
+        }
+        os.utils.bootlog.log("USB: OHCI ${label} port ${port}: ${speed.name()}-speed device connected, STATUS 0x${rs.hex((status).to_u64(), 8)}\n")
+        match as_host(mut this, { mut host => os.drivers.usb.enumerate.enumerate(mut host, speed, .None, port.to_u8() + 1) }) {
+            .Ok(_) => { this.claimed |= 1u16 << port.to_u16() }
+            .Err(error) => {
+                os.utils.bootlog.log("USB: OHCI ${label} port ${port}: enumeration failed: ${error}\n")
+                os.drivers.usb.delay_ms(PORT_RETRY_DELAY_MS)
+                progress()
+                if this.reset_port(port) is .Some((speed, _)) {
+                    os.drivers.usb.delay_ms(PORT_SETTLE_MS)
+                    match as_host(mut this, { mut host => os.drivers.usb.enumerate.enumerate(mut host, speed, .None, port.to_u8() + 1) }) {
+                        .Ok(_) => { this.claimed |= 1u16 << port.to_u16() }
+                        .Err(error) => os.utils.bootlog.log("USB: OHCI ${label} port ${port}: enumeration retry failed: ${error}\n")
+                    }
+                }
+            }
+        }
+        progress()
+    }
+}
+
+pub fn OhciHost.endpoint_interval(this: OhciHost, ed: u64) -> u64 {
+    for endpoint in this.endpoints {
+        if endpoint.ed == ed {
+            return endpoint.interval
+        }
+    }
+    os.drivers.usb.ohci_desc.PERIODIC_SLOTS
+}
+
+pub fn OhciHost.link_periodic(this: OhciHost, index: u64) needs { hw.Hw } {
+    let endpoint = this.endpoints[index]
+    let slot: u64 = 0
+    while slot < os.drivers.usb.ohci_desc.PERIODIC_SLOTS {
+        let link = this.hcca() + os.drivers.usb.ohci_regs.HCCA_INTERRUPT_TABLE + slot * 4
+        loop {
+            let here = os.drivers.usb.dma.read_dword_at(link) & ~0x0f
+            if here == 0 || here.to_u64() == endpoint.ed {
+                break
+            }
+            if endpoint.interval > this.endpoint_interval(here.to_u64()) {
+                break
+            }
+            link = here.to_u64() + os.drivers.usb.ohci_regs.ED_NEXT
+        }
+        let here = os.drivers.usb.dma.read_dword_at(link) & ~0x0f
+        if here.to_u64() != endpoint.ed {
+            os.drivers.usb.dma.write_dword_at(endpoint.ed + os.drivers.usb.ohci_regs.ED_NEXT, here)
+            os.drivers.usb.dma.write_dword_at(link, endpoint.ed.to_u32())
+        }
+        slot += endpoint.interval
+    }
+}
+
+pub fn OhciHost.link_bulk(this: OhciHost, ed: u64) needs { hw.Hw } {
+    let here = this.read(os.drivers.usb.ohci_regs.REG_BULK_HEAD_ED)
+    if here == 0 {
+        this.write(os.drivers.usb.ohci_regs.REG_BULK_HEAD_ED, ed.to_u32())
+        return
+    }
+    loop {
+        let next = os.drivers.usb.dma.read_dword_at(here.to_u64() + os.drivers.usb.ohci_regs.ED_NEXT)
+        if next == 0 {
+            os.drivers.usb.dma.write_dword_at(here.to_u64() + os.drivers.usb.ohci_regs.ED_NEXT, ed.to_u32())
+            return
+        }
+        here = next
+    }
+}
+
+pub fn OhciHost.unlink_bulk(this: OhciHost, ed: u64) needs { hw.Hw } {
+    let head = (this.read(os.drivers.usb.ohci_regs.REG_BULK_HEAD_ED) & ~0x0f).to_u64()
+    if head == ed {
+        this.write(os.drivers.usb.ohci_regs.REG_BULK_HEAD_ED, os.drivers.usb.dma.read_dword_at(ed + os.drivers.usb.ohci_regs.ED_NEXT))
+        return
+    }
+    let here = head
+    for _ in 0..=this.endpoints.len() {
+        if here == 0 {
+            return
+        }
+        let next = os.drivers.usb.dma.read_dword_at(here + os.drivers.usb.ohci_regs.ED_NEXT)
+        if (next & ~0x0f).to_u64() == ed {
+            os.drivers.usb.dma.write_dword_at(here + os.drivers.usb.ohci_regs.ED_NEXT, os.drivers.usb.dma.read_dword_at(ed + os.drivers.usb.ohci_regs.ED_NEXT))
+            return
+        }
+        here = (next & ~0x0f).to_u64()
+    }
+}
+
+pub fn OhciHost.unlink_periodic(this: OhciHost, ed: u64) needs { hw.Hw } {
+    for slot in 0..os.drivers.usb.ohci_desc.PERIODIC_SLOTS {
+        let link = this.hcca() + os.drivers.usb.ohci_regs.HCCA_INTERRUPT_TABLE + slot * 4
+        for _ in 0..=this.endpoints.len() {
+            let node = (os.drivers.usb.dma.read_dword_at(link) & ~0x0f).to_u64()
+            if node == 0 {
+                break
+            }
+            if node == ed {
+                os.drivers.usb.dma.write_dword_at(link, os.drivers.usb.dma.read_dword_at(ed + os.drivers.usb.ohci_regs.ED_NEXT))
+                break
+            }
+            link = node + os.drivers.usb.ohci_regs.ED_NEXT
+        }
+    }
+}
+
+pub fn OhciHost.allocate_endpoint(
+    mut this: OhciHost,
+    target: os.drivers.usb.device.UsbTarget,
+    endpoint: u8,
+    max_packet: u16,
+    interval: u8,
+    kind: os.drivers.usb.device.PipeKind,
+) -> Option<u8> needs { hw.Hw } {
+    if kind == os.drivers.usb.device.PipeKind.Interrupt && endpoint & 0x80 == 0 {
+        return .None
+    }
+    let existing = rs.position(this.endpoints, { entry => !entry.active })
+    let index: u64 = match existing {
+        .Some(index) => index
+        .None => {
+            if this.endpoints.len() >= os.drivers.usb.device.MAX_PIPES {
+                return .None
+            }
+            this.endpoints.len()
+        }
+    }
+    let ed = this.pipe_page() + index * os.drivers.usb.ohci_regs.ED_SIZE
+    let td = this.pipe_page() + PIPE_TD_BASE + index * PIPE_TD_STRIDE
+    let tail = td + os.drivers.usb.ohci_regs.TD_SIZE
+    let direction: os.drivers.usb.ohci_desc.Direction = if endpoint & 0x80 != 0 {
+        os.drivers.usb.ohci_desc.Direction.In
+    } else {
+        os.drivers.usb.ohci_desc.Direction.Out
+    }
+    let low_speed = target.speed == os.drivers.usb.device.DeviceSpeed.Low
+    let info = os.drivers.usb.ohci_desc.endpoint_info(target.address, endpoint & 0x0f, .Some(direction), low_speed, max_packet)
+    let (buffer, length) = match kind {
+        os.drivers.usb.device.PipeKind.Interrupt => (this.pipe_page() + PIPE_BUF_BASE + index * PIPE_BUF_BYTES, std.num.clamp(max_packet.to_u64(), 1, PIPE_BUF_BYTES))
+        os.drivers.usb.device.PipeKind.Bulk => (this.bulk_page(), os.drivers.usb.dma.DMA_PAGE_BYTES)
+    }
+    this.write_td(tail, 0, 0, 0, 0)
+    this.write_ed(ed, info, tail, tail, 0)
+    let entry = OhciEndpoint {
+        address: target.address,
+        kind,
+        ed,
+        td,
+        tail,
+        buffer,
+        length,
+        interval: os.drivers.usb.ohci_desc.periodic_interval(interval),
+        direction,
+        active: true,
+    }
+    match existing {
+        .Some(index) => { this.endpoints[index] = entry }
+        .None => this.endpoints.push(entry)
+    }
+    match kind {
+        os.drivers.usb.device.PipeKind.Interrupt => {
+            this.link_periodic(index)
+            this.arm_endpoint(entry, os.drivers.usb.ohci_desc.transfer_info(direction), entry.buffer, entry.length)
+        }
+        os.drivers.usb.device.PipeKind.Bulk => this.link_bulk(ed)
+    }
+    .Some(index.to_u8())
+}
+
+
+/// Lends the controller to code that works with any kind.
+priv fn as_host<R>(mut this: OhciHost, f: |mut os.drivers.usb.host.UsbHost| -> R from { f }) -> R needs { hw.Hw } {
+    let host = os.drivers.usb.host.UsbHost.Ohci(move this)
+    let r = f(mut host)
+    this = match move host {
+        .Ohci(back) => back
+        _ => rs.panic("the USB host changed its kind")
+    }
+    r
+}
+
+pub fn OhciHost.name(this: OhciHost) -> str {
+    "OHCI"
+}
+
+pub fn OhciHost.location(this: OhciHost) -> (u8, u8, u8) {
+    this.location
+}
+
+pub fn OhciHost.devices(this: OhciHost) -> [os.drivers.usb.device.UsbDevice] {
+    this.devices
+}
+
+pub fn OhciHost.control_read(
+    mut this: OhciHost,
+    target: os.drivers.usb.device.UsbTarget,
+    setup: os.drivers.usb.protocol.SetupPacket,
+    mut out: [u8],
+) -> Result<(), os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    this.control_transfer(target, setup, [], mut out)
+}
+
+pub fn OhciHost.control_write(
+    mut this: OhciHost,
+    target: os.drivers.usb.device.UsbTarget,
+    setup: os.drivers.usb.protocol.SetupPacket,
+) -> Result<(), os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    let nothing: [u8; 1] = [0u8]
+    this.control_transfer(target, setup, [], mut nothing[..0])
+}
+
+pub fn OhciHost.control_write_data(
+    mut this: OhciHost,
+    target: os.drivers.usb.device.UsbTarget,
+    setup: os.drivers.usb.protocol.SetupPacket,
+    data: [u8],
+) -> Result<(), os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    let nothing: [u8; 1] = [0u8]
+    this.control_transfer(target, setup, data, mut nothing[..0])
+}
+
+pub fn OhciHost.interrupt_in(mut this: OhciHost, pipe: u8, toggle: bool, mut out: [u8]) -> Result<Option<u64>, os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    let _ = toggle
+    let endpoint: OhciEndpoint = rs.at(this.endpoints, pipe.to_u64()).ok_or(os.drivers.usb.error.UsbError.NoDevice)?
+    if !endpoint.active {
+        return .Err(os.drivers.usb.error.UsbError.NoDevice)
+    }
+    this.interrupt_poll(endpoint, mut out)
+}
+
+pub fn OhciHost.max_transfer(this: OhciHost) -> u64 {
+    CONTROL_DATA_BYTES
+}
+
+pub fn OhciHost.bulk_limit(this: OhciHost) -> u64 {
+    os.drivers.usb.dma.DMA_PAGE_BYTES
+}
+
+pub fn OhciHost.reset_toggle(mut this: OhciHost, pipe: u8) needs { hw.Hw } {
+    if rs.at(this.endpoints, pipe.to_u64()) is .Some(endpoint) {
+        this.clear_toggle(endpoint)
+    }
+}
+
+pub fn OhciHost.allocate_address(mut this: OhciHost, placement: os.drivers.usb.device.DevicePlacement) -> Result<u8, os.drivers.usb.error.UsbError> {
+    let _ = placement
+    this.addresses.allocate().ok_or(os.drivers.usb.error.UsbError.NoAddress)
+}
+
+pub fn OhciHost.drop_address(mut this: OhciHost, address: u8) {
+    this.addresses.release(address)
+}
+
+pub fn OhciHost.register(mut this: OhciHost, device: os.drivers.usb.device.UsbDevice) needs { hw.Hw } {
+    os.drivers.usb.log_device(this.name(), this.location, device)
+    this.devices.push(device)
+}
+
+pub fn OhciHost.rescan_ports(mut this: OhciHost, progress: () -> ()) needs { hw.Hw } {
+    this.scan_ports(progress)
+}
+
+pub fn OhciHost.poll_ports(mut this: OhciHost, visit: (os.drivers.usb.host.PortEvent) -> ()) needs { hw.Hw } {
+    for port in 0..this.ports {
+        let bit = 1u16 << port.to_u16()
+        let connected = this.read(this.port_register(port)) & os.drivers.usb.ohci_regs.RH_PS_CCS != 0
+        let claimed = this.claimed & bit != 0
+        if connected {
+            if !claimed && this.attach_reported & bit == 0 {
+                this.attach_reported |= bit
+                visit(os.drivers.usb.host.PortEvent.Attached { location: os.drivers.usb.host.PortLocation.root(port.to_u8() + 1) })
+            }
+        } else {
+            this.attach_reported &= ~bit
+            if claimed {
+                visit(os.drivers.usb.host.PortEvent.Removed { location: os.drivers.usb.host.PortLocation.root(port.to_u8() + 1) })
+            }
+        }
+        if claimed {
+            this.attach_reported &= ~bit
+        }
+    }
+    as_host(mut this, { mut host => os.drivers.usb.hub.poll(mut host, visit) })
+}
+
+pub fn OhciHost.root_port_connected(this: OhciHost, root_port: u8) -> bool needs { hw.Hw } {
+    let port = root_port.to_u64().saturating_sub(1)
+    port < this.ports && this.read(this.port_register(port)) & os.drivers.usb.ohci_regs.RH_PS_CCS != 0
+}
+
+pub fn OhciHost.release_port(mut this: OhciHost, location: os.drivers.usb.host.PortLocation) -> Vec<os.drivers.usb.device.DeviceKey> needs { hw.Hw } {
+    if location.is_root() {
+        let port = location.root_port.to_u64().saturating_sub(1)
+        if port < this.ports {
+            this.claimed &= ~(1u16 << port.to_u16())
+        }
+    }
+    let released: Vec<os.drivers.usb.device.UsbDevice> = [x1 for x1 in this.devices if {
+            (x1).root_port == location.root_port && location.path.is_prefix_of((x1).path())
+        }]
+    if released.is_empty() {
+        return Vec.new()
+    }
+    let addresses: Vec<u8> = [(x2).address for x2 in released]
+    let targets: Vec<(u64, u64, os.drivers.usb.device.PipeKind)> = [((i3), this.endpoints[i3].ed, this.endpoints[i3].kind) for i3 in 0..this.endpoints.len() if rs.has(addresses, this.endpoints[i3].address)]
+    for (index, ed, kind) in targets {
+        this.endpoints[index].active = false
+        match kind {
+            os.drivers.usb.device.PipeKind.Interrupt => this.unlink_periodic(ed)
+            os.drivers.usb.device.PipeKind.Bulk => this.unlink_bulk(ed)
+        }
+    }
+    for address in addresses {
+        this.drop_address(address)
+    }
+    this.devices.retain({ device => !(device.root_port == location.root_port && location.path.is_prefix_of(device.path())) })
+    [os.drivers.usb.device.DeviceKey.new(this.location, (x4)) for x4 in released]
+}
+
+pub fn OhciHost.is_companion(this: OhciHost) -> bool {
+    true
+}
+
+pub fn OhciHost.set_budget(mut this: OhciHost, budget: os.drivers.usb.Budget) {
+    this.budget = budget
+}
+
+pub fn OhciHost.open_interrupt(
+    mut this: OhciHost,
+    target: os.drivers.usb.device.UsbTarget,
+    endpoint: u8,
+    max_packet: u16,
+    interval: u8,
+) -> Option<u8> needs { hw.Hw } {
+    this.allocate_endpoint(target, endpoint, max_packet, interval, os.drivers.usb.device.PipeKind.Interrupt)
+}
+
+pub fn OhciHost.open_bulk(mut this: OhciHost, target: os.drivers.usb.device.UsbTarget, endpoint: u8, max_packet: u16) -> Option<u8> needs { hw.Hw } {
+    this.allocate_endpoint(target, endpoint, max_packet, 1, os.drivers.usb.device.PipeKind.Bulk)
+}
+
+pub fn OhciHost.close_pipe(mut this: OhciHost, pipe: u8) needs { hw.Hw } {
+    let .Some(endpoint) = rs.at(this.endpoints, pipe.to_u64()) else {
+        return
+    }
+    this.endpoints[pipe.to_u64()].active = false
+    match endpoint.kind {
+        os.drivers.usb.device.PipeKind.Interrupt => this.unlink_periodic(endpoint.ed)
+        os.drivers.usb.device.PipeKind.Bulk => this.unlink_bulk(endpoint.ed)
+    }
+}
+
+pub fn OhciHost.bulk_out(mut this: OhciHost, pipe: u8, data: [u8]) -> Result<u64, os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    if data.len() > os.drivers.usb.dma.DMA_PAGE_BYTES {
+        return .Err(os.drivers.usb.error.UsbError.Buffer)
+    }
+    this.bulk_transfer(pipe, os.drivers.usb.ohci_desc.Direction.Out, data.len(), .Some(data))
+}
+
+pub fn OhciHost.bulk_in(mut this: OhciHost, pipe: u8, mut out: [u8]) -> Result<u64, os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    if out.is_empty() || out.len() > os.drivers.usb.dma.DMA_PAGE_BYTES {
+        return .Err(os.drivers.usb.error.UsbError.Buffer)
+    }
+    let received = this.bulk_transfer(pipe, os.drivers.usb.ohci_desc.Direction.In, out.len(), .None)?
+    let buffer = this.bulk_page()
+    for index in 0..std.num.min(out.len(), received) {
+        out[index] = hw.Hw.r8(buffer + index)
+    }
+    .Ok(received)
+}
+
+pub fn OhciHost.init_hardware(mut this: OhciHost) -> bool needs { hw.Hw } {
+    if !this.reset() {
+        return false
+    }
+    let descriptor_a = this.read(os.drivers.usb.ohci_regs.REG_RH_DESCRIPTOR_A)
+    this.ports = (descriptor_a & os.drivers.usb.ohci_regs.RH_A_NDP_MASK).to_u64()
+    if this.ports == 0 || this.ports > 15 {
+        os.utils.bootlog.log("USB: OHCI ${this.label()} root hub reports ${this.ports} port(s), clamping\n")
+        this.ports = std.num.clamp(this.ports, 1, 15)
+    }
+    if !this.start() {
+        return false
+    }
+    this.init_control()
+    os.utils.bootlog.log("USB: OHCI ${this.label()} revision 0x${rs.hex((this.read(os.drivers.usb.ohci_regs.REG_REVISION) & 0xff).to_u64(), 2)}, ${this.ports} port(s), RH_A 0x${rs.hex((descriptor_a).to_u64(), 8)} RH_B 0x${rs.hex((this.read(os.drivers.usb.ohci_regs.REG_RH_DESCRIPTOR_B)).to_u64(), 8)}\n")
+    this.power_ports()
+    true
+}
+
+
+pub fn init(controller: os.drivers.pci.UsbController, budget: os.drivers.usb.Budget, progress: () -> ()) -> Option<OhciHost> needs { hw.Hw } {
+    let base = controller.base
+    os.utils.bootlog.log("USB: OHCI ${controller.bus}:${rs.hex_upper((controller.device).to_u64(), 2)}.${controller.function} MMIO 0x${rs.hex(base, 0)}\n")
+    let mem: os.drivers.usb.dma.DmaMemory = match os.drivers.usb.dma.DmaMemory.new(PAGE_COUNT) {
+        .Some(mem) => mem
+        .None => {
+            os.utils.bootlog.log("USB: OHCI failed to allocate schedule memory\n")
+            return .None
+        }
+    }
+    let host = OhciHost {
+        base,
+        location: (controller.bus, controller.device, controller.function),
+        mem,
+        addresses: os.drivers.usb.pool.AddressPool.new(os.drivers.usb.protocol.MAX_DEVICE_ADDRESS),
+        devices: Vec.new(),
+        endpoints: Vec.new(),
+        claimed: 0,
+        attach_reported: 0,
+        ports: 0,
+        budget,
+    }
+    if !host.init_hardware() {
+        return .None
+    }
+    host.trace_ports()
+    host.scan_ports(progress)
+    .Some(host)
+}
+

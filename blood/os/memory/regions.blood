@@ -1,0 +1,92 @@
+/// Sorts the firmware memory map into what the kernel may use and how it must map it.
+namespace os.memory.regions
+
+priv const PAGE_SIZE: u64 = 4096
+
+priv const TRAMPOLINE_TOP: u64 = 0x9F000
+
+priv fn push_region(mut regions: Vec<os.memory.frame.PhysicalMemoryRegion>, start: u64, pages: u64) {
+    if pages > 0 {
+        regions.push(os.memory.frame.PhysicalMemoryRegion { start, pages })
+    }
+}
+
+/// The highest free page below 1 MiB, for starting the other CPUs. Boot services memory counts as
+/// free: the firmware is gone by the time the page is written.
+pub fn trampoline_page(memory_map: [os.efi.MemoryDescriptor]) -> Option<u64> {
+    let best: Option<u64> = .None
+    for desc in memory_map {
+        if desc.ty != os.efi.CONVENTIONAL && desc.ty != os.efi.BOOT_SERVICES_DATA && desc.ty != os.efi.BOOT_SERVICES_CODE {
+            continue
+        }
+        let start = std.num.max(desc.phys_start, PAGE_SIZE)
+        let end = std.num.min(desc.end(), TRAMPOLINE_TOP)
+        if end <= start || end - start < PAGE_SIZE {
+            continue
+        }
+        let page = (end - PAGE_SIZE) & ~(PAGE_SIZE - 1)
+        if page >= start && page > (best ?? 0) {
+            best = .Some(page)
+        }
+    }
+    best
+}
+
+/// Free RAM without the page at address 0.
+pub fn conventional(memory_map: [os.efi.MemoryDescriptor]) -> Vec<os.memory.frame.PhysicalMemoryRegion> {
+    let regions: Vec<os.memory.frame.PhysicalMemoryRegion> = Vec.new()
+    for desc in memory_map {
+        if desc.ty != os.efi.CONVENTIONAL {
+            continue
+        }
+        if desc.phys_start < PAGE_SIZE && desc.page_count > 0 {
+            push_region(mut regions, PAGE_SIZE, desc.page_count - 1)
+        } else {
+            push_region(mut regions, desc.phys_start, desc.page_count)
+        }
+    }
+    regions
+}
+
+pub fn executable(memory_map: [os.efi.MemoryDescriptor], image_base: u64, image_size: u64) -> Vec<os.memory.frame.PhysicalMemoryRegion> {
+    let regions: Vec<os.memory.frame.PhysicalMemoryRegion> = Vec.new()
+    for desc in memory_map {
+        if desc.ty == os.efi.LOADER_CODE || desc.ty == os.efi.RUNTIME_SERVICES_CODE || desc.ty == os.efi.PAL_CODE {
+            push_region(mut regions, desc.phys_start, desc.page_count)
+        }
+    }
+    if os.memory.paging.layout.image_span(image_base, image_size) is .Some((start, pages)) {
+        push_region(mut regions, start, pages)
+    }
+    regions
+}
+
+pub fn mmio(memory_map: [os.efi.MemoryDescriptor]) -> Vec<os.memory.frame.PhysicalMemoryRegion> {
+    let regions: Vec<os.memory.frame.PhysicalMemoryRegion> = Vec.new()
+    for desc in memory_map {
+        if desc.ty == os.efi.MMIO || desc.ty == os.efi.MMIO_PORT_SPACE {
+            push_region(mut regions, desc.phys_start, desc.page_count)
+        }
+    }
+    regions
+}
+
+test "the trampoline takes the highest free page under the legacy hole" {
+    let map: Vec<os.efi.MemoryDescriptor> = [
+        os.efi.MemoryDescriptor { ty: os.efi.CONVENTIONAL, phys_start: 0, page_count: 0xA0 },
+        os.efi.MemoryDescriptor { ty: os.efi.CONVENTIONAL, phys_start: 0x10_0000, page_count: 0x1000 },
+    ]
+    assert trampoline_page(map) == .Some(0x9E000)
+    assert trampoline_page([]).is_none()
+}
+
+test "page zero never becomes a frame" {
+    let map: Vec<os.efi.MemoryDescriptor> = [
+        os.efi.MemoryDescriptor { ty: os.efi.CONVENTIONAL, phys_start: 0, page_count: 2 },
+        os.efi.MemoryDescriptor { ty: os.efi.MMIO, phys_start: 0xF000_0000, page_count: 1 },
+    ]
+    let free = conventional(map)
+    assert free.len() == 1
+    assert free[0].start == 4096 && free[0].pages == 1
+    assert mmio(map).len() == 1
+}

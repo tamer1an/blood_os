@@ -1,0 +1,1030 @@
+namespace os.drivers.usb.msc
+
+priv const MSC_CLASS: u8 = 0x08
+
+priv const MSC_PROTOCOL_BOT: u8 = 0x50
+
+priv const BULK_ONLY_RESET: u8 = 0xFF
+
+priv const CBW_SIZE: u64 = 31
+
+priv const CSW_SIZE: u64 = 13
+
+priv const CBW_SIGNATURE: u32 = 0x4342_5355
+
+priv const CSW_SIGNATURE: u32 = 0x5342_5355
+
+priv const CBW_FLAG_IN: u8 = 0x80
+
+priv const CSW_STATUS_PASSED: u8 = 0
+
+priv const CSW_STATUS_FAILED: u8 = 1
+
+priv const CSW_STATUS_PHASE: u8 = 2
+
+priv const SCSI_TEST_UNIT_READY: u8 = 0x00
+
+priv const SCSI_REQUEST_SENSE: u8 = 0x03
+
+priv const SCSI_INQUIRY: u8 = 0x12
+
+priv const SCSI_READ_CAPACITY: u8 = 0x25
+
+priv const SCSI_READ10: u8 = 0x28
+
+priv const SCSI_WRITE10: u8 = 0x2A
+
+priv const SCSI_SYNCHRONIZE10: u8 = 0x35
+
+priv const INQUIRY_BYTES: u64 = 36
+
+priv const SENSE_BYTES: u64 = 18
+
+priv const SENSE_NOT_READY: u8 = 0x02
+
+priv const SENSE_ILLEGAL_REQUEST: u8 = 0x05
+
+priv const SENSE_UNIT_ATTENTION: u8 = 0x06
+
+priv const CAPACITY_BYTES: u64 = 8
+
+priv const CAPACITY_ATTEMPTS: u64 = 2
+
+priv const CAPACITY_RETRY_MS: u64 = 100
+
+priv const COMMAND_ATTEMPTS: u32 = 16
+
+priv const HARD_ATTEMPTS: u32 = 3
+
+priv const RECOVERY_ATTEMPTS: u32 = 2
+
+priv const PROBE_HARD_ATTEMPTS: u32 = 1
+
+priv const PROBE_RECOVERY_ATTEMPTS: u32 = 1
+
+priv const RUNTIME_BUDGET_MS: u64 = 2_000
+
+priv const SYNC_BUDGET_MS: u64 = 8_000
+
+pub const NO_DRIVE_ID: u8 = std.u8.MAX
+
+pub const NEXT_TAG: hw.AtomicU32 = hw.AtomicU32 { slot: 48 }
+
+pub const NEXT_DRIVE_ID: hw.AtomicU8 = hw.AtomicU8 { slot: 49 }
+
+pub const STORAGE: hw.Lock<Vec<Storage>> = hw.Lock<Vec<Storage>> { slot: 50, key: std.hot.box_key<Vec<Storage>>() }
+
+/// Each attached disk takes kernel slots that are never given back, so a device that keeps
+/// reconnecting must be stopped before it uses them up.
+priv const ATTACH_LIMIT: u32 = 4096
+
+pub const ATTACHES: hw.AtomicU32 = hw.AtomicU32 { slot: 3000 }
+
+pub struct Storage {
+    pub key: os.drivers.usb.device.DeviceKey
+    pub id: Option<u8>
+    pub host: u64
+    pub location: os.drivers.usb.host.PortLocation
+    pub target: os.drivers.usb.device.UsbTarget
+    pub interface: u8
+    pub in_pipe: u8
+    pub out_pipe: u8
+    pub in_endpoint: u8
+    pub out_endpoint: u8
+    pub model: str
+    pub sectors: u32
+    pub dead: hw.AtomicBool
+    pub no_flush: hw.AtomicBool
+}
+
+pub fn Storage.alive(this: Storage) -> bool needs { hw.Hw } {
+    !this.dead.load()
+}
+
+pub fn Storage.mark_dead(this: Storage) needs { hw.Hw } {
+    if !this.dead.swap(true) {
+        os.utils.bootlog.log("USB: msc addr ${this.target.address}: reset recovery failed, drive disabled for this session\n")
+    }
+}
+
+pub fn Storage.mark_detached(this: Storage) needs { hw.Hw } {
+    if !this.dead.swap(true) {
+        os.utils.bootlog.log("USB: msc addr ${this.target.address}: device detached, drive disabled for this session\n")
+    }
+}
+
+
+@derive(Copy, Eq)
+pub enum Stage {
+    Cbw
+    Data
+    Csw
+}
+
+@derive(Copy, Eq)
+pub enum AttachOutcome {
+    Attached
+    Ignored
+    Failed(os.drivers.usb.error.UsbError)
+}
+
+@derive(Copy, Eq)
+pub enum Recovery {
+    Full
+    Probe
+}
+
+pub fn Recovery.hard_attempts(this: Recovery) -> u32 {
+    match this {
+        Recovery.Full => HARD_ATTEMPTS
+        Recovery.Probe => PROBE_HARD_ATTEMPTS
+    }
+}
+
+pub fn Recovery.recovery_attempts(this: Recovery) -> u32 {
+    match this {
+        Recovery.Full => RECOVERY_ATTEMPTS
+        Recovery.Probe => PROBE_RECOVERY_ATTEMPTS
+    }
+}
+
+pub fn Recovery.capacity_attempts(this: Recovery) -> u64 {
+    match this {
+        Recovery.Full => CAPACITY_ATTEMPTS
+        Recovery.Probe => 1
+    }
+}
+
+
+@derive(Copy)
+pub enum BotFailure {
+    Transport(Stage, os.drivers.usb.error.UsbError)
+    Status(u8)
+}
+
+pub fn BotFailure.stage(this: BotFailure) -> Stage {
+    match this {
+        BotFailure.Transport(stage, _) => stage
+        BotFailure.Status(_) => Stage.Csw
+    }
+}
+
+pub fn BotFailure.error(this: BotFailure) -> os.drivers.usb.error.UsbError {
+    match this {
+        BotFailure.Transport(_, error) => error
+        BotFailure.Status(_) => os.drivers.usb.error.UsbError.Halted
+    }
+}
+
+
+@derive(Copy, Eq)
+pub enum Direction {
+    None
+    In
+    Out
+}
+
+/// The data part of a command: what to send, or room for what comes back.
+pub struct Phase {
+    pub dir: Direction
+    pub data: Vec<u8>
+}
+
+pub fn Phase.none() -> Phase {
+    Phase { dir: .None, data: Vec.new() }
+}
+
+pub fn Phase.receive(len: u64) -> Phase {
+    Phase { dir: .In, data: Vec.filled(len, 0u8) }
+}
+
+pub fn Phase.send(data: [u8]) -> Phase {
+    Phase { dir: .Out, data: data.to_vec() }
+}
+
+pub struct UsbDrive {
+    pub id: u8
+    pub storage: Storage
+}
+
+pub fn UsbDrive.id(this: UsbDrive) -> u8 {
+    this.id
+}
+
+pub fn UsbDrive.model(this: UsbDrive) -> str {
+    this.storage.model.clone()
+}
+
+pub fn UsbDrive.sectors(this: UsbDrive) -> u32 {
+    this.storage.sectors
+}
+
+pub fn UsbDrive.is_removable(this: UsbDrive) -> bool {
+    true
+}
+
+pub fn UsbDrive.is_online(this: UsbDrive) -> bool needs { hw.Hw } {
+    this.storage.alive()
+}
+
+pub fn UsbDrive.read_sector(this: UsbDrive, lba: u32, mut buf_: [u8]) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    if buf_.len() < os.drivers.block.SECTOR_SIZE {
+        return .Err(os.fs.error.FsError.BufferTooSmall)
+    }
+    if lba >= this.storage.sectors {
+        return .Err(os.fs.error.FsError.ReadError)
+    }
+    let (hosts_lease, hosts) = os.drivers.usb.HOSTS.lock()
+    defer os.drivers.usb.HOSTS.unlock(move hosts_lease, move hosts)
+    if this.storage.host >= hosts.len() {
+        return .Err(os.fs.error.FsError.NoDrive)
+    }
+    let cdb = block_cdb(SCSI_READ10, lba, 1)
+    let phase = Phase.receive(os.drivers.block.SECTOR_SIZE)
+    runtime_command(mut hosts[this.storage.host], this.storage, mut cdb, mut phase).map_err({ move _ => os.fs.error.FsError.ReadError })?
+    rs.copy(mut buf_[..phase.data.len()], phase.data)
+    .Ok(())
+}
+
+pub fn UsbDrive.write_sector(this: UsbDrive, lba: u32, buf_: [u8]) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    if buf_.len() < os.drivers.block.SECTOR_SIZE {
+        return .Err(os.fs.error.FsError.BufferTooSmall)
+    }
+    if lba >= this.storage.sectors {
+        return .Err(os.fs.error.FsError.WriteError)
+    }
+    let (hosts_lease, hosts) = os.drivers.usb.HOSTS.lock()
+    defer os.drivers.usb.HOSTS.unlock(move hosts_lease, move hosts)
+    if this.storage.host >= hosts.len() {
+        return .Err(os.fs.error.FsError.NoDrive)
+    }
+    let cdb = block_cdb(SCSI_WRITE10, lba, 1)
+    let phase = Phase.send(buf_[..os.drivers.block.SECTOR_SIZE])
+    runtime_command(mut hosts[this.storage.host], this.storage, mut cdb, mut phase).map_err({ move _ => os.fs.error.FsError.WriteError })
+}
+
+pub fn UsbDrive.write_sectors(this: UsbDrive, lba: u32, count: u32, buf_: [u8]) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    if count == 0 {
+        return .Ok(())
+    }
+    let .Some(bytes) = os.drivers.block_range.sector_buffer_bytes(count, os.drivers.block.SECTOR_SIZE) else {
+        return .Err(os.fs.error.FsError.BufferTooSmall)
+    }
+    if buf_.len() < bytes {
+        return .Err(os.fs.error.FsError.BufferTooSmall)
+    }
+    if !os.drivers.block_range.valid_lba_range(lba, count, this.storage.sectors) {
+        return .Err(os.fs.error.FsError.WriteError)
+    }
+    let (hosts_lease, hosts) = os.drivers.usb.HOSTS.lock()
+    defer os.drivers.usb.HOSTS.unlock(move hosts_lease, move hosts)
+    if this.storage.host >= hosts.len() {
+        return .Err(os.fs.error.FsError.NoDrive)
+    }
+    write_run(mut hosts[this.storage.host], this.storage, SCSI_WRITE10, lba, count, buf_).map_err({ move _ => os.fs.error.FsError.WriteError })
+}
+
+pub fn UsbDrive.read_sectors(this: UsbDrive, lba: u32, count: u32, mut buf_: [u8]) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    if count == 0 {
+        return .Ok(())
+    }
+    let .Some(bytes) = os.drivers.block_range.sector_buffer_bytes(count, os.drivers.block.SECTOR_SIZE) else {
+        return .Err(os.fs.error.FsError.BufferTooSmall)
+    }
+    if buf_.len() < bytes {
+        return .Err(os.fs.error.FsError.BufferTooSmall)
+    }
+    if !os.drivers.block_range.valid_lba_range(lba, count, this.storage.sectors) {
+        return .Err(os.fs.error.FsError.ReadError)
+    }
+    let (hosts_lease, hosts) = os.drivers.usb.HOSTS.lock()
+    defer os.drivers.usb.HOSTS.unlock(move hosts_lease, move hosts)
+    if this.storage.host >= hosts.len() {
+        return .Err(os.fs.error.FsError.NoDrive)
+    }
+    read_run(mut hosts[this.storage.host], this.storage, SCSI_READ10, lba, count, mut buf_).map_err({ move _ => os.fs.error.FsError.ReadError })
+}
+
+pub fn UsbDrive.sync(this: UsbDrive) needs { hw.Hw } {
+    if !this.storage.alive() || this.storage.no_flush.load() {
+        return
+    }
+    let (hosts_lease, hosts) = os.drivers.usb.HOSTS.lock()
+    defer os.drivers.usb.HOSTS.unlock(move hosts_lease, move hosts)
+    if this.storage.host >= hosts.len() {
+        return
+    }
+    let budget = os.drivers.usb.Budget.after(SYNC_BUDGET_MS)
+    hosts[this.storage.host].set_budget(budget)
+    let cdb: [u8; 10] = [0u8; 10]
+    cdb[0] = SCSI_SYNCHRONIZE10
+    let phase = Phase.none()
+    let result = bot(mut hosts[this.storage.host], this.storage, mut cdb, 10, mut phase, budget, Recovery.Full)
+    hosts[this.storage.host].set_budget(budget.relaxed())
+    if result.is_err() {
+        if this.storage.no_flush.load() {
+            os.utils.bootlog.log("USB: ${this.storage.model} does not support cache flush, skipping it for this session\n")
+        } else {
+            os.utils.bootlog.log("USB: ${this.storage.model} cache flush failed\n")
+        }
+    }
+}
+
+/// Sectors `host` moves with one command.
+priv fn sectors_per_command(host: os.drivers.usb.host.UsbHost) -> u32 needs { hw.Hw } {
+    std.num.clamp(host.bulk_limit() / os.drivers.block.SECTOR_SIZE, 1, 0xFFFF).to_u32()
+}
+
+priv fn read_run(mut host: os.drivers.usb.host.UsbHost, storage: Storage, opcode: u8, lba: u32, count: u32, mut out: [u8]) -> Result<(), os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    let chunk = sectors_per_command(host)
+    let done = 0u32
+    while done < count {
+        let run = std.num.min(count - done, chunk)
+        let at = done.to_u64() * os.drivers.block.SECTOR_SIZE
+        let phase = Phase.receive(run.to_u64() * os.drivers.block.SECTOR_SIZE)
+        let cdb = block_cdb(opcode, lba + done, run.to_u16())
+        runtime_command(mut host, storage, mut cdb, mut phase)?
+        rs.copy(mut out[at..at + phase.data.len()], phase.data)
+        done += run
+    }
+    .Ok(())
+}
+
+priv fn write_run(mut host: os.drivers.usb.host.UsbHost, storage: Storage, opcode: u8, lba: u32, count: u32, data: [u8]) -> Result<(), os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    let chunk = sectors_per_command(host)
+    let done = 0u32
+    while done < count {
+        let run = std.num.min(count - done, chunk)
+        let at = done.to_u64() * os.drivers.block.SECTOR_SIZE
+        let phase = Phase.send(data[at..at + run.to_u64() * os.drivers.block.SECTOR_SIZE])
+        let cdb = block_cdb(opcode, lba + done, run.to_u16())
+        runtime_command(mut host, storage, mut cdb, mut phase)?
+        done += run
+    }
+    .Ok(())
+}
+
+priv fn runtime_command(mut host: os.drivers.usb.host.UsbHost, storage: Storage, mut cdb: [u8], mut phase: Phase) -> Result<(), os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    let budget = os.drivers.usb.Budget.after(RUNTIME_BUDGET_MS)
+    host.set_budget(budget)
+    let result = bot(mut host, storage, mut cdb, 10, mut phase, budget, Recovery.Full)
+    host.set_budget(budget.relaxed())
+    result
+}
+
+pub fn probe(mut hosts: [os.drivers.usb.host.UsbHost], budget: os.drivers.usb.Budget, progress: () -> ()) needs { hw.Hw } {
+    for host_index in 0..hosts.len() {
+        let devices: Vec<os.drivers.usb.device.UsbDevice> = hosts[host_index].devices().clone()
+        let total = devices.len()
+        for position in 0..devices.len() {
+            let device = devices[position]
+            if budget.expired() {
+                os.utils.bootlog.log("USB: storage probe stopped, ${total - position} device(s) not probed\n")
+                return
+            }
+            attach(mut hosts, host_index, device, budget)
+            progress()
+        }
+    }
+}
+
+pub fn detach(mut hosts: [os.drivers.usb.host.UsbHost], keys: [os.drivers.usb.device.DeviceKey]) needs { hw.Hw } {
+    if keys.is_empty() {
+        return
+    }
+    let (lease, storages) = STORAGE.lock()
+    defer STORAGE.unlock(move lease, move storages)
+    for storage in mut storages {
+        if rs.has(keys, storage.key) {
+            storage.mark_detached()
+            if storage.host < hosts.len() {
+                hosts[storage.host].close_pipe(storage.in_pipe)
+                hosts[storage.host].close_pipe(storage.out_pipe)
+            }
+        }
+    }
+}
+
+pub fn sync(mut hosts: [os.drivers.usb.host.UsbHost]) -> bool needs { hw.Hw } {
+    let missing: Vec<os.drivers.usb.device.DeviceKey> = Vec.new()
+    {
+        let (storages_lease, storages) = STORAGE.lock()
+        defer STORAGE.unlock(move storages_lease, move storages)
+        for storage in storages {
+            if storage.alive() && !present(hosts, storage.host, storage.key) {
+                missing.push(storage.key)
+            }
+        }
+    }
+    let removed = !missing.is_empty()
+    detach(mut hosts, missing)
+    removed
+}
+
+priv fn present(hosts: [os.drivers.usb.host.UsbHost], host_index: u64, key: os.drivers.usb.device.DeviceKey) -> bool needs { hw.Hw } {
+    rs.at(hosts, host_index).map_or(false, { move host =>
+        let location = host.location()
+        let v1 = host.devices()
+        rs.any(v1, { device => os.drivers.usb.device.DeviceKey.new(location, device) == key })
+    })
+}
+
+pub fn detect(start_id: u8) -> Vec<os.drivers.block.BlockDevice> needs { hw.Hw } {
+    let (storages_lease, storages) = STORAGE.lock()
+    defer STORAGE.unlock(move storages_lease, move storages)
+    let next = start_id
+    for storage in storages {
+        if storage.id is .Some(id) {
+            next = std.num.max(next, id.saturating_add(1))
+        }
+    }
+    for storage in mut storages {
+        if storage.id.is_none() && next < NO_DRIVE_ID {
+            storage.id = .Some(next)
+            next += 1
+        }
+    }
+    NEXT_DRIVE_ID.store(next)
+    [os.drivers.block.BlockDevice.new(storage.id ?? 0, storage.model.clone(), .Usb(UsbDrive { id: storage.id ?? 0, storage: storage.clone() })) for storage in storages if storage.id.is_some()]
+}
+
+priv fn take_drive_id() -> Option<u8> needs { hw.Hw } {
+    let next = NEXT_DRIVE_ID.load()
+    if next >= NO_DRIVE_ID {
+        return .None
+    }
+    NEXT_DRIVE_ID.store(next + 1)
+    .Some(next)
+}
+
+priv fn attach(
+    mut hosts: [os.drivers.usb.host.UsbHost],
+    host_index: u64,
+    device: os.drivers.usb.device.UsbDevice,
+    budget: os.drivers.usb.Budget,
+) needs { hw.Hw } {
+    let _ = attach_with(mut hosts, host_index, device, budget, Recovery.Full)
+}
+
+pub fn attach_location(
+    mut hosts: [os.drivers.usb.host.UsbHost],
+    host_index: u64,
+    location: os.drivers.usb.host.PortLocation,
+    budget: os.drivers.usb.Budget,
+) -> AttachOutcome needs { hw.Hw } {
+    let device: Option<os.drivers.usb.device.UsbDevice> = rs.at(hosts, host_index).and_then({ move host =>
+        let v1 = host.devices()
+        rs.find(v1, { device => device.root_port == location.root_port && location.path.is_prefix_of(device.path()) })
+    })
+    match device {
+        .Some(device) => attach_with(mut hosts, host_index, device, budget, Recovery.Probe)
+        .None => AttachOutcome.Ignored
+    }
+}
+
+priv fn attach_with(
+    mut hosts: [os.drivers.usb.host.UsbHost],
+    host_index: u64,
+    device: os.drivers.usb.device.UsbDevice,
+    budget: os.drivers.usb.Budget,
+    recovery: Recovery,
+) -> AttachOutcome needs { hw.Hw } {
+    let key = os.drivers.usb.device.DeviceKey.new(hosts[host_index].location(), device)
+    let previous: Option<(u64, Option<u8>, bool)> = {
+        let (storages_lease, storages) = STORAGE.lock()
+        defer STORAGE.unlock(move storages_lease, move storages)
+        rs.position(storages, { storage => storage.key == key }).map({ move index => (index, storages[index].id, storages[index].dead.load()) })
+    }
+    if previous is .Some((_, _, false)) {
+        return AttachOutcome.Attached
+    }
+    let revived_id: Option<u8> = previous.and_then({ move p1 =>
+        let (_, id, _) = p1
+        id
+    })
+    let target = os.drivers.usb.device.UsbTarget.of(device)
+    let interface: os.drivers.usb.descriptor.InterfaceDescriptor = match find_storage(mut hosts[host_index], target, device.device_class) {
+        .Ok(.Some(interface)) => interface
+        .Ok(.None) => return AttachOutcome.Ignored
+        .Err(error) => return AttachOutcome.Failed(error)
+    }
+    let location = os.drivers.usb.host.PortLocation { root_port: device.root_port, path: device.path() }
+    let trace = os.drivers.usb.trace.AttachTrace.new("msc", os.drivers.usb.events.EventKind.Storage, host_index.to_u8(), location, device.address)
+    let .Some(in_endpoint) = rs.find(interface.endpoints, { endpoint => bulk_endpoint(endpoint, true) }) else {
+        trace.fail_("endpoints", os.drivers.usb.error.UsbError.Unsupported)
+        log_skip(device.address, "no bulk IN endpoint")
+        return AttachOutcome.Failed(os.drivers.usb.error.UsbError.Unsupported)
+    }
+    let .Some(out_endpoint) = rs.find(interface.endpoints, { endpoint => bulk_endpoint(endpoint, false) }) else {
+        trace.fail_("endpoints", os.drivers.usb.error.UsbError.Unsupported)
+        log_skip(device.address, "no bulk OUT endpoint")
+        return AttachOutcome.Failed(os.drivers.usb.error.UsbError.Unsupported)
+    }
+    let .Some(in_pipe) = hosts[host_index].open_bulk(target, in_endpoint.address, in_endpoint.max_packet) else {
+        trace.fail_("pipes", os.drivers.usb.error.UsbError.NoMemory)
+        log_skip(device.address, "no free bulk pipe")
+        return AttachOutcome.Failed(os.drivers.usb.error.UsbError.NoMemory)
+    }
+    let .Some(out_pipe) = hosts[host_index].open_bulk(target, out_endpoint.address, out_endpoint.max_packet) else {
+        hosts[host_index].close_pipe(in_pipe)
+        trace.fail_("pipes", os.drivers.usb.error.UsbError.NoMemory)
+        log_skip(device.address, "no free bulk pipe")
+        return AttachOutcome.Failed(os.drivers.usb.error.UsbError.NoMemory)
+    }
+    trace.stage("pipes")
+    if ATTACHES.fetch_add(1) >= ATTACH_LIMIT {
+        hosts[host_index].close_pipe(in_pipe)
+        hosts[host_index].close_pipe(out_pipe)
+        log_skip(device.address, "too many storage devices since boot")
+        return AttachOutcome.Failed(.NoMemory)
+    }
+    let storage = Storage {
+        key,
+        id: .None,
+        host: host_index,
+        location,
+        target,
+        interface: interface.number,
+        in_pipe,
+        out_pipe,
+        in_endpoint: in_endpoint.address,
+        out_endpoint: out_endpoint.address,
+        model: "USB storage",
+        sectors: 0,
+        dead: hw.AtomicBool.new(false),
+        no_flush: hw.AtomicBool.new(false),
+    }
+    match inquiry(mut hosts[host_index], storage, budget, recovery) {
+        .Ok(model) => { storage.model = model }
+        .Err(error) => {
+            hosts[host_index].close_pipe(in_pipe)
+            hosts[host_index].close_pipe(out_pipe)
+            trace.fail_("inquiry", error)
+            return AttachOutcome.Failed(error)
+        }
+    }
+    trace.stage("inquiry")
+    match capacity(mut hosts[host_index], storage, budget, recovery) {
+        .Ok(sectors) => { storage.sectors = sectors }
+        .Err(error) => {
+            hosts[host_index].close_pipe(in_pipe)
+            hosts[host_index].close_pipe(out_pipe)
+            trace.fail_("capacity", error)
+            log_skip(device.address, "capacity unavailable")
+            return AttachOutcome.Failed(error)
+        }
+    }
+    trace.stage("capacity")
+    os.utils.bootlog.log("USB: mass storage at addr ${device.address}: ${storage.model}, ${storage.sectors} sector(s), endpoints 0x${rs.hex((in_endpoint.address).to_u64(), 2)}/0x${rs.hex((out_endpoint.address).to_u64(), 2)}\n")
+    storage.id = rs.or_else(revived_id, { => take_drive_id() })
+    let (storages_lease, storages) = STORAGE.lock()
+    defer STORAGE.unlock(move storages_lease, move storages)
+    match previous {
+        .Some((index, _, _)) => { storages[index] = storage }
+        .None => storages.push(move storage)
+    }
+    trace.done()
+    AttachOutcome.Attached
+}
+
+pub fn diagnostics(emit: (str) -> ()) needs { hw.Hw } {
+    let (storages_lease, storages) = STORAGE.lock()
+    defer STORAGE.unlock(move storages_lease, move storages)
+    emit("storage: ${storages.len()} device(s)")
+    for storage in storages {
+        let label = storage.id.map_or('-', { move id => ('A' + id % 26).to_u32() })
+        emit("  drive ${std.text.from_scalar(label)} addr ${storage.target.address} host ${storage.host} ${storage.model} ${storage.sectors} sector(s) pipes ${storage.in_pipe}/${storage.out_pipe} dead ${rs.bool_u8(storage.dead.load())}")
+    }
+}
+
+priv fn log_skip(address: u8, reason: str) needs { hw.Hw } {
+    os.utils.bootlog.log("USB: mass storage at addr ${address}: skipped: ${reason}\n")
+}
+
+priv fn bulk_endpoint(endpoint: os.drivers.usb.descriptor.EndpointDescriptor, dir_in: bool) -> bool {
+    let is_in = endpoint.address & os.drivers.usb.protocol.ENDPOINT_DIR_IN != 0
+    is_in == dir_in && endpoint.transfer_type == os.drivers.usb.protocol.ENDPOINT_TRANSFER_BULK && endpoint.max_packet > 0
+}
+
+priv fn find_storage(mut host: os.drivers.usb.host.UsbHost, target: os.drivers.usb.device.UsbTarget, device_class: u8) -> Result<Option<os.drivers.usb.descriptor.InterfaceDescriptor>, os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    let raw: Vec<u8> = match os.drivers.usb.descriptor.read_config(mut host, target) {
+        .Ok(raw) => raw
+        .Err(error) => {
+            if device_class == MSC_CLASS {
+                log_skip(target.address, "configuration descriptor unreadable")
+            }
+            return .Err(error)
+        }
+    }
+    let interfaces = os.drivers.usb.descriptor.parse_interfaces(raw)
+    let found = rs.find(interfaces, { interface => interface.class == MSC_CLASS && interface.protocol == MSC_PROTOCOL_BOT })
+    if found.is_none() && (device_class == MSC_CLASS || rs.any(interfaces, { i => i.class == MSC_CLASS })) {
+        let list: str = rs.empty_str()
+        for interface in interfaces {
+            if !list.is_empty() {
+                list.push(", ")
+            }
+            list.push("if${interface.number} 0x${rs.hex((interface.class).to_u64(), 2)}/0x${rs.hex((interface.subclass).to_u64(), 2)}/0x${rs.hex((interface.protocol).to_u64(), 2)}")
+        }
+        os.utils.bootlog.log("USB: mass storage at addr ${target.address}: no BOT interface, interfaces [${list}]\n")
+    }
+    .Ok(found)
+}
+
+priv fn inquiry(
+    mut host: os.drivers.usb.host.UsbHost,
+    storage: Storage,
+    budget: os.drivers.usb.Budget,
+    recovery: Recovery,
+) -> Result<str, os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    let cdb: [u8; 6] = [0u8; 6]
+    cdb[0] = SCSI_INQUIRY
+    cdb[4] = INQUIRY_BYTES.to_u8()
+    let phase = Phase.receive(36)
+    bot(mut host, storage, mut cdb, 6, mut phase, budget, recovery)?
+    let data = phase.data
+    let model = trim_ascii(data[8..16]).clone()
+    let product = trim_ascii(data[16..32])
+    if !product.is_empty() {
+        if !model.is_empty() {
+            model.push_scalar(' ')
+        }
+        model.push(product)
+    }
+    if model.is_empty() {
+        .Ok("USB storage")
+    } else {
+        .Ok(model)
+    }
+}
+
+priv fn capacity(
+    mut host: os.drivers.usb.host.UsbHost,
+    storage: Storage,
+    budget: os.drivers.usb.Budget,
+    recovery: Recovery,
+) -> Result<u32, os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    let cdb: [u8; 10] = [0u8; 10]
+    cdb[0] = SCSI_READ_CAPACITY
+    let last_error = os.drivers.usb.error.UsbError.Timeout
+    let attempts = recovery.capacity_attempts()
+    for attempt in 0..attempts {
+        if budget.expired() {
+            os.utils.bootlog.log("USB: msc addr ${storage.target.address}: budget exhausted at READ CAPACITY\n")
+            return .Err(last_error)
+        }
+        let phase = Phase.receive(8)
+        match bot(mut host, storage, mut cdb, 10, mut phase, budget, recovery) {
+            .Ok(()) => {
+                let data = phase.data
+                let last_lba = rs.u32_be([data[0], data[1], data[2], data[3]])
+                let block = rs.u32_be([data[4], data[5], data[6], data[7]])
+                if block != os.drivers.block.SECTOR_SIZE.to_u32() {
+                    os.utils.bootlog.log("USB: mass storage at addr ${storage.target.address}: block size ${block} unsupported\n")
+                    return .Err(os.drivers.usb.error.UsbError.Unsupported)
+                }
+                if last_lba == std.u32.MAX {
+                    os.utils.bootlog.log("USB: mass storage at addr ${storage.target.address}: invalid last LBA 0x${rs.hex((last_lba).to_u64(), 0)}\n")
+                    return .Err(os.drivers.usb.error.UsbError.Unsupported)
+                }
+                return .Ok(last_lba + 1)
+            }
+            .Err(error) => { last_error = error }
+        }
+        if attempt + 1 < attempts {
+            let ready: [u8; 6] = [0u8; 6]
+            ready[0] = SCSI_TEST_UNIT_READY
+            let phase = Phase.none()
+            if bot(mut host, storage, mut ready, 6, mut phase, budget, recovery) is .Err(error) {
+                last_error = error
+            }
+            os.drivers.usb.delay_ms(CAPACITY_RETRY_MS)
+        }
+    }
+    os.utils.bootlog.log("USB: mass storage at addr ${storage.target.address}: READ CAPACITY failed (${last_error})\n")
+    .Err(last_error)
+}
+
+priv fn block_cdb(opcode: u8, lba: u32, count: u16) -> [u8; 10] {
+    let cdb: [u8; 10] = [0u8; 10]
+    cdb[0] = opcode
+    cdb[2] = (lba >> 24).to_u8()
+    cdb[3] = (lba >> 16).to_u8()
+    cdb[4] = (lba >> 8).to_u8()
+    cdb[5] = lba.to_u8()
+    cdb[7] = (count >> 8).to_u8()
+    cdb[8] = count.to_u8()
+    cdb
+}
+
+priv fn bot(
+    mut host: os.drivers.usb.host.UsbHost,
+    storage: Storage,
+    mut cdb: [u8],
+    cdb_len: u8,
+    mut phase: Phase,
+    budget: os.drivers.usb.Budget,
+    recovery: Recovery,
+) -> Result<(), os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    if !storage.alive() {
+        return .Err(os.drivers.usb.error.UsbError.NoDevice)
+    }
+    let opcode: u8 = rs.first(cdb).unwrap_or(0)
+    let attempt: u32 = 1
+    let hard: u32 = 0
+    let hard_attempts = recovery.hard_attempts()
+    let recovery_attempts = recovery.recovery_attempts()
+    loop {
+        let failure: BotFailure = match bot_once(mut host, storage, mut cdb, cdb_len, mut phase) {
+            .Ok(()) => return .Ok(())
+            .Err(failure) => failure
+        }
+        log_command_failure(storage, opcode, attempt, failure)
+        match failure {
+            BotFailure.Status(_) => {
+                return condition_recovery(mut host, storage, mut cdb, cdb_len, mut phase, attempt, budget, recovery)
+            }
+            BotFailure.Transport(stage, error) => {
+                if !retryable(error) && !(error is os.drivers.usb.error.UsbError.Halted) {
+                    return .Err(error)
+                }
+                hard += 1
+                if !settle(mut host, storage, stage_label(stage), recovery_attempts, budget) {
+                    if recovery == Recovery.Full {
+                        storage.mark_dead()
+                    }
+                    return .Err(error)
+                }
+                if hard >= hard_attempts || budget.expired() || attempt >= COMMAND_ATTEMPTS {
+                    return .Err(error)
+                }
+            }
+        }
+        attempt += 1
+    }
+}
+
+priv fn condition_recovery(
+    mut host: os.drivers.usb.host.UsbHost,
+    storage: Storage,
+    mut cdb: [u8],
+    cdb_len: u8,
+    mut phase: Phase,
+    attempt: u32,
+    budget: os.drivers.usb.Budget,
+    recovery: Recovery,
+) -> Result<(), os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    let .Some((key, code)) = request_sense(mut host, storage) else {
+        os.utils.bootlog.log("USB: msc addr ${storage.target.address}: request sense failed, resetting\n")
+        if !settle(mut host, storage, "sense failed", recovery.recovery_attempts(), budget) {
+            if recovery == Recovery.Full {
+                storage.mark_dead()
+            }
+            return .Err(os.drivers.usb.error.UsbError.NoDevice)
+        }
+        return retry_command(mut host, storage, mut cdb, cdb_len, mut phase, attempt, budget, recovery)
+    }
+    os.utils.bootlog.log("USB: msc addr ${storage.target.address}: sense 0x${rs.hex((key).to_u64(), 2)}/0x${rs.hex((code).to_u64(), 2)}\n")
+    if key != SENSE_UNIT_ATTENTION && key != SENSE_NOT_READY {
+        if key == SENSE_ILLEGAL_REQUEST {
+            storage.no_flush.store(true)
+        }
+        return .Err(os.drivers.usb.error.UsbError.Halted)
+    }
+    retry_command(mut host, storage, mut cdb, cdb_len, mut phase, attempt, budget, recovery)
+}
+
+priv fn retry_command(
+    mut host: os.drivers.usb.host.UsbHost,
+    storage: Storage,
+    mut cdb: [u8],
+    cdb_len: u8,
+    mut phase: Phase,
+    attempt: u32,
+    budget: os.drivers.usb.Budget,
+    recovery: Recovery,
+) -> Result<(), os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    let opcode: u8 = rs.first(cdb).unwrap_or(0)
+    if !storage.alive() {
+        return .Err(os.drivers.usb.error.UsbError.NoDevice)
+    }
+    match bot_once(mut host, storage, mut cdb, cdb_len, mut phase) {
+        .Ok(()) => .Ok(())
+        .Err(failure) => {
+            log_command_failure(storage, opcode, attempt + 1, failure)
+            let error = failure.error()
+            if (failure is BotFailure.Transport(_, _)) && !settle(mut host, storage, "retry", recovery.recovery_attempts(), budget) && recovery == Recovery.Full {
+                storage.mark_dead()
+            }
+            .Err(error)
+        }
+    }
+}
+
+priv fn request_sense(mut host: os.drivers.usb.host.UsbHost, storage: Storage) -> Option<(u8, u8)> needs { hw.Hw } {
+    let cdb: [u8; 6] = [0u8; 6]
+    cdb[0] = SCSI_REQUEST_SENSE
+    cdb[4] = SENSE_BYTES.to_u8()
+    let phase = Phase.receive(18)
+    bot_once(mut host, storage, mut cdb, 6, mut phase).ok()?
+    let data = phase.data
+    .Some((data[2] & 0x0f, data[12]))
+}
+
+priv fn retryable(error: os.drivers.usb.error.UsbError) -> bool {
+    (error is os.drivers.usb.error.UsbError.Transaction | os.drivers.usb.error.UsbError.Timeout)
+}
+
+priv fn log_command_failure(storage: Storage, opcode: u8, attempt: u32, failure: BotFailure) needs { hw.Hw } {
+    let detail: str = match failure {
+        BotFailure.Status(status) => "status ${status}"
+        BotFailure.Transport(_, error) => "${error}"
+    }
+    os.utils.bootlog.log("USB: msc addr ${storage.target.address}: command 0x${rs.hex((opcode).to_u64(), 2)} attempt ${attempt} stage=${stage_label(failure.stage())} failed (${detail})\n")
+    os.drivers.usb.events.record(os.drivers.usb.events.EventKind.Storage, storage.host.to_u8(), .Some(storage.location), storage.target.address, stage_label(failure.stage()), os.drivers.usb.events.EventData.Failed(failure.error()))
+}
+
+priv fn stage_label(stage: Stage) -> str {
+    match stage {
+        Stage.Cbw => "cbw"
+        Stage.Data => "data"
+        Stage.Csw => "csw"
+    }
+}
+
+priv fn bot_once(
+    mut host: os.drivers.usb.host.UsbHost,
+    storage: Storage,
+    mut cdb: [u8],
+    cdb_len: u8,
+    mut phase: Phase,
+) -> Result<(), BotFailure> needs { hw.Hw } {
+    if !storage.alive() {
+        return .Err(bot_failure(Stage.Cbw, os.drivers.usb.error.UsbError.NoDevice))
+    }
+    let tag = NEXT_TAG.fetch_add(1)
+    let dir_in: bool = phase.dir == .In
+    let length = phase.data.len().to_u32()
+    let cbw: [u8; 31] = [0u8; 31]
+    rs.copy(mut cbw[0..4], rs.to_le_bytes_u32(CBW_SIGNATURE))
+    rs.copy(mut cbw[4..8], rs.to_le_bytes_u32(tag))
+    rs.copy(mut cbw[8..12], rs.to_le_bytes_u32(length))
+    cbw[12] = if dir_in {
+        CBW_FLAG_IN
+    } else {
+        0
+    }
+    cbw[13] = 0
+    cbw[14] = cdb_len
+    let copy_len = std.num.min(cdb.len(), cbw.len() - 15)
+    rs.copy(mut cbw[15..15 + copy_len], cdb[..copy_len])
+    let written: u64 = host.bulk_out(storage.out_pipe, cbw).map_err({ move error => bot_failure(Stage.Cbw, error) })?
+    if written != CBW_SIZE {
+        return .Err(bot_failure(Stage.Cbw, os.drivers.usb.error.UsbError.Transaction))
+    }
+    if data_stage(mut host, storage, mut phase) is .Err(failure) {
+        return match failure {
+            BotFailure.Transport(Stage.Data, os.drivers.usb.error.UsbError.Halted) => {
+                data_stall(mut host, storage, tag, dir_in)
+            }
+            other => .Err(other)
+        }
+    }
+    read_csw(mut host, storage, tag)
+}
+
+priv fn data_stage(mut host: os.drivers.usb.host.UsbHost, storage: Storage, mut phase: Phase) -> Result<(), BotFailure> needs { hw.Hw } {
+    if phase.dir == .None {
+        return .Ok(())
+    }
+    let moved: Result<u64, os.drivers.usb.error.UsbError> = if phase.dir == .In {
+        host.bulk_in(storage.in_pipe, mut phase.data)
+    } else {
+        host.bulk_out(storage.out_pipe, phase.data)
+    }
+    match moved {
+        .Err(error) => .Err(bot_failure(.Data, error))
+        .Ok(n) if n != phase.data.len() => .Err(bot_failure(.Data, .Transaction))
+        .Ok(_) => .Ok(())
+    }
+}
+
+priv fn data_stall(mut host: os.drivers.usb.host.UsbHost, storage: Storage, tag: u32, dir_in: bool) -> Result<(), BotFailure> needs { hw.Hw } {
+    let (endpoint, pipe, label) = if dir_in {
+        (storage.in_endpoint, storage.in_pipe, "in")
+    } else {
+        (storage.out_endpoint, storage.out_pipe, "out")
+    }
+    let cleared = clear_halt(mut host, storage, endpoint, pipe)
+    match read_csw(mut host, storage, tag) {
+        .Err(BotFailure.Status(status)) => {
+            os.utils.bootlog.log("USB: msc addr ${storage.target.address}: clear halt (data) ${label}=${cleared_label(cleared)}, csw status ${status}\n")
+            .Err(BotFailure.Status(status))
+        }
+        .Err(failure) => {
+            os.utils.bootlog.log("USB: msc addr ${storage.target.address}: clear halt (data) ${label}=${cleared_label(cleared)}, csw unavailable\n")
+            .Err(failure)
+        }
+        .Ok(()) => {
+            os.utils.bootlog.log("USB: msc addr ${storage.target.address}: clear halt (data) ${label}=${cleared_label(cleared)}, csw passed but data short\n")
+            .Err(bot_failure(Stage.Data, os.drivers.usb.error.UsbError.Transaction))
+        }
+    }
+}
+
+priv fn read_csw(mut host: os.drivers.usb.host.UsbHost, storage: Storage, tag: u32) -> Result<(), BotFailure> needs { hw.Hw } {
+    match csw_once(mut host, storage, tag) {
+        .Err(BotFailure.Transport(Stage.Csw, os.drivers.usb.error.UsbError.Halted)) => {
+            let cleared = clear_halt(mut host, storage, storage.in_endpoint, storage.in_pipe)
+            os.utils.bootlog.log("USB: msc addr ${storage.target.address}: clear halt (csw) in=${cleared_label(cleared)}, reading csw again\n")
+            csw_once(mut host, storage, tag)
+        }
+        other => other
+    }
+}
+
+priv fn csw_once(mut host: os.drivers.usb.host.UsbHost, storage: Storage, tag: u32) -> Result<(), BotFailure> needs { hw.Hw } {
+    let csw: [u8; 13] = [0u8; 13]
+    let received: u64 = host.bulk_in(storage.in_pipe, mut csw).map_err({ move error => bot_failure(Stage.Csw, error) })?
+    if received != CSW_SIZE {
+        return .Err(bot_failure(Stage.Csw, os.drivers.usb.error.UsbError.Transaction))
+    }
+    let signature = std.bytes.load_u32_le(csw, 0)
+    let csw_tag = std.bytes.load_u32_le(csw, 4)
+    if signature != CSW_SIGNATURE || csw_tag != tag {
+        return .Err(bot_failure(Stage.Csw, os.drivers.usb.error.UsbError.Transaction))
+    }
+    match csw[12] {
+        CSW_STATUS_PASSED => .Ok(())
+        CSW_STATUS_FAILED => .Err(BotFailure.Status(csw[12]))
+        CSW_STATUS_PHASE => .Err(bot_failure(Stage.Csw, os.drivers.usb.error.UsbError.Transaction))
+        _ => .Err(bot_failure(Stage.Csw, os.drivers.usb.error.UsbError.Transaction))
+    }
+}
+
+priv fn clear_halt(mut host: os.drivers.usb.host.UsbHost, storage: Storage, endpoint: u8, pipe: u8) -> bool needs { hw.Hw } {
+    let feature = host.control_write(storage.target, os.drivers.usb.protocol.SetupPacket.clear_endpoint_halt(endpoint))
+    let abort = host.abort_pipe(pipe)
+    feature.is_ok() && abort.is_ok()
+}
+
+priv fn cleared_label(cleared: bool) -> str {
+    if cleared {
+        "ok"
+    } else {
+        "failed"
+    }
+}
+
+priv fn bot_failure(stage: Stage, error: os.drivers.usb.error.UsbError) -> BotFailure {
+    BotFailure.Transport(stage, error)
+}
+
+priv fn settle(
+    mut host: os.drivers.usb.host.UsbHost,
+    storage: Storage,
+    reason: str,
+    attempts: u32,
+    budget: os.drivers.usb.Budget,
+) -> bool needs { hw.Hw } {
+    let target = storage.target
+    for attempt in 1..=attempts {
+        let abort_out = host.abort_pipe(storage.out_pipe)
+        let abort_in = host.abort_pipe(storage.in_pipe)
+        let reset = host.control_write(target, os.drivers.usb.protocol.SetupPacket.class_out_interface(BULK_ONLY_RESET, 0, storage.interface.to_u16()))
+        let clear_in: Result<(), os.drivers.usb.error.UsbError> = reset.and_then({ move _ => host.control_write(target, os.drivers.usb.protocol.SetupPacket.clear_endpoint_halt(storage.in_endpoint)) })
+        let clear_out: Result<(), os.drivers.usb.error.UsbError> = clear_in.and_then({ move _ => host.control_write(target, os.drivers.usb.protocol.SetupPacket.clear_endpoint_halt(storage.out_endpoint)) })
+        host.reset_toggle(storage.in_pipe)
+        host.reset_toggle(storage.out_pipe)
+        os.utils.bootlog.log("USB: msc addr ${storage.target.address}: reset recovery (${reason}) attempt ${attempt}/${attempts} bulk=${outcome(reset)} halt-in=${outcome(clear_in)} halt-out=${outcome(clear_out)} pipes=${outcome(abort_out)}/${outcome(abort_in)}\n")
+        let recovered = reset.is_ok() && clear_in.is_ok() && clear_out.is_ok() && abort_out.is_ok() && abort_in.is_ok()
+        if recovered {
+            return true
+        }
+        if reset.is_err() || budget.expired() {
+            return false
+        }
+    }
+    false
+}
+
+priv fn outcome(result: Result<(), os.drivers.usb.error.UsbError>) -> str {
+    if result.is_ok() {
+        "ok"
+    } else {
+        "failed"
+    }
+}
+
+priv fn trim_ascii(bytes: [u8]) -> str {
+    let text: str = rs.empty_str()
+    for byte in bytes {
+        text.push_scalar(if (byte >= 0x20 && byte < 0x7f) {
+            byte.to_u32()
+        } else {
+            ' '
+        })
+    }
+    text.trim_end().clone()
+}
+

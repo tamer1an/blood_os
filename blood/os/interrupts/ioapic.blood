@@ -1,0 +1,158 @@
+namespace os.interrupts.ioapic
+
+priv const IORESEL: u64 = 0x00
+
+priv const IOWIN: u64 = 0x10
+
+priv const ACTIVE_LOW_BIT: u32 = 1u32 << 13
+
+priv const LEVEL_BIT: u32 = 1u32 << 15
+
+pub const NO_GSI: u32 = std.u32.MAX
+
+priv const RTE_BASE: u32 = 0x10
+
+priv const IOAPIC_VER: u32 = 0x01
+
+pub const BASE: hw.AtomicU64 = hw.AtomicU64 { slot: 188 }
+
+pub const GSI_BASE: hw.AtomicU32 = hw.AtomicU32 { slot: 189 }
+
+pub const ENTRIES: hw.AtomicU32 = hw.AtomicU32 { slot: 190 }
+
+pub const OVERRIDES: hw.Lock<[GsiOverride; 16]> = hw.Lock<[GsiOverride; 16]> { slot: 191, key: std.hot.box_key<[GsiOverride; 16]>() }
+
+@derive(Copy)
+pub struct GsiOverride {
+    pub f0: u32
+    pub f1: u16
+}
+
+pub fn GsiOverride.new(gsi: u32, flags: u16) -> GsiOverride {
+    GsiOverride { f0: gsi, f1: flags }
+}
+
+
+priv fn ioreg(offset: u64) -> u64 needs { hw.Hw } {
+    let base = BASE.load()
+    base + offset
+}
+
+priv const MADT_SIGNATURE: u32 = rs.u32_le(b"APIC")
+
+priv const MADT_ENTRIES_OFFSET: u64 = 44
+
+priv fn parse_madt(madt: u64) -> bool needs { hw.Hw } {
+    let .Some(len) = os.utils.acpi.table_length(os.utils.acpi.read_table_u32(madt, 4), MADT_ENTRIES_OFFSET) else {
+        return false
+    }
+    let offset = MADT_ENTRIES_OFFSET
+    let ioapic_found: bool = false
+    while os.utils.acpi_table.entry_end(offset, 2, len).is_some() {
+        let entry_type = os.utils.acpi.read_table_u8(madt, offset)
+        let entry_len = os.utils.acpi.read_table_u8(madt, offset + 1).to_u64()
+        if entry_len < 2 {
+            break
+        }
+        let .Some(next) = os.utils.acpi_table.entry_end(offset, entry_len, len) else {
+            break
+        }
+        let entry = madt + offset
+        match entry_type {
+            1 if !ioapic_found && entry_len >= 12 => {
+                BASE.store(os.utils.acpi.read_table_u32(entry, 4).to_u64())
+                GSI_BASE.store(os.utils.acpi.read_table_u32(entry, 8))
+                ioapic_found = true
+            }
+            2 if entry_len >= 10 => {
+                let irq = os.utils.acpi.read_table_u8(entry, 2).to_u64()
+                let gsi = os.utils.acpi.read_table_u32(entry, 4)
+                let flags = os.utils.acpi.read_table_u16(entry, 8)
+                if irq < 16 {
+                    OVERRIDES.with({ mut g => { g[irq] = GsiOverride.new(gsi, flags) } })
+                }
+            }
+            _ => {}
+        }
+        offset = next
+    }
+    ioapic_found && BASE.load() != 0
+}
+
+pub fn set_rsdp(addr: u64) needs { hw.Hw } {
+    os.utils.acpi.set_rsdp(addr)
+}
+
+pub fn init() -> bool needs { hw.Hw } {
+    let rsdp: u64 = match os.utils.acpi.rsdp() {
+        .Some(addr) => addr
+        .None => {
+            os.utils.bootlog.log("IOAPIC: RSDP not found, interrupt routing disabled\n")
+            return false
+        }
+    }
+    let madt: u64 = match os.utils.acpi.find_table(rsdp, MADT_SIGNATURE) {
+        .Some(addr) => addr
+        .None => {
+            os.utils.bootlog.log("IOAPIC: MADT not found, interrupt routing disabled\n")
+            return false
+        }
+    }
+    if !parse_madt(madt) {
+        os.utils.bootlog.log("IOAPIC: no IOAPIC entry in MADT, interrupt routing disabled\n")
+        return false
+    }
+    let base = BASE.load()
+    if !os.memory.paging.ensure_device_range(base, 4096) {
+        os.utils.bootlog.log("IOAPIC: controller page cannot be mapped uncached, interrupt routing disabled\n")
+        return false
+    }
+    {
+        hw.Hw.w32(ioreg(IORESEL), IOAPIC_VER)
+        let version = hw.Hw.r32(ioreg(IOWIN))
+        ENTRIES.store((version >> 16) + 1)
+    }
+    os.utils.bootlog.log("IOAPIC: base=0x${rs.hex(BASE.load(), 0)} gsi_base=${GSI_BASE.load()} entries=${ENTRIES.load()} mode=madt\n")
+    true
+}
+
+priv fn override_for(irq: u8) -> (u32, u16) needs { hw.Hw } {
+    if irq >= 16 {
+        return (irq.to_u32(), 0)
+    }
+    let slot = OVERRIDES.with({ mut table => table[irq.to_u64()] })
+    if slot.f0 == NO_GSI {
+        (irq.to_u32(), 0)
+    } else {
+        (slot.f0, slot.f1)
+    }
+}
+
+pub fn redirect(irq: u8, vector: u8) -> bool needs { hw.Hw } {
+    let base = BASE.load()
+    if base == 0 {
+        return false
+    }
+    let (gsi, flags) = override_for(irq)
+    let index = gsi.wrapping_sub(GSI_BASE.load())
+    if index >= ENTRIES.load() {
+        return false
+    }
+    let low = vector.to_u32()
+    if flags & 0b10 != 0 {
+        low |= ACTIVE_LOW_BIT
+    }
+    if flags & 0b1000 != 0 {
+        low |= LEVEL_BIT
+    }
+    let high = os.interrupts.apic.lapic_id().to_u32() << 24
+    {
+        // Destination first: writing the low half opens the line.
+        hw.Hw.w32(ioreg(IORESEL), RTE_BASE + index * 2 + 1)
+        hw.Hw.w32(ioreg(IOWIN), high)
+        hw.Hw.w32(ioreg(IORESEL), RTE_BASE + index * 2)
+        hw.Hw.w32(ioreg(IOWIN), low)
+    }
+    true
+}
+

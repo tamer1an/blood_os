@@ -1,0 +1,79 @@
+/// The last thing on the screen: what stopped the kernel and what it had logged before.
+namespace os.panic_screen
+
+priv const BG: common.palette.Rgb = common.palette.rgb(17, 17, 27)
+
+priv const PANEL: common.palette.Rgb = common.palette.rgb(30, 30, 46)
+
+priv const HEADER: common.palette.Rgb = common.palette.rgb(243, 139, 168)
+
+priv const TEXT: common.palette.Rgb = common.palette.rgb(205, 214, 244)
+
+priv const DIM: common.palette.Rgb = common.palette.rgb(147, 154, 183)
+
+priv const MARGIN: i32 = 60
+
+priv const ROW: i32 = 24
+
+priv const LOG_ROW: i32 = 18
+
+priv const CHAR: i32 = 9
+
+/// Where to draw; empty until the kernel has a screen.
+pub const SCREEN: hw.Lock<Vec<os.drivers.display.FrameBufferConfig>> = hw.Lock<Vec<os.drivers.display.FrameBufferConfig>> { slot: 3049, key: std.hot.box_key<Vec<os.drivers.display.FrameBufferConfig>>() }
+
+pub fn set_screen(fb: os.drivers.display.FrameBufferConfig) needs { hw.Hw } {
+    SCREEN.set([fb])
+}
+
+pub fn fault(lines: [str]) needs { hw.Hw } {
+    show("MIND OS :: UNHANDLED CPU EXCEPTION", lines)
+}
+
+pub fn panic(message: str) needs { hw.Hw } {
+    let used = hw.Hw.heap_used() / 1024
+    show("MIND OS :: KERNEL PANIC", [message.clone(), "Heap: ${used} of ${hw.Hw.heap_size() / 1024} KiB in use", "System halted. Reset the machine to continue."])
+}
+
+/// Never waits: whoever holds a lock now may never give it back.
+priv fn show(title: str, lines: [str]) needs { hw.Hw } {
+    let .Some(Some(fb)) = SCREEN.try_with({ mut s => rs.first(s) }) else {
+        return
+    }
+    let d = os.drivers.display.KernelDisplay.direct(fb)
+    d.fill_rect(0, 0, d.width(), d.height(), BG)
+    let width = d.width() - 2 * MARGIN
+    if width < 200 {
+        return
+    }
+    let chars = ((width - 40) / CHAR).to_u64()
+    let rows: Vec<str> = Vec.new()
+    for line in lines {
+        rows.append_move(os.utils.text.wrap_line(line, chars))
+    }
+    let height = std.num.min(72 + rows.len().to_i32() * ROW, d.height() - 2 * MARGIN)
+    d.fill_rect(MARGIN, MARGIN, width, height, PANEL)
+    d.fill_rect(MARGIN, MARGIN, width, 40, HEADER)
+    text(d, MARGIN + 16, MARGIN + 27, title, BG)
+    let y = MARGIN + 72
+    for i in 0..rows.len() {
+        text(d, MARGIN + 20, y, rows[i], if i + 1 == rows.len() { DIM } else { TEXT })
+        y += ROW
+    }
+    let bottom = d.height() - ROW
+    text(d, MARGIN + 16, bottom, "build ${os.utils.buildinfo.stamp()}", DIM)
+    y = MARGIN + height + ROW
+    let room = (bottom - 16 - y) / LOG_ROW - 1
+    if room < 1 {
+        return
+    }
+    text(d, MARGIN + 20, y, "Last boot log:", DIM)
+    for line in os.utils.bootlog.recent(room.to_u64()) {
+        y += LOG_ROW
+        text(d, MARGIN + 20, y, rs.first(os.utils.text.wrap_line(line, chars)) ?? "", TEXT)
+    }
+}
+
+priv fn text(d: os.drivers.display.KernelDisplay, x: i32, y: i32, line: str, color: common.palette.Rgb) needs { hw.Hw } {
+    let _ = os.font.FONTS.at(os.font.Face.Small.index()).try_with({ mut f => os.font.paint(d, f, x, y, line, d.fb.pixel_word(color)) })
+}

@@ -1,0 +1,174 @@
+namespace os.drivers.cpu_
+
+pub struct CpuInfo {
+    pub vendor: [u8; 13]
+    pub brand: [u8; 49]
+}
+
+pub fn CpuInfo.detect() -> CpuInfo needs { hw.Hw } {
+    let vendor: [u8; 13] = [0u8; 13]
+    let brand: [u8; 49] = [0u8; 49]
+    let cpuid0 = hw.cpuid(0, 0)
+    rs.copy(mut vendor[0..4], rs.to_le_bytes_u32(cpuid0.ebx))
+    rs.copy(mut vendor[4..8], rs.to_le_bytes_u32(cpuid0.edx))
+    rs.copy(mut vendor[8..12], rs.to_le_bytes_u32(cpuid0.ecx))
+    let ext = hw.cpuid(0x8000_0000, 0)
+    if ext.eax >= 0x8000_0004 {
+        for i in 0..3 {
+            let leaf = 0x8000_0002 + i
+            let c = hw.cpuid(leaf.to_u32(), 0)
+            let off = i * 16
+            rs.copy(mut brand[off..off + 4], rs.to_le_bytes_u32(c.eax))
+            rs.copy(mut brand[off + 4..off + 8], rs.to_le_bytes_u32(c.ebx))
+            rs.copy(mut brand[off + 8..off + 12], rs.to_le_bytes_u32(c.ecx))
+            rs.copy(mut brand[off + 12..off + 16], rs.to_le_bytes_u32(c.edx))
+        }
+    }
+    CpuInfo { vendor, brand }
+}
+
+pub fn CpuInfo.vendor_str(this: CpuInfo) -> str {
+    rs.from_utf8(this.vendor[..12]).unwrap_or("Unknown")
+}
+
+pub fn CpuInfo.brand_str(this: CpuInfo) -> str {
+    let len: u64 = rs.position(this.brand, { p1 =>
+        let b = p1
+        b == 0
+    }).unwrap_or(48)
+    if len == 0 {
+        return this.vendor_str()
+    }
+    let raw: str = rs.from_utf8(this.brand[..len]).unwrap_or("x86_64 CPU")
+    raw.trim()
+}
+
+pub fn CpuInfo.logical_threads(this: CpuInfo) -> u32 needs { hw.Hw } {
+    let leaf = hw.cpuid(1, 0)
+    let count = leaf.ebx >> 16 & 0xFF
+    std.num.max(count, 1)
+}
+
+
+priv const CR0_MP: u64 = 1 << 1
+
+priv const CR0_EM: u64 = 1 << 2
+
+priv const CR0_TS: u64 = 1 << 3
+
+priv const CR0_NE: u64 = 1 << 5
+
+priv const CR4_OSFXSR: u64 = 1 << 9
+
+priv const CR4_OSXMMEXCPT: u64 = 1 << 10
+
+priv const CR4_FSGSBASE: u64 = 1 << 16
+
+priv const CR4_SMEP: u64 = 1 << 20
+
+priv const CR4_SMAP: u64 = 1 << 21
+
+pub struct Protections {
+    pub smep: bool
+    pub smap: bool
+}
+
+pub fn enable_float() -> bool needs { hw.Hw } {
+    hw.Hw.write_cr0(hw.Hw.read_cr0() & ~(CR0_EM | CR0_TS) | CR0_MP | CR0_NE)
+    hw.Hw.write_cr4(hw.Hw.read_cr4() | CR4_OSFXSR | CR4_OSXMMEXCPT)
+    os.fpu.enable_xsave()
+}
+
+pub fn enable_protections() -> Protections needs { hw.Hw } {
+    let supported = hw.cpuid(0, 0).eax >= 7
+    let features = if supported {
+        hw.cpuid(7, 0)
+    } else {
+        hw.Cpuid { eax: 0, ebx: 0, ecx: 0, edx: 0 }
+    }
+    let smep = features.ebx & 1u32 << 7 != 0
+    let smap = features.ebx & 1u32 << 20 != 0
+    let cr4 = hw.Hw.read_cr4() & ~CR4_FSGSBASE
+    if smep {
+        cr4 |= CR4_SMEP
+    }
+    if smap {
+        cr4 |= CR4_SMAP
+    }
+    hw.Hw.write_cr4(cr4)
+    Protections { smep, smap }
+}
+
+pub struct Performance {
+    pub hwp: bool
+    pub turbo: bool
+}
+
+priv const MSR_PERF_CTL: u32 = 0x199
+
+priv const MSR_MISC_ENABLE: u32 = 0x1A0
+
+priv const MSR_TURBO_RATIO_LIMIT: u32 = 0x1AD
+
+priv const MSR_PM_ENABLE: u32 = 0x770
+
+priv const MSR_HWP_CAPABILITIES: u32 = 0x771
+
+priv const MSR_HWP_REQUEST: u32 = 0x774
+
+pub fn enable_performance() -> Performance needs { hw.Hw } {
+    let leaf = hw.cpuid(0, 0)
+    if leaf.eax < 6 {
+        return Performance { hwp: false, turbo: false }
+    }
+    let hypervisor = hw.cpuid(0x4000_0000, 0).eax
+    if hypervisor >= 0x4000_0000 {
+        return Performance { hwp: false, turbo: false }
+    }
+    let leaf6 = hw.cpuid(6, 0)
+    let turbo = leaf6.eax & 1u32 << 1 != 0
+    let hwp = leaf6.eax & 1u32 << 7 != 0
+    let intel = leaf.ebx == 0x756e_6547 && leaf.edx == 0x4965_6e69 && leaf.ecx == 0x6c65_746e
+    if !intel || !turbo {
+        return Performance { hwp, turbo }
+    }
+    {
+        let misc = hw.Hw.rdmsr(MSR_MISC_ENABLE)
+        if misc & 1u64 << 38 != 0 {
+            hw.Hw.wrmsr(MSR_MISC_ENABLE, misc & ~(1u64 << 38))
+        }
+    }
+    if hwp {
+        {
+            let enable = hw.Hw.rdmsr(MSR_PM_ENABLE)
+            if enable & 1 == 0 {
+                hw.Hw.wrmsr(MSR_PM_ENABLE, enable | 1)
+            }
+            let caps = hw.Hw.rdmsr(MSR_HWP_CAPABILITIES)
+            let highest = caps & 0xFF
+            let lowest = caps >> 24 & 0xFF
+            if highest != 0 {
+                let request = lowest | highest << 8 | highest << 16
+                hw.Hw.wrmsr(MSR_HWP_REQUEST, request)
+            }
+        }
+    } else {
+        {
+            let turbo_ratio = hw.Hw.rdmsr(MSR_TURBO_RATIO_LIMIT) & 0xFF
+            let leaf16 = hw.cpuid(0x16, 0)
+            let ratio: u64 = if turbo_ratio != 0 {
+                turbo_ratio
+            } else if leaf.eax >= 0x16 && leaf16.ebx != 0 {
+                (leaf16.ebx / 100).to_u64()
+            } else {
+                0
+            }
+            if ratio != 0 {
+                let control = hw.Hw.rdmsr(MSR_PERF_CTL)
+                hw.Hw.wrmsr(MSR_PERF_CTL, control & ~0xFF00 | (ratio & 0xFF) << 8)
+            }
+        }
+    }
+    Performance { hwp, turbo }
+}
+

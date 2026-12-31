@@ -1,0 +1,25 @@
+namespace os.user.audit
+
+test "the first rejection is logged immediately" {
+    let log = FaultLog.new()
+    assert log.record(0) == .Some(0)
+}
+
+test "a burst is suppressed until the window passes" {
+    let log = FaultLog.new()
+    assert log.record(10_000) == .Some(0)
+    assert log.record(10_001) == .None
+    assert log.record(10_999) == .None
+    assert log.record(11_000) == .Some(2)
+    assert log.record(11_500) == .None
+    assert log.record(12_000) == .Some(1)
+}
+
+test "a backwards timestamp cannot bypass the limit" {
+    let log = FaultLog.new()
+    assert log.record(5_000) == .Some(0)
+    assert log.record(4_000) == .None
+    assert log.record(5_999) == .None
+    assert log.record(6_000) == .Some(2)
+}
+

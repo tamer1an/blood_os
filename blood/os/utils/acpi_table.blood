@@ -1,0 +1,28 @@
+namespace os.utils.acpi_table
+
+pub const HEADER_BYTES: u64 = 36
+
+pub const MAX_TABLE_BYTES: u64 = 1u64 << 22
+
+pub fn bounded_length(raw: u32, minimum: u64) -> Option<u64> {
+    let length = raw.to_u64()
+    if length >= minimum && length <= MAX_TABLE_BYTES {
+        .Some(length)
+    } else {
+        .None
+    }
+}
+
+pub fn entry_end(offset: u64, entry_len: u64, table_len: u64) -> Option<u64> {
+    let end = (try offset.checked_add(entry_len)).ok()?
+    if end <= table_len {
+        .Some(end)
+    } else {
+        .None
+    }
+}
+
+pub fn valid_entry_address(address: u64, length: u64) -> bool {
+    address != 0 && length >= HEADER_BYTES && (try address.checked_add(length)).ok().is_some()
+}
+

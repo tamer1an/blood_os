@@ -1,0 +1,81 @@
+/// Physical memory set-up and the figures the diagnostics show about it.
+namespace os.memory
+
+pub const FRAME_ALLOCATOR: hw.Lock<os.memory.frame.FrameAllocator> = hw.Lock<os.memory.frame.FrameAllocator> { slot: 3002, key: std.hot.box_key<os.memory.frame.FrameAllocator>() }
+
+pub const PHYSICAL_LIMIT: hw.AtomicU64 = hw.AtomicU64 { slot: 3003 }
+
+pub fn physical_limit() -> u64 needs { hw.Hw } {
+    PHYSICAL_LIMIT.load()
+}
+
+/// The kernel's own heap, one block the runtime in `blood/rt/host.c` manages.
+@derive(Copy)
+pub struct HeapSnapshot {
+    pub total_bytes: u64
+    pub live_bytes: u64
+    pub peak_bytes: u64
+}
+
+pub fn HeapSnapshot.free_bytes(this: HeapSnapshot) -> u64 {
+    this.total_bytes.saturating_sub(this.live_bytes)
+}
+
+pub fn heap_stats() -> HeapSnapshot needs { hw.Hw } {
+    HeapSnapshot { total_bytes: hw.Hw.heap_size(), live_bytes: hw.Hw.heap_used(), peak_bytes: hw.Hw.heap_peak() }
+}
+
+pub fn heap_detail() -> str needs { hw.Hw } {
+    let heap = heap_stats()
+    "live ${heap.live_bytes} of ${heap.total_bytes} | peak ${heap.peak_bytes}"
+}
+
+pub fn init_memory(memory_map: [os.efi.MemoryDescriptor]) -> Result<(), str> needs { hw.Hw } {
+    let limit: u64 = 0
+    for desc in memory_map {
+        limit = std.num.max(limit, desc.end())
+    }
+    PHYSICAL_LIMIT.store(limit)
+    os.utils.bootlog.log("MEM: heap ${hw.Hw.heap_size() / 1024} KiB\n")
+    let conventional = os.memory.regions.conventional(memory_map)
+    let low_page = os.memory.regions.trampoline_page(memory_map)
+    if low_page.is_none() {
+        os.utils.bootlog.log("MEM: no free page below 1 MiB for the AP trampoline\n")
+        for desc in memory_map {
+            if desc.phys_start < 0x10_0000 && desc.end() > desc.phys_start {
+                os.utils.bootlog.log("MEM: low 0x${rs.hex(desc.phys_start, 0)}..0x${rs.hex(desc.end(), 0)} type ${desc.ty}\n")
+            }
+        }
+    }
+    FRAME_ALLOCATOR.with({ mut frames =>
+        frames.init(conventional, low_page)
+        verify_frame_reuse(mut frames)
+    })
+}
+
+priv fn verify_frame_reuse(mut frames: os.memory.frame.FrameAllocator) -> Result<(), str> needs { hw.Hw } {
+    let (.Some(first), .Some(second)) = (frames.allocate_zeroed_frame(), frames.allocate_zeroed_frame()) else {
+        return .Err("Не вдалося перевірити звільнення кадрів: немає вільної RAM")
+    }
+    if !frames.deallocate_frame(first) || !frames.deallocate_frame(second) {
+        return .Err("Не вдалося повернути кадри в список вільних")
+    }
+    let reused = frames.allocate_frame() == .Some(second) && frames.allocate_frame() == .Some(first)
+    if reused && frames.deallocate_frame(second) && frames.deallocate_frame(first) {
+        .Ok(())
+    } else {
+        .Err("Список вільних кадрів не повертає кадри у зворотному порядку")
+    }
+}
+
+pub fn allocate_frames(count: u64) -> Option<u64> needs { hw.Hw } {
+    FRAME_ALLOCATOR.with({ mut frames => frames.allocate_contiguous_frames(count) })
+}
+
+pub fn allocate_zeroed_frame() -> Option<u64> needs { hw.Hw } {
+    FRAME_ALLOCATOR.with({ mut frames => frames.allocate_zeroed_frame() })
+}
+
+pub fn free_frame(frame: u64) needs { hw.Hw } {
+    let _ = FRAME_ALLOCATOR.with({ mut frames => frames.deallocate_frame(frame) })
+}

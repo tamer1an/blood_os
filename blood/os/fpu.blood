@@ -1,0 +1,87 @@
+/// Floating-point and vector registers of user programs. The entry code saves and restores them;
+/// this module owns the memory they are kept in.
+namespace os.fpu
+
+/// Enough for x87, SSE and AVX state with the XSAVE header.
+pub const STATE_BYTES: u64 = 1024
+
+priv const X87_CONTROL_DEFAULT: u16 = 0x037F
+
+priv const MXCSR_DEFAULT: u32 = 0x1F80
+
+priv const MXCSR_AT: u64 = 24
+
+priv const XSAVE_AVX_MASK: u32 = 0x7
+
+priv const CR4_OSXSAVE: u64 = 1 << 18
+
+pub const XSAVE_MASK: hw.AtomicU32 = hw.AtomicU32 { slot: 51 }
+
+/// State components XSAVE handles, or 0 when the CPU only has FXSAVE.
+pub fn mask() -> u32 needs { hw.Hw } {
+    XSAVE_MASK.load()
+}
+
+pub fn enable_xsave() -> bool needs { hw.Hw } {
+    let features = hw.cpuid(1, 0).ecx
+    if hw.cpuid(0, 0).eax < 0xD || features & 1u32 << 26 == 0 || features & 1u32 << 28 == 0 {
+        return false
+    }
+    if hw.cpuid(0xD, 0).eax & XSAVE_AVX_MASK != XSAVE_AVX_MASK {
+        return false
+    }
+    hw.Hw.write_cr4(hw.Hw.read_cr4() | CR4_OSXSAVE)
+    if hw.Hw.xsetbv(XSAVE_AVX_MASK.to_u64()) & XSAVE_AVX_MASK.to_u64() != XSAVE_AVX_MASK.to_u64() {
+        return false
+    }
+    XSAVE_MASK.store(XSAVE_AVX_MASK)
+    true
+}
+
+/// One program's saved registers. `release` it when the program is gone.
+pub struct FpuState {
+    pub addr: u64
+}
+
+/// Registers as a program expects them at its first instruction: the default control words, all
+/// else zero. An all-zero XSAVE header means "every component in its initial state".
+pub fn initial() -> Option<FpuState> needs { hw.Hw } {
+    let addr = hw.Hw.dma_alloc(STATE_BYTES, 64)
+    if addr == 0 {
+        return .None
+    }
+    hw.Hw.w16(addr, X87_CONTROL_DEFAULT)
+    hw.Hw.w32(addr + MXCSR_AT, MXCSR_DEFAULT)
+    .Some(FpuState { addr })
+}
+
+pub fn FpuState.release(mut this: FpuState) needs { hw.Hw } {
+    if this.addr != 0 {
+        hw.Hw.dma_free(this.addr)
+        this.addr = 0
+    }
+}
+
+pub fn bind_current(state: FpuState) needs { hw.Hw } {
+    os.memory.paging.kpti.set_fpu_ptr(state.addr)
+}
+
+/// Keeps the registers the entry code saved at `saved` for the program bound to this CPU.
+pub fn commit(saved: u64) needs { hw.Hw } {
+    let target = os.memory.paging.kpti.fpu_ptr()
+    if target != 0 {
+        hw.Hw.mem_copy(target, saved, STATE_BYTES)
+    }
+}
+
+test "a fresh state carries only the default control words" {
+    provide { hw.Hw } {
+        let state = rs.unwrap(initial())
+        assert state.addr % 64 == 0
+        let bytes = hw.bytes(state.addr, STATE_BYTES)
+        assert rs.u16_le(bytes[..2]) == 0x037F
+        assert rs.u32_le(bytes[24..28]) == 0x1F80
+        assert rs.all(bytes[28..], { b => b == 0 })
+        state.release()
+    }
+}

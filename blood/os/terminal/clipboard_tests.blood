@@ -1,0 +1,85 @@
+namespace os.terminal.clipboard
+
+test "clipboard tracks text and emptiness" {
+    let clipboard = Clipboard.new()
+    assert clipboard.is_empty()
+    clipboard.set("hello")
+    assert clipboard.text() == "hello"
+    assert !clipboard.is_empty()
+}
+
+test "paste inserts single line at cursor" {
+    let input = "ab"
+    let cursor: u64 = 1
+    let outcome = paste_line("XY", mut input, mut cursor, 16)
+    assert outcome == PasteOutcome.Inserted
+    assert input == "aXYb"
+    assert cursor == 3
+}
+
+test "paste keeps utf8 and skips controls" {
+    let input = "a"
+    let cursor: u64 = 1
+    let outcome = paste_line("б\tв", mut input, mut cursor, 16)
+    assert outcome == PasteOutcome.Inserted
+    assert input == "aбв"
+    assert cursor == input.len()
+}
+
+test "paste returns empty for empty or control only text" {
+    let input = "a"
+    let cursor: u64 = 1
+    assert paste_line("", mut input, mut cursor, 16) == PasteOutcome.Empty
+    assert paste_line("\n", mut input, mut cursor, 16) == PasteOutcome.Empty
+    assert paste_line("\u{7}", mut input, mut cursor, 16) == PasteOutcome.Empty
+    assert input == "a"
+}
+
+test "paste accepts one trailing newline" {
+    let input: str = rs.empty_str()
+    let cursor: u64 = 0
+    let outcome = paste_line("echo ok\n", mut input, mut cursor, 16)
+    assert outcome == PasteOutcome.Inserted
+    assert input == "echo ok"
+    assert cursor == 7
+}
+
+test "paste rejects multiline and overflow" {
+    let input = "ab"
+    let cursor: u64 = 2
+    assert paste_line("one\ntwo", mut input, mut cursor, 64) == PasteOutcome.Rejected
+    assert paste_line("long", mut input, mut cursor, 5) == PasteOutcome.Rejected
+    assert input == "ab"
+    assert cursor == 2
+}
+
+test "join rows separates logical lines and joins wraps" {
+    let lines: [(str, bool); 3] = [("abcd", false), ("efgh", true), ("next", false)]
+    assert join_rows([((x1.0).clone(), (x1.1)) for x1 in lines]) == "abcdefgh\nnext"
+}
+
+test "selection text joins wrapped rows without newline" {
+    let lines: [(str, bool); 2] = [("abcd", false), ("efgh", true)]
+    let text = selection_text({ index => rs.at(lines, index) }, (0, 1), (1, 3))
+    assert text == .Some("bcdefg")
+}
+
+test "selection text keeps real line breaks and ignores empty edges" {
+    let lines: [(str, bool); 2] = [("first", false), ("second", false)]
+    assert selection_text({ index => rs.at(lines, index) }, (0, 0), (1, 0)) == .Some("first")
+    assert selection_text({ index => rs.at(lines, index) }, (0, 0), (1, 6)) == .Some("first\nsecond")
+    assert selection_text({ index => rs.at(lines, index) }, (0, 5), (1, 6)) == .Some("second")
+}
+
+test "selection text returns none for empty or missing rows" {
+    let lines: [(str, bool); 1] = [("first", false)]
+    assert selection_text({ index => rs.at(lines, index) }, (0, 1), (0, 1)) == .None
+    assert selection_text({ index => rs.at(lines, index) }, (0, 0), (1, 1)) == .None
+}
+
+test "range text joins only requested rows" {
+    let lines: [(str, bool); 3] = [("head", false), ("one", false), ("two", false)]
+    let text = range_text({ index => rs.at(lines, index) }, 1, 3)
+    assert text == "one\ntwo"
+}
+

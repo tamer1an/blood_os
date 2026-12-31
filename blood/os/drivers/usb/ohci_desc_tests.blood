@@ -1,0 +1,67 @@
+namespace os.drivers.usb.ohci_desc
+
+test "endpoint info packs address endpoint and packet" {
+    let info = endpoint_info(0x2a, 0x83, .Some(Direction.In), false, 64)
+    assert info & ED_FUNCTION_MASK == 0x2a
+    assert info >> ED_ENDPOINT_SHIFT & 0x0f == 0x3
+    assert info >> ED_DIRECTION_SHIFT & 0x03 == 0x02
+    assert info >> ED_MAX_PACKET_SHIFT & 0x07ff == 64
+    assert info & ED_LOW_SPEED == 0
+}
+
+test "endpoint info leaves direction to the td for control" {
+    let info = endpoint_info(7, 0, .None, true, 8)
+    assert info >> ED_DIRECTION_SHIFT & 0x03 == 0x00
+    assert info & ED_LOW_SPEED != 0
+}
+
+test "control phases use setup data0 and status data1" {
+    assert condition_code(setup_info()) == CC_NOT_ACCESSED
+    assert setup_info() & TD_DP_IN == 0
+    assert setup_info() & TD_DP_OUT == 0
+    assert setup_info() & 0x0300_0000 == TD_TOGGLE_DATA0
+    let data = data_info(Direction.In)
+    assert data & TD_DP_IN == TD_DP_IN
+    assert data & TD_ROUND != 0
+    assert data & 0x0300_0000 == TD_TOGGLE_DATA1
+    let status = status_info(Direction.In)
+    assert status & TD_DP_IN == TD_DP_IN
+    assert status & TD_DP_OUT == 0
+    assert status & 0x0300_0000 == TD_TOGGLE_DATA1
+}
+
+test "transfer info rounds short packets and defers toggle" {
+    let info = transfer_info(Direction.In)
+    assert info & 0x0300_0000 == TD_TOGGLE_ENDPOINT
+    assert info & TD_DP_IN == TD_DP_IN
+    assert info & TD_ROUND != 0
+    assert condition_code(info) == CC_NOT_ACCESSED
+}
+
+test "transferred reads fully and partially filled buffers" {
+    assert transferred(8, 0, 0x1000) == 8
+    assert transferred(8, 0x1003, 0x1000) == 3
+    assert transferred(8, 0x0fff, 0x1000) == 0
+    assert transferred(8, 0x2000, 0x1000) == 8
+}
+
+test "periodic interval is a power of two within the frame table" {
+    assert periodic_interval(0) == 1
+    assert periodic_interval(1) == 1
+    assert periodic_interval(2) == 2
+    assert periodic_interval(3) == 2
+    assert periodic_interval(10) == 8
+    assert periodic_interval(16) == 16
+    assert periodic_interval(31) == 16
+    assert periodic_interval(32) == 32
+    assert periodic_interval(200) == 32
+}
+
+test "only no error and data underrun count as success" {
+    assert is_success(CC_NO_ERROR)
+    assert is_success(CC_DATA_UNDERRUN)
+    assert !is_success(CC_STALL)
+    assert !is_success(CC_DEVICE_NOT_RESPONDING)
+    assert !is_success(CC_NOT_ACCESSED)
+}
+

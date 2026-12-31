@@ -1,0 +1,103 @@
+namespace os.drivers.nvme.dma
+
+pub const PAGE_BYTES: u64 = 4096
+
+pub const MAX_IN_FLIGHT: u64 = 8
+
+pub const SLOT_PAGES: u64 = 32
+
+pub const SLOT_BYTES: u64 = SLOT_PAGES * PAGE_BYTES
+
+pub const SLOT_SECTORS: u32 = (SLOT_BYTES / os.drivers.block.SECTOR_SIZE).to_u32()
+
+priv const PAGE_ADMIN_SQ: u64 = 0
+
+priv const PAGE_ADMIN_CQ: u64 = 1
+
+priv const PAGE_IO_SQ: u64 = 2
+
+priv const PAGE_IO_CQ: u64 = 3
+
+priv const PAGE_IDENTIFY: u64 = 4
+
+priv const PAGE_PRP: u64 = 5
+
+priv const PAGE_BOUNCE: u64 = PAGE_PRP + MAX_IN_FLIGHT
+
+priv const MEMORY_PAGES: u64 = PAGE_BOUNCE + MAX_IN_FLIGHT * SLOT_PAGES
+
+priv const MEMORY_BYTES: u64 = MEMORY_PAGES * PAGE_BYTES
+
+pub struct DmaMemory {
+    pub base: u64
+}
+
+pub fn DmaMemory.new() -> Option<DmaMemory> needs { hw.Hw } {
+    let base = os.memory.FRAME_ALLOCATOR.with({ mut g => g.allocate_contiguous_frames(MEMORY_PAGES) })?
+    hw.Hw.mem_fill(base, 0, MEMORY_BYTES)
+    .Some(DmaMemory { base })
+}
+
+pub fn DmaMemory.page(this: DmaMemory, index: u64) -> u64 {
+    this.base + index * PAGE_BYTES
+}
+
+pub fn DmaMemory.admin_sq_entry(this: DmaMemory, index: u64) -> u64 {
+    this.page(PAGE_ADMIN_SQ) + index * os.drivers.nvme.regs.QUEUE_ENTRY_SQ_BYTES
+}
+
+pub fn DmaMemory.admin_cq_entry(this: DmaMemory, index: u64) -> u64 {
+    this.page(PAGE_ADMIN_CQ) + index * os.drivers.nvme.regs.QUEUE_ENTRY_CQ_BYTES
+}
+
+pub fn DmaMemory.io_sq_entry(this: DmaMemory, index: u64) -> u64 {
+    this.page(PAGE_IO_SQ) + index * os.drivers.nvme.regs.QUEUE_ENTRY_SQ_BYTES
+}
+
+pub fn DmaMemory.io_cq_entry(this: DmaMemory, index: u64) -> u64 {
+    this.page(PAGE_IO_CQ) + index * os.drivers.nvme.regs.QUEUE_ENTRY_CQ_BYTES
+}
+
+pub fn DmaMemory.io_sq_address(this: DmaMemory) -> u64 {
+    this.page(PAGE_IO_SQ)
+}
+
+pub fn DmaMemory.io_cq_address(this: DmaMemory) -> u64 {
+    this.page(PAGE_IO_CQ)
+}
+
+pub fn DmaMemory.identify_ptr(this: DmaMemory) -> u64 {
+    this.page(PAGE_IDENTIFY)
+}
+
+pub fn DmaMemory.identify_address(this: DmaMemory) -> u64 {
+    this.page(PAGE_IDENTIFY)
+}
+
+pub fn DmaMemory.slot_ptr(this: DmaMemory, slot: u64) -> u64 {
+    this.page(PAGE_BOUNCE + slot * SLOT_PAGES)
+}
+
+pub fn DmaMemory.slot_address(this: DmaMemory, slot: u64) -> u64 {
+    this.page(PAGE_BOUNCE + slot * SLOT_PAGES)
+}
+
+pub fn DmaMemory.prp_second(this: DmaMemory, slot: u64, bytes: u64) -> u64 needs { hw.Hw } {
+    let pages = rs.div_ceil_u64(bytes, PAGE_BYTES)
+    let base = this.slot_address(slot)
+    if pages <= 1 {
+        return 0
+    }
+    if pages == 2 {
+        return base + PAGE_BYTES
+    }
+    let list = this.page(PAGE_PRP + slot)
+    for index in 1..pages {
+        {
+            hw.Hw.w64(list + (index - 1) * 8, base + index * PAGE_BYTES)
+        }
+    }
+    list
+}
+
+
