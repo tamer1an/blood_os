@@ -50,6 +50,8 @@ pub const CMD_HEADER_PRDTL_SHIFT: u32 = 16
 
 pub const PORT_CMD_ST: u32 = 1
 
+pub const PORT_CMD_SUD: u32 = 1u32 << 1
+
 pub const PORT_CMD_FRE: u32 = 1u32 << 4
 
 pub const PORT_CMD_CR: u32 = 1u32 << 15
