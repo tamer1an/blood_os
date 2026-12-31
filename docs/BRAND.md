@@ -14,6 +14,8 @@ and does not pretend to be a finished product.
 - **One line.** "A port of Mind OS by Andrii Diakun from Rust to Blood." It goes wherever the name appears for the
   first time in a text, such as the repository description and the README. Pictures with the logo say only "A port of
   Mind OS from Rust to the Blood language".
+- **Pages.** Under the logo stands only "A port of Mind OS". The small text at the bottom of the page gives the rest:
+  Mind OS is by Andrii Diakun, in Rust, and Blood OS is its port to Blood.
 - **Blood** is the programming language. No gore, no medicine, no horror.
 
 ## Kraplia
