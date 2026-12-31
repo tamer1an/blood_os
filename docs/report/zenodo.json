@@ -1,0 +1,47 @@
+{
+  "title": "Porting an operating system from Rust to Blood: bare-metal execution, defects found, and the limits of a port tested only in an emulator",
+  "upload_type": "publication",
+  "publication_type": "technicalnote",
+  "publication_date": "2026-12-31",
+  "version": "0.1.0",
+  "language": "eng",
+  "access_right": "open",
+  "license": "cc-by-4.0",
+  "creators": [
+    {
+      "name": "Trybynenko, Andrii",
+      "orcid": "0009-0008-6762-3671"
+    }
+  ],
+  "description": "<p>Blood is a young compiled language that checks memory use at compile time, stops on arithmetic overflow, and has no unsafe, no mutable globals and no inline assembly in ordinary code. It also has no bare-metal target. This report describes how Mind OS, an experimental x86-64 operating system of about 92,000 lines of Rust, was translated to it completely: UEFI loader, kernel, file systems, storage and USB drivers, isolated user programs and a language-model engine. Blood's Windows backend produces code that fits UEFI, and a runtime layer of about 1,650 lines of C and assembly supplies the rest. Kernel state moved from about 140 global variables to typed locks in numbered slots, and hardware access became an effect that function signatures declare. The work turned up 35 defects, most of them in logic that neither language checks. The integer path of the engine reached 87% of the original's speed in one run on one computer. The port passes its unit tests, fuzzing and scenarios in QEMU. It has never run on real hardware, and no claim is made beyond that.</p><p>Blood OS is a port of Mind OS by Andrii Diakun, who is not an author of this report and does not endorse it. The port and drafts of the report were written with Claude Code, an AI programming assistant. Not peer-reviewed.</p>",
+  "keywords": [
+    "operating system",
+    "language migration",
+    "Rust",
+    "Blood programming language",
+    "memory safety",
+    "UEFI",
+    "kernel security",
+    "QEMU"
+  ],
+  "related_identifiers": [
+    {
+      "identifier": "10.5281/zenodo.25729381",
+      "relation": "cites",
+      "resource_type": "software",
+      "scheme": "doi"
+    },
+    {
+      "identifier": "10.5281/zenodo.25349303",
+      "relation": "cites",
+      "resource_type": "software",
+      "scheme": "doi"
+    },
+    {
+      "identifier": "https://github.com/tamer1an/blood_os",
+      "relation": "isSupplementedBy",
+      "resource_type": "software",
+      "scheme": "url"
+    }
+  ]
+}
