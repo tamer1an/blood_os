@@ -160,7 +160,7 @@ priv fn run() -> bool needs { hw.Hw } {
     let wake: Option<u64> = .None
     match event {
         .Yielded => {}
-        .Spawn { path, args } => { wake = .Some(result(spawn(owner, path, args, process.space.fs, process.caps.for_child(), vfs))) }
+        .Spawn { path, args } => { wake = .Some(result(spawn(owner, path, args, process.space.fs, process.caps, vfs))) }
         .Wait(target) => { status = .Waiting(target) }
         .Exec(path) => match exec(vfs, process.space.fs, path) {
             .Ok(space) => {
@@ -218,8 +218,14 @@ priv fn exec(vfs: os.fs.vfs.VfsManager, context: os.fs.context.FsContext, path: 
 }
 
 priv fn spawn(parent: os.user.table.Owner, path: str, args: str, context: os.fs.context.FsContext, caps: os.user.cap.CapSet, vfs: os.fs.vfs.VfsManager) -> Result<u64, u64> needs { hw.Hw } {
-    let space = exec(vfs, context, path)?
-    let process = os.user.process.Process { space, caps, args: args.clone() }
+    // Checked before any disk is asked, so no file can take the place of this program.
+    let network = path == os.user.config.NET_PROGRAM && caps.contains(os.user.cap.CAP_NET)
+    let space = if network {
+        os.user.space.build(os.user.space.Embedded.Net.bytes(), context.clone()).map_err({ move e => load_errno(e) })?
+    } else {
+        exec(vfs, context, path)?
+    }
+    let process = os.user.process.Process { space, caps: if network { caps.for_network() } else { caps.for_child() }, args: args.clone() }
     let reserved = with_table({ mut t => t.reserve(parent) }) ?? .Err(os.user.abi.ECHILD)
     match reserved {
         .Ok(pid) => {

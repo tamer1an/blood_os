@@ -1,0 +1,105 @@
+/// Asking the network for an address (RFC 2131).
+namespace net.dhcp
+
+pub const CLIENT_PORT: u16 = 68
+pub const SERVER_PORT: u16 = 67
+
+pub const DISCOVER: u8 = 1
+pub const OFFER: u8 = 2
+pub const REQUEST: u8 = 3
+pub const ACK: u8 = 5
+pub const NAK: u8 = 6
+
+priv const FIXED: u64 = 236
+priv const MAGIC: u32 = 0x6382_5363
+priv const LEASE_DEFAULT_S: u32 = 3600
+
+@derive(Copy, Eq, Show, Default)
+pub struct Offer {
+    pub kind: u8
+    pub ip: u32
+    pub mask: u32
+    pub router: u32
+    pub dns: u32
+    pub server: u32
+    pub lease_s: u32
+}
+
+/// `chosen` is the offer to accept, for a request. No host name is sent.
+pub fn message(kind: u8, id: u32, mac: u64, chosen: Option<Offer>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(300)
+    out.push_u32_be(0x0101_0600)
+    out.push_u32_be(id)
+    // Seconds, then the wish for a broadcast answer: we have no address to be reached at yet.
+    out.push_u32_be(0x0000_8000)
+    while out.len() < 28 {
+        out.push(0)
+    }
+    net.wire.push_mac(mut out, mac)
+    while out.len() < FIXED {
+        out.push(0)
+    }
+    out.push_u32_be(MAGIC)
+    rs.extend(mut out, [53u8, 1, kind])
+    if chosen is .Some(offer) {
+        rs.extend(mut out, [50u8, 4])
+        out.push_u32_be(offer.ip)
+        rs.extend(mut out, [54u8, 4])
+        out.push_u32_be(offer.server)
+    }
+    rs.extend(mut out, [55u8, 4, 1, 3, 6, 51, 255])
+    while out.len() < 300 {
+        out.push(0)
+    }
+    out
+}
+
+/// An answer to the message with this `id` from this `mac`.
+pub fn read(data: [u8], id: u32, mac: u64) -> Option<Offer> {
+    if data.len() < FIXED + 4 || std.bytes.load_u32_be(data, 0) >> 8 != 0x02_0106 || std.bytes.load_u32_be(data, 4) != id {
+        return .None
+    }
+    if net.wire.load_mac(data, 28) != mac || std.bytes.load_u32_be(data, FIXED) != MAGIC {
+        return .None
+    }
+    let offer = Offer.default()
+    offer.ip = std.bytes.load_u32_be(data, 16)
+    offer.lease_s = LEASE_DEFAULT_S
+    let at = FIXED + 4
+    while at < data.len() && data[at] != 255 {
+        if data[at] == 0 {
+            at += 1
+            continue
+        }
+        if at + 2 > data.len() || at + 2 + data[at + 1].to_u64() > data.len() {
+            return .None
+        }
+        let len = data[at + 1].to_u64()
+        let value = data[at + 2..at + 2 + len]
+        match data[at] {
+            53 if len == 1 => { offer.kind = value[0] }
+            1 if len == 4 => { offer.mask = std.bytes.load_u32_be(value, 0) }
+            // Lists: the first one is enough.
+            3 if len >= 4 => { offer.router = std.bytes.load_u32_be(value, 0) }
+            6 if len >= 4 => { offer.dns = std.bytes.load_u32_be(value, 0) }
+            51 if len == 4 => { offer.lease_s = std.bytes.load_u32_be(value, 0) }
+            54 if len == 4 => { offer.server = std.bytes.load_u32_be(value, 0) }
+            _ => {}
+        }
+        at += 2 + len
+    }
+    if offer.kind == OFFER || offer.kind == ACK {
+        if !usable(offer.ip) || offer.server == 0 {
+            return .None
+        }
+    } else if offer.kind != NAK {
+        return .None
+    }
+    .Some(offer)
+}
+
+/// An address one machine can have.
+pub fn usable(ip: u32) -> bool {
+    let first = ip >> 24
+    first != 0 && first != 127 && first < 224
+}

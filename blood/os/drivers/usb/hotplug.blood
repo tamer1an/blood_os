@@ -40,6 +40,7 @@ pub fn poll(mut hosts: [os.drivers.usb.host.UsbHost]) -> bool needs { hw.Hw } {
         os.drivers.usb.events.record(os.drivers.usb.events.EventKind.Detach, index.to_u8(), .Some(location), 0, "released", os.drivers.usb.events.EventData.Count(released.len().to_u32()))
         os.drivers.usb.hid.detach(mut hosts, released)
         os.drivers.usb.msc.detach(mut hosts, released)
+        os.drivers.usb.net.detach(mut hosts, released)
     }
     let hid_synced = os.drivers.usb.hid.sync(mut hosts)
     let msc_synced = os.drivers.usb.msc.sync(mut hosts)
@@ -159,6 +160,7 @@ priv fn replug(
         os.drivers.usb.events.record(os.drivers.usb.events.EventKind.Detach, host_index.to_u8(), .Some(location), 0, "replug", os.drivers.usb.events.EventData.Count(released.len().to_u32()))
         os.drivers.usb.hid.detach(mut hosts, released)
         os.drivers.usb.msc.detach(mut hosts, released)
+        os.drivers.usb.net.detach(mut hosts, released)
     }
     enumerate(mut hosts, host_index, location)
 }

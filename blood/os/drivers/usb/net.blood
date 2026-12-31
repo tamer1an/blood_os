@@ -1,0 +1,434 @@
+/// USB Ethernet adapters that follow the CDC Ethernet standard. The driver moves whole frames for one program
+/// and never looks inside them. It is off until somebody turns it on; then frames wait in the controller's
+/// buffers until the program asks, and nothing answers the network by itself.
+namespace os.drivers.usb.net
+
+pub const FRAME_MIN: u64 = 14
+/// Without the checksum, which the adapter adds.
+pub const FRAME_MAX: u64 = 1514
+pub const NOTES_MAX: u64 = 64
+
+priv const CLASS_COMMUNICATION: u8 = 0x02
+priv const SUBCLASS_ETHERNET: u8 = 0x06
+priv const CLASS_DATA: u8 = 0x0A
+priv const DESCRIPTOR_STRING: u8 = 3
+priv const DESCRIPTOR_CLASS: u8 = 0x24
+priv const FUNCTION_UNION: u8 = 0x06
+priv const FUNCTION_ETHERNET: u8 = 0x0F
+priv const REQUEST_SET_INTERFACE: u8 = 0x0B
+priv const REQUEST_SET_FILTER: u8 = 0x43
+/// Frames for our own address and for everybody.
+priv const FILTER_ON: u16 = 0x000C
+priv const ENGLISH: u16 = 0x0409
+
+priv const CONFIGURATIONS_MAX: u8 = 4
+priv const CONTROL_MS: u64 = 300
+priv const BUDGET_MS: u64 = 1_500
+priv const SEND_MS: u64 = 500
+
+/// Where in a configuration the Ethernet function is.
+@derive(Copy, Eq, Show, Default)
+pub struct Function {
+    pub config: u8
+    pub control: u8
+    pub data: u8
+    pub alternate: u8
+    pub in_endpoint: u8
+    pub out_endpoint: u8
+    pub in_packet: u16
+    pub out_packet: u16
+    /// Number of the string that holds the hardware address.
+    pub address_string: u8
+}
+
+@derive(Copy)
+pub struct Adapter {
+    pub key: os.drivers.usb.device.DeviceKey
+    pub host: u64
+    pub target: os.drivers.usb.device.UsbTarget
+    pub function: Function
+    pub configured: bool
+    pub mac: u64
+    pub vendor: u16
+    pub product: u16
+    /// In and out, once it was turned on.
+    pub pipes: Option<(u8, u8)>
+}
+
+/// `adapters` holds at most one: the first found is used.
+pub struct State {
+    pub checked: Vec<os.drivers.usb.device.DeviceKey>
+    pub adapters: Vec<Adapter>
+    pub on: bool
+    pub received: u64
+    pub notes: Vec<u8>
+}
+
+/// Taken after `os.drivers.usb.HOSTS`, never before.
+pub const STATE: hw.Lock<State> = hw.Lock<State> { slot: 3063, key: std.hot.box_key<State>() }
+
+/// Finds the Ethernet function in a configuration descriptor, which is whatever the device sent.
+pub fn find_function(raw: [u8]) -> Option<Function> {
+    if raw.len() < 9 {
+        return .None
+    }
+    let f = Function.default()
+    f.config = raw[5]
+    let inside = false
+    let data_interface: Option<u8> = .None
+    let at: u64 = 0
+    while at + 2 <= raw.len() {
+        let len = raw[at].to_u64()
+        if len < 2 || at + len > raw.len() {
+            break
+        }
+        let d: [u8] = raw[at..at + len]
+        at += len
+        if d[1] == os.drivers.usb.protocol.DESCRIPTOR_INTERFACE && len >= 9 {
+            inside = d[5] == CLASS_COMMUNICATION && d[6] == SUBCLASS_ETHERNET
+            if inside {
+                f.control = d[2]
+            }
+            // Endpoints count from here on for the interface just begun.
+            f.in_endpoint = 0
+            f.out_endpoint = 0
+            f.data = d[2]
+            f.alternate = d[3]
+            if d[5] != CLASS_DATA || data_interface != .Some(d[2]) {
+                f.data = 0xFF
+            }
+        } else if d[1] == DESCRIPTOR_CLASS && inside && len >= 5 {
+            if d[2] == FUNCTION_UNION {
+                data_interface = .Some(d[4])
+            } else if d[2] == FUNCTION_ETHERNET {
+                f.address_string = d[3]
+            }
+        } else if d[1] == os.drivers.usb.protocol.DESCRIPTOR_ENDPOINT && len >= 7 && f.data != 0xFF && d[2] & 0x0F != 0 && d[3] & os.drivers.usb.protocol.ENDPOINT_TRANSFER_MASK == os.drivers.usb.protocol.ENDPOINT_TRANSFER_BULK {
+            let packet = std.bytes.load_u16_le(d, 4) & 0x07FF
+            if packet == 0 {
+                continue
+            }
+            if d[2] & os.drivers.usb.protocol.ENDPOINT_DIR_IN != 0 {
+                f.in_endpoint = d[2]
+                f.in_packet = packet
+            } else {
+                f.out_endpoint = d[2]
+                f.out_packet = packet
+            }
+            if f.in_endpoint != 0 && f.out_endpoint != 0 && f.address_string != 0 {
+                return .Some(f)
+            }
+        }
+    }
+    .None
+}
+
+/// The hardware address from a string descriptor: twelve hexadecimal digits. It has to be one a single
+/// machine can have.
+pub fn parse_address(raw: [u8]) -> Option<u64> {
+    if raw.len() < 26 || raw[0] < 26 || raw[1] != DESCRIPTOR_STRING {
+        return .None
+    }
+    let mac: u64 = 0
+    for i in 0..12 {
+        let unit = std.bytes.load_u16_le(raw, 2 + i * 2)
+        let ch = if unit < 0x80 { rs.to_ascii_uppercase_u8(unit.to_u8()) } else { 0 }
+        let digit: u8 = if ch >= '0' && ch <= '9' { ch - '0' } else if ch >= 'A' && ch <= 'F' { ch - 'A' + 10 } else { return .None }
+        mac = mac << 4 | digit.to_u64()
+    }
+    rs.then_some(mac != 0 && mac >> 40 & 1 == 0, mac)
+}
+
+priv fn control_budget() -> os.drivers.usb.Budget needs { hw.Hw } {
+    os.drivers.usb.Budget.after(BUDGET_MS).control_sliced(CONTROL_MS)
+}
+
+/// Asks one device whether it is a network adapter.
+priv fn examine(mut host: os.drivers.usb.host.UsbHost, index: u64, device: os.drivers.usb.device.UsbDevice) -> Result<Option<Adapter>, os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    let target = os.drivers.usb.device.UsbTarget.of(device)
+    let head: [u8; 18] = [0u8; 18]
+    host.control_read(target, os.drivers.usb.protocol.SetupPacket.get_descriptor(os.drivers.usb.protocol.DESCRIPTOR_DEVICE, 0, 18), mut head)?
+    let shared = false
+    for number in 0..std.num.min(head[17], CONFIGURATIONS_MAX) {
+        let raw = os.drivers.usb.descriptor.read_config_at(mut host, target, number)?
+        if number == 0 {
+            // A keyboard or a drive in the same device is in use already and would be cut off.
+            shared = rs.any(os.drivers.usb.descriptor.parse_interfaces(raw), { i => i.class == 0x03 || i.class == 0x08 })
+        }
+        let .Some(function) = find_function(raw) else {
+            continue
+        }
+        let configured = function.config == device.config_value
+        if shared && !configured {
+            continue
+        }
+        let text: [u8; 26] = [0u8; 26]
+        let ask = os.drivers.usb.protocol.SetupPacket.new(os.drivers.usb.protocol.REQUEST_DIR_DEVICE_TO_HOST, os.drivers.usb.protocol.REQUEST_GET_DESCRIPTOR,
+            DESCRIPTOR_STRING.to_u16() << 8 | function.address_string.to_u16(), ENGLISH, 26)
+        host.control_read(target, ask, mut text)?
+        let .Some(mac) = parse_address(text) else {
+            os.utils.bootlog.log("NET: adapter addr ${device.address} has no usable hardware address\n")
+            continue
+        }
+        let key = os.drivers.usb.device.DeviceKey.new(host.location(), device)
+        return .Ok(.Some(Adapter { key, host: index, target, function, configured, mac, vendor: device.vendor_id, product: device.product_id, pipes: .None }))
+    }
+    .Ok(.None)
+}
+
+/// Looks at every device not looked at before, until there is an adapter.
+priv fn look(mut hosts: [os.drivers.usb.host.UsbHost], mut state: State) needs { hw.Hw } {
+    for index in 0..hosts.len() {
+        let devices: Vec<os.drivers.usb.device.UsbDevice> = hosts[index].devices().clone()
+        for device in devices {
+            if !state.adapters.is_empty() {
+                return
+            }
+            let key = os.drivers.usb.device.DeviceKey.new(hosts[index].location(), device)
+            if device.device_class == 0x09 || rs.has(state.checked, key) {
+                continue
+            }
+            state.checked.push(key)
+            hosts[index].set_budget(control_budget())
+            match examine(mut hosts[index], index, device) {
+                .Ok(.Some(adapter)) => {
+                    os.utils.bootlog.log("NET: USB Ethernet adapter addr ${device.address}, vid 0x${rs.hex(device.vendor_id.to_u64(), 4)} pid 0x${rs.hex(device.product_id.to_u64(), 4)}, configuration ${adapter.function.config}\n")
+                    state.adapters.push(adapter)
+                }
+                .Ok(.None) => {}
+                .Err(error) => os.utils.bootlog.log("NET: addr ${device.address} not examined: ${error}\n")
+            }
+        }
+    }
+}
+
+priv fn with_state<R>(f: |mut Vec<os.drivers.usb.host.UsbHost>, mut State| -> R from { f }) -> R needs { hw.Hw } {
+    let (hosts_lease, hosts) = os.drivers.usb.HOSTS.lock()
+    defer os.drivers.usb.HOSTS.unlock(move hosts_lease, move hosts)
+    let (lease, state) = STATE.lock()
+    defer STATE.unlock(move lease, move state)
+    f(mut hosts, mut state)
+}
+
+/// Vendor and product of the adapter, and how many frames came in.
+pub fn known() -> Option<(u16, u16, u64)> needs { hw.Hw } {
+    with_state({ mut hosts, mut state =>
+        look(mut hosts, mut state)
+        rs.first(state.adapters).map({ move a => (a.vendor, a.product, state.received) })
+    })
+}
+
+/// Flags (1: there is an adapter, 2: it is on), a zero, six bytes of hardware address, vendor and product.
+pub fn status() -> Vec<u8> needs { hw.Hw } {
+    with_state({ mut hosts, mut state =>
+        look(mut hosts, mut state)
+        let out: Vec<u8> = Vec.new()
+        if rs.first(state.adapters) is .Some(a) {
+            out.push(if state.on { 3 } else { 1 })
+            out.push(0)
+            out.push_u16_be((a.mac >> 32).to_u16())
+            out.push_u32_be((a.mac & 0xFFFF_FFFF).to_u32())
+            out.push_u16_be(a.vendor)
+            out.push_u16_be(a.product)
+        } else {
+            out = Vec.filled(12, 0u8)
+        }
+        out
+    })
+}
+
+pub fn switch(on: bool) -> Result<(), os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    with_state({ mut hosts, mut state =>
+        look(mut hosts, mut state)
+        if state.on == on {
+            return .Ok(())
+        }
+        if state.adapters.is_empty() || state.adapters[0].host >= hosts.len() {
+            return .Err(.NoDevice)
+        }
+        let index = state.adapters[0].host
+        let result = if on { start(mut hosts[index], mut state.adapters[0]) } else { stop(mut hosts[index], state.adapters[0]) }
+        os.utils.bootlog.log("NET: ${if on { "on" } else { "off" }}${if result is .Err(error) { ": ${error}" } else { "" }}\n")
+        if result.is_ok() || !on {
+            state.on = on
+        }
+        state.notes.clear()
+        result
+    })
+}
+
+priv fn start(mut host: os.drivers.usb.host.UsbHost, mut adapter: Adapter) -> Result<(), os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    let (target, f) = (adapter.target, adapter.function)
+    host.set_budget(control_budget())
+    if adapter.pipes.is_none() {
+        if !adapter.configured {
+            host.control_write(target, os.drivers.usb.protocol.SetupPacket.set_configuration(f.config))?
+            adapter.configured = true
+        }
+        host.control_write(target, os.drivers.usb.protocol.SetupPacket.new(os.drivers.usb.protocol.REQUEST_TYPE_INTERFACE, REQUEST_SET_INTERFACE, f.alternate.to_u16(), f.data.to_u16(), 0))?
+        let .Some(in_pipe) = host.open_bulk(target, f.in_endpoint, f.in_packet) else {
+            return .Err(.NoMemory)
+        }
+        let .Some(out_pipe) = host.open_bulk(target, f.out_endpoint, f.out_packet) else {
+            host.close_pipe(in_pipe)
+            return .Err(.NoMemory)
+        }
+        adapter.pipes = .Some((in_pipe, out_pipe))
+    }
+    let .Some((in_pipe, _)) = adapter.pipes else {
+        return .Err(.NoDevice)
+    }
+    if !host.start_stream(in_pipe) {
+        return .Err(.Unsupported)
+    }
+    filter(mut host, adapter, FILTER_ON)
+    .Ok(())
+}
+
+priv fn stop(mut host: os.drivers.usb.host.UsbHost, adapter: Adapter) -> Result<(), os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    host.set_budget(control_budget())
+    filter(mut host, adapter, 0)
+    if adapter.pipes is .Some((in_pipe, _)) {
+        host.stop_stream(in_pipe)
+    }
+    .Ok(())
+}
+
+/// Which frames the adapter passes on. Not every adapter knows the request; those pass on what they like.
+priv fn filter(mut host: os.drivers.usb.host.UsbHost, adapter: Adapter, value: u16) needs { hw.Hw } {
+    if host.control_write(adapter.target, os.drivers.usb.protocol.SetupPacket.class_out_interface(REQUEST_SET_FILTER, value, adapter.function.control.to_u16())) is .Err(error) {
+        os.utils.bootlog.log("NET: packet filter not set: ${error}\n")
+    }
+}
+
+/// Runs `f` with the controller and the two pipes, when the adapter is on.
+priv fn when_on<R>(f: |mut os.drivers.usb.host.UsbHost, mut State, Adapter, u8, u8| -> Result<R, os.drivers.usb.error.UsbError> from { f }) -> Result<R, os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    with_state({ mut hosts, mut state =>
+        if !state.on || state.adapters.is_empty() || state.adapters[0].host >= hosts.len() {
+            return .Err(.NoDevice)
+        }
+        let adapter = state.adapters[0]
+        let .Some((in_pipe, out_pipe)) = adapter.pipes else {
+            return .Err(.NoDevice)
+        }
+        // The hot-plug check waits until no program is busy, so an adapter pulled out is noticed here first.
+        if !hosts[adapter.host].root_port_connected(adapter.key.root_port) {
+            return .Err(.NoDevice)
+        }
+        f(mut hosts[adapter.host], mut state, adapter, in_pipe, out_pipe)
+    })
+}
+
+/// Sends a frame under the adapter's own address, whatever address it carries.
+pub fn send(move frame: Vec<u8>) -> Result<(), os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    if frame.len() < FRAME_MIN || frame.len() > FRAME_MAX {
+        return .Err(.Buffer)
+    }
+    when_on({ mut host, mut _state, adapter, _in_pipe, out_pipe =>
+        frame.put_u16_be(6, (adapter.mac >> 32).to_u16())
+        frame.put_u32_be(8, (adapter.mac & 0xFFFF_FFFF).to_u32())
+        // A frame ends with a packet that is not full.
+        if frame.len() % adapter.function.out_packet.to_u64() == 0 {
+            frame.push(0)
+        }
+        host.set_budget(os.drivers.usb.Budget.after(SEND_MS).sliced(SEND_MS))
+        host.bulk_out(out_pipe, frame).map({ move _ => () })
+    })
+}
+
+/// The next frame, or 0 when none has come in.
+pub fn receive(mut frame: [u8]) -> Result<u64, os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    when_on({ mut host, mut state, _adapter, in_pipe, _out_pipe =>
+        let count = host.take_stream(in_pipe, mut frame)?
+        if count > 0 {
+            state.received = state.received.saturating_add(1)
+        }
+        .Ok(count)
+    })
+}
+
+pub fn notes() -> Vec<u8> needs { hw.Hw } {
+    STATE.with({ mut state => state.notes.clone() })
+}
+
+pub fn set_notes(move bytes: Vec<u8>) needs { hw.Hw } {
+    STATE.with({ mut state => { state.notes = bytes.clone() } })
+}
+
+/// For numbers an attacker should not guess. Without RDRAND only the clock is left.
+pub fn random() -> u64 needs { hw.Hw } {
+    let x = hw.Hw.random() ^ hw.Hw.rdtsc().wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    x = (x ^ x >> 30).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+    x = (x ^ x >> 27).wrapping_mul(0x94D0_49BB_1331_11EB)
+    x ^ x >> 31
+}
+
+pub fn detach(mut hosts: [os.drivers.usb.host.UsbHost], keys: [os.drivers.usb.device.DeviceKey]) needs { hw.Hw } {
+    STATE.with({ mut state =>
+        state.checked.retain({ key => !rs.has(keys, key) })
+        if state.adapters.is_empty() || !rs.has(keys, state.adapters[0].key) {
+            return
+        }
+        let gone = state.adapters[0]
+        if gone.pipes is .Some((in_pipe, out_pipe)) && gone.host < hosts.len() {
+            hosts[gone.host].close_pipe(in_pipe)
+            hosts[gone.host].close_pipe(out_pipe)
+        }
+        state.adapters.clear()
+        state.on = false
+        state.notes.clear()
+        os.utils.bootlog.log("NET: adapter removed\n")
+    })
+}
+
+priv const SAMPLE: [u8; 71] = [
+    9u8, 2, 71, 0, 2, 1, 0, 0xC0, 50,
+    9, 4, 0, 0, 1, 2, 6, 0, 0,
+    5, 0x24, 0, 0x10, 1,
+    5, 0x24, 6, 0, 1,
+    13, 0x24, 0x0F, 3, 0, 0, 0, 0, 0xEA, 5, 0, 0, 0,
+    7, 5, 0x81, 3, 16, 0, 32,
+    9, 4, 1, 1, 2, 0x0A, 0, 0, 0,
+    7, 5, 0x82, 2, 64, 0, 0,
+    7, 5, 0x02, 2, 64, 0, 0,
+]
+
+test "the Ethernet function is found" {
+    let .Some(f) = find_function(SAMPLE) else {
+        assert false
+        return
+    }
+    assert f.config == 1 && f.control == 0 && f.data == 1 && f.alternate == 1
+    assert f.in_endpoint == 0x82 && f.out_endpoint == 2 && f.in_packet == 64 && f.address_string == 3
+}
+
+test "damaged descriptors are refused without harm" {
+    for cut in 0..SAMPLE.len() {
+        assert find_function(SAMPLE[..cut]).is_none()
+    }
+    for at in 0..SAMPLE.len() {
+        for value in [0u8, 1, 2, 7, 0x24, 0x80, 0xFF] {
+            let bad = SAMPLE.to_vec()
+            bad[at] = value
+            if find_function(bad) is .Some(f) {
+                assert f.in_packet > 0 && f.out_packet > 0 && f.in_endpoint & 0x80 != 0 && f.out_endpoint & 0x0F != 0
+            }
+        }
+    }
+}
+
+test "hardware addresses" {
+    let raw: Vec<u8> = [26u8, 3]
+    for ch in std.bytes.of_str("525400a1B2c3") {
+        raw.push(ch)
+        raw.push(0)
+    }
+    assert parse_address(raw) == .Some(0x5254_00A1_B2C3)
+    raw[2] = 'g'
+    assert parse_address(raw).is_none()
+    raw[2] = '5'
+    raw[4] = '3'
+    // The lowest bit of the first byte is for groups.
+    assert parse_address(raw).is_none()
+    assert parse_address(raw[..25]).is_none()
+}

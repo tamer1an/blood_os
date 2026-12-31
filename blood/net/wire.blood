@@ -1,0 +1,250 @@
+/// Building and reading Ethernet, ARP, IPv4, ICMP and UDP. Everything read here came from a stranger: a
+/// reader answers `.None` for anything that is not exactly right and never looks past the end.
+namespace net.wire
+
+pub const TYPE_IPV4: u16 = 0x0800
+pub const TYPE_ARP: u16 = 0x0806
+
+pub const PROTO_ICMP: u8 = 1
+pub const PROTO_TCP: u8 = 6
+pub const PROTO_UDP: u8 = 17
+
+pub const BROADCAST_MAC: u64 = 0xFFFF_FFFF_FFFF
+pub const BROADCAST_IP: u32 = 0xFFFF_FFFF
+
+pub const ETHERNET_HEADER: u64 = 14
+pub const FRAME_MIN: u64 = 60
+/// Without the checksum the adapter adds.
+pub const FRAME_MAX: u64 = 1514
+priv const IPV4_HEADER: u64 = 20
+priv const TTL: u8 = 64
+
+/// Adds the bytes to a running Internet checksum, as big-endian 16-bit words.
+pub fn sum(data: [u8], start: u64) -> u64 {
+    let total = start
+    let at: u64 = 0
+    while at + 1 < data.len() {
+        total += std.bytes.load_u16_be(data, at).to_u64()
+        at += 2
+    }
+    if at < data.len() {
+        total += data[at].to_u64() << 8
+    }
+    total
+}
+
+pub fn finish(total: u64) -> u16 {
+    let t = total
+    while t >> 16 != 0 {
+        t = (t & 0xFFFF) + (t >> 16)
+    }
+    (t ^ 0xFFFF).to_u16()
+}
+
+/// The part of a UDP or TCP checksum that covers the addresses.
+pub fn pseudo(from: u32, to: u32, proto: u8, len: u64) -> u64 {
+    (from >> 16).to_u64() + (from & 0xFFFF).to_u64() + (to >> 16).to_u64() + (to & 0xFFFF).to_u64() + proto.to_u64() + len
+}
+
+pub fn push_mac(mut out: Vec<u8>, mac: u64) {
+    out.push_u16_be((mac >> 32).to_u16())
+    out.push_u32_be((mac & 0xFFFF_FFFF).to_u32())
+}
+
+pub fn load_mac(data: [u8], at: u64) -> u64 {
+    std.bytes.load_u16_be(data, at).to_u64() << 32 | std.bytes.load_u32_be(data, at + 2).to_u64()
+}
+
+/// Where a part of the received bytes begins and ends.
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub start: u64
+    pub end: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct Frame {
+    pub to: u64
+    pub from: u64
+    pub kind: u16
+    pub body: Span
+}
+
+pub fn frame(to: u64, from: u64, kind: u16, body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(ETHERNET_HEADER + body.len())
+    push_mac(mut out, to)
+    push_mac(mut out, from)
+    out.push_u16_be(kind)
+    rs.extend(mut out, body)
+    while out.len() < FRAME_MIN {
+        out.push(0)
+    }
+    out
+}
+
+pub fn read_frame(data: [u8]) -> Option<Frame> {
+    if data.len() < ETHERNET_HEADER {
+        return .None
+    }
+    .Some(Frame { to: load_mac(data, 0), from: load_mac(data, 6), kind: std.bytes.load_u16_be(data, 12), body: Span { start: ETHERNET_HEADER, end: data.len() } })
+}
+
+@derive(Copy, Eq, Show)
+pub struct Arp {
+    pub request: bool
+    pub mac: u64
+    pub ip: u32
+    pub target: u32
+}
+
+pub fn arp(request: bool, mac: u64, ip: u32, to_mac: u64, target: u32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(28)
+    out.push_u16_be(1)
+    out.push_u16_be(TYPE_IPV4)
+    out.push(6)
+    out.push(4)
+    out.push_u16_be(if request { 1 } else { 2 })
+    push_mac(mut out, mac)
+    out.push_u32_be(ip)
+    push_mac(mut out, to_mac)
+    out.push_u32_be(target)
+    out
+}
+
+pub fn read_arp(data: [u8]) -> Option<Arp> {
+    if data.len() < 28 || std.bytes.load_u32_be(data, 0) != 0x0001_0800 || std.bytes.load_u16_be(data, 4) != 0x0604 {
+        return .None
+    }
+    let operation = std.bytes.load_u16_be(data, 6)
+    if operation != 1 && operation != 2 {
+        return .None
+    }
+    .Some(Arp { request: operation == 1, mac: load_mac(data, 8), ip: std.bytes.load_u32_be(data, 14), target: std.bytes.load_u32_be(data, 24) })
+}
+
+@derive(Copy, Eq, Show)
+pub struct Packet {
+    pub from: u32
+    pub to: u32
+    pub proto: u8
+    pub body: Span
+}
+
+/// `id` tells packets apart; nothing sent here is ever cut into fragments.
+pub fn packet(from: u32, to: u32, proto: u8, id: u16, body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(IPV4_HEADER + body.len())
+    out.push(0x45)
+    out.push(0)
+    out.push_u16_be((IPV4_HEADER + body.len()).to_u16())
+    out.push_u16_be(id)
+    out.push_u16_be(0x4000)
+    out.push(TTL)
+    out.push(proto)
+    out.push_u16_be(0)
+    out.push_u32_be(from)
+    out.push_u32_be(to)
+    let check = finish(sum(out, 0))
+    out.put_u16_be(10, check)
+    rs.extend(mut out, body)
+    out
+}
+
+/// Fragments are refused: servers do not send them to a TCP connection with a stated segment size.
+pub fn read_packet(data: [u8]) -> Option<Packet> {
+    if data.len() < IPV4_HEADER || data[0] >> 4 != 4 {
+        return .None
+    }
+    let header = (data[0] & 0x0F).to_u64() * 4
+    let total = std.bytes.load_u16_be(data, 2).to_u64()
+    if header < IPV4_HEADER || total < header || total > data.len() {
+        return .None
+    }
+    if std.bytes.load_u16_be(data, 6) & 0x3FFF != 0 || finish(sum(data[..header], 0)) != 0 {
+        return .None
+    }
+    .Some(Packet { from: std.bytes.load_u32_be(data, 12), to: std.bytes.load_u32_be(data, 16), proto: data[9], body: Span { start: header, end: total } })
+}
+
+@derive(Copy, Eq, Show)
+pub struct Datagram {
+    pub from: u16
+    pub to: u16
+    pub body: Span
+}
+
+pub fn datagram(from_ip: u32, to_ip: u32, from: u16, to: u16, body: [u8]) -> Vec<u8> {
+    let len = 8 + body.len()
+    let out: Vec<u8> = Vec.with_capacity(len)
+    out.push_u16_be(from)
+    out.push_u16_be(to)
+    out.push_u16_be(len.to_u16())
+    out.push_u16_be(0)
+    rs.extend(mut out, body)
+    let check = finish(sum(out, pseudo(from_ip, to_ip, PROTO_UDP, len)))
+    // Zero on the wire means "not checked".
+    out.put_u16_be(6, if check == 0 { 0xFFFF } else { check })
+    out
+}
+
+pub fn read_datagram(ip: Packet, data: [u8]) -> Option<Datagram> {
+    if data.len() < 8 {
+        return .None
+    }
+    let len = std.bytes.load_u16_be(data, 4).to_u64()
+    if len < 8 || len > data.len() {
+        return .None
+    }
+    if std.bytes.load_u16_be(data, 6) != 0 && finish(sum(data[..len], pseudo(ip.from, ip.to, PROTO_UDP, len))) != 0 {
+        return .None
+    }
+    .Some(Datagram { from: std.bytes.load_u16_be(data, 0), to: std.bytes.load_u16_be(data, 2), body: Span { start: 8, end: len } })
+}
+
+priv const ECHO_BYTES: u64 = 32
+
+pub fn echo(id: u16, sequence: u16) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(8 + ECHO_BYTES)
+    out.push_u16_be(0x0800)
+    out.push_u16_be(0)
+    out.push_u16_be(id)
+    out.push_u16_be(sequence)
+    for i in 0..ECHO_BYTES {
+        out.push(('a' + i % 26).to_u8())
+    }
+    let check = finish(sum(out, 0))
+    out.put_u16_be(2, check)
+    out
+}
+
+/// The sequence number of an answer to one of our echo requests.
+pub fn read_echo(data: [u8], id: u16) -> Option<u16> {
+    if data.len() < 8 || std.bytes.load_u16_be(data, 0) != 0 || finish(sum(data, 0)) != 0 || std.bytes.load_u16_be(data, 4) != id {
+        return .None
+    }
+    .Some(std.bytes.load_u16_be(data, 6))
+}
+
+/// Four numbers with dots and nothing else.
+pub fn parse_ip(text: str) -> Option<u32> {
+    let parts = rs.str_split(text, ".")
+    if parts.len() != 4 {
+        return .None
+    }
+    let ip: u32 = 0
+    for part in parts {
+        let digits: [u8] = part
+        if digits.is_empty() || digits.len() > 3 || rs.any(digits, { d => d < '0' || d > '9' }) {
+            return .None
+        }
+        ip = ip << 8 | rs.parse_u8(part).ok()?.to_u32()
+    }
+    .Some(ip)
+}
+
+pub fn ip_text(ip: u32) -> str {
+    "${ip >> 24}.${ip >> 16 & 0xFF}.${ip >> 8 & 0xFF}.${ip & 0xFF}"
+}
+
+pub fn mac_text(mac: u64) -> str {
+    rs.join([rs.hex(mac >> (40 - 8 * i).to_u32() & 0xFF, 2) for i in 0..6], ":")
+}

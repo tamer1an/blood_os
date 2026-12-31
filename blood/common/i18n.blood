@@ -164,6 +164,39 @@ pub enum Msg {
     SafeOff
     SafeHint
     SafeRefusesInstall
+    HelpNet
+    HelpPing
+    HelpGet
+    UsageNet
+    UsagePing
+    UsageGet
+    NetOff
+    NetOn
+    NetTurnedOff
+    NetNoAdapter
+    NetAdapter
+    NetAddress
+    NetRouter
+    NetNames
+    NetAsking
+    NetNoAddress
+    NetUnreachable
+    NetBadName
+    NetUnknownName
+    NetNoNames
+    NetNoAnswer
+    NetRefused
+    NetBroken
+    NetNotHttp
+    NetEncrypted
+    NetMoved
+    NetStatus
+    NetCut
+    NetSaved
+    NetFileExists
+    NetCancelled
+    NetReceived
+    NetReplyFrom
     HwTitle
     HwWorks
     HwFound
@@ -1673,6 +1706,237 @@ pub fn text(msg: Msg, lang: Lang) -> str {
                 "Безпечний режим не дозволяє встановлення. Спершу введи 'safe off'."
             } else {
                 "Safe test mode does not allow this. Type 'safe off' first."
+            }
+        }
+        Msg.HelpNet => {
+            if uk {
+                "мережа: увімкнути, вимкнути або показати стан"
+            } else {
+                "network: turn on, off or show its state"
+            }
+        }
+        Msg.HelpPing => {
+            if uk {
+                "перевірити, чи відповідає комп'ютер"
+            } else {
+                "check whether a computer answers"
+            }
+        }
+        Msg.HelpGet => {
+            if uk {
+                "показати сторінку або зберегти її у файл"
+            } else {
+                "show a page or save it to a file"
+            }
+        }
+        Msg.UsageNet => {
+            if uk {
+                "Використання: net [on|off]"
+            } else {
+                "Usage: net [on|off]"
+            }
+        }
+        Msg.UsagePing => {
+            if uk {
+                "Використання: ping <адреса>"
+            } else {
+                "Usage: ping <address>"
+            }
+        }
+        Msg.UsageGet => {
+            if uk {
+                "Використання: get http://адреса [файл] [-y]"
+            } else {
+                "Usage: get http://address [file] [-y]"
+            }
+        }
+        Msg.NetOff => {
+            if uk {
+                "Мережу вимкнено. Увімкнути: net on"
+            } else {
+                "The network is off. To turn it on: net on"
+            }
+        }
+        Msg.NetOn => {
+            if uk {
+                "Мережу ввімкнено."
+            } else {
+                "The network is on."
+            }
+        }
+        Msg.NetTurnedOff => {
+            if uk {
+                "Мережу вимкнено."
+            } else {
+                "The network is off now."
+            }
+        }
+        Msg.NetNoAdapter => {
+            if uk {
+                "USB-адаптера Ethernet (CDC) не знайдено."
+            } else {
+                "No USB Ethernet adapter (CDC) was found."
+            }
+        }
+        Msg.NetAdapter => {
+            if uk {
+                "Адаптер"
+            } else {
+                "Adapter"
+            }
+        }
+        Msg.NetAddress => {
+            if uk {
+                "Адреса"
+            } else {
+                "Address"
+            }
+        }
+        Msg.NetRouter => {
+            if uk {
+                "Шлюз"
+            } else {
+                "Router"
+            }
+        }
+        Msg.NetNames => {
+            if uk {
+                "Сервер імен"
+            } else {
+                "Name server"
+            }
+        }
+        Msg.NetAsking => {
+            if uk {
+                "Запитую адресу в мережі..."
+            } else {
+                "Asking the network for an address..."
+            }
+        }
+        Msg.NetNoAddress => {
+            if uk {
+                "Мережа не дала адреси. Перевір кабель."
+            } else {
+                "The network gave no address. Check the cable."
+            }
+        }
+        Msg.NetUnreachable => {
+            if uk {
+                "Туди немає шляху з цієї мережі."
+            } else {
+                "There is no way there from this network."
+            }
+        }
+        Msg.NetBadName => {
+            if uk {
+                "Такої адреси не буває."
+            } else {
+                "This is not a valid address."
+            }
+        }
+        Msg.NetUnknownName => {
+            if uk {
+                "Такого імені не знайдено."
+            } else {
+                "There is no such name."
+            }
+        }
+        Msg.NetNoNames => {
+            if uk {
+                "Мережа не назвала сервера імен."
+            } else {
+                "The network named no name server."
+            }
+        }
+        Msg.NetNoAnswer => {
+            if uk {
+                "Немає відповіді."
+            } else {
+                "No answer."
+            }
+        }
+        Msg.NetRefused => {
+            if uk {
+                "З'єднання відхилено: там ніхто не слухає."
+            } else {
+                "Connection refused: nobody listens there."
+            }
+        }
+        Msg.NetBroken => {
+            if uk {
+                "З'єднання обірвалося; сторінка неповна."
+            } else {
+                "The connection broke; the page is incomplete."
+            }
+        }
+        Msg.NetNotHttp => {
+            if uk {
+                "Відповідь не схожа на вебсторінку."
+            } else {
+                "The answer does not look like a web page."
+            }
+        }
+        Msg.NetEncrypted => {
+            if uk {
+                "https:// ще не підтримується: шифрування немає."
+            } else {
+                "https:// is not supported yet: there is no encryption."
+            }
+        }
+        Msg.NetMoved => {
+            if uk {
+                "Сторінка переїхала"
+            } else {
+                "The page has moved"
+            }
+        }
+        Msg.NetStatus => {
+            if uk {
+                "Відповідь сервера"
+            } else {
+                "The server answered"
+            }
+        }
+        Msg.NetCut => {
+            if uk {
+                "Показано лише початок. Усе у файл: get <адреса> <файл>"
+            } else {
+                "Only the beginning is shown. All of it into a file: get <address> <file>"
+            }
+        }
+        Msg.NetSaved => {
+            if uk {
+                "Збережено"
+            } else {
+                "Saved"
+            }
+        }
+        Msg.NetFileExists => {
+            if uk {
+                "Файл уже є. Щоб замінити, додай -y."
+            } else {
+                "The file exists already. Add -y to replace it."
+            }
+        }
+        Msg.NetCancelled => {
+            if uk {
+                "Скасовано."
+            } else {
+                "Cancelled."
+            }
+        }
+        Msg.NetReceived => {
+            if uk {
+                "отримано"
+            } else {
+                "received"
+            }
+        }
+        Msg.NetReplyFrom => {
+            if uk {
+                "Відповідь від"
+            } else {
+                "Answer from"
             }
         }
         Msg.HwTitle => {

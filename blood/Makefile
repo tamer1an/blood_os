@@ -6,9 +6,9 @@ CFLAGS := -O2 -ffreestanding -fno-builtin -fno-stack-protector -mno-red-zone -mn
 KERNEL_SRC := $(shell find kernel os hw rs common lm -name '*.blood')
 USER_CC := clang-19 --target=x86_64-unknown-linux-elf
 USER_CFLAGS := -O2 -ffreestanding -fno-builtin -fno-stack-protector -fPIE -ffunction-sections -fdata-sections -Wall -Wextra -Werror
-USER_SRC := $(shell find user rs common lm -name '*.blood')
+USER_SRC := $(shell find user rs common lm net -name '*.blood')
 # The kernel carries these; `smoke` and `fault` are assembly.
-PROGRAMS := smoke fault hello session init shell
+PROGRAMS := smoke fault hello session init shell net
 # These are read from the APPS directory of a disk.
 DISK_PROGRAMS := $(OUT)/user/hello.elf $(OUT)/user/session.elf $(OUT)/user/chat.elf
 CARRIED := $(PROGRAMS:%=$(OUT)/user/%.elf) $(OUT)/user/none

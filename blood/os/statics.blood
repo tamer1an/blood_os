@@ -18,6 +18,7 @@ pub fn init() needs { hw.Hw } {
     os.drivers.usb.msc.NEXT_TAG.store(1)
     os.drivers.usb.msc.NEXT_DRIVE_ID.store(os.drivers.usb.msc.NO_DRIVE_ID)
     os.drivers.usb.msc.STORAGE.set(Vec.new())
+    os.drivers.usb.net.STATE.set(os.drivers.usb.net.State { checked: Vec.new(), adapters: Vec.new(), on: false, received: 0, notes: Vec.new() })
     os.drivers.usb.HOSTS.set(Vec.new())
     os.drivers.usb.LAST_POLL_MS.store(std.u64.MAX)
     os.interrupts.apic.CPU_IDS.each(std.u32.MAX)

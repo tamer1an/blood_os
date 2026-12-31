@@ -15,3 +15,7 @@ test "set report keeps value and length in little endian" {
     assert encoded[7] == 0x03
 }
 
+
+test "a configuration is asked for by its number" {
+    assert SetupPacket.get_configuration(1, 9).encode() == [0x80u8, 6, 1, 2, 0, 0, 9, 0]
+}

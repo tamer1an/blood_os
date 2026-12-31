@@ -14,6 +14,11 @@ priv const INTERRUPT_TRBS: u64 = 16
 
 priv const INTERRUPT_SLOT_BYTES: u64 = 32
 
+/// Room for one Ethernet frame.
+pub const STREAM_SLOT_BYTES: u64 = 2048
+
+priv const STREAM_PAGES: u64 = INTERRUPT_TRBS * STREAM_SLOT_BYTES / os.drivers.usb.dma.DMA_PAGE_BYTES
+
 priv const DESYNC_LOG_LIMIT: u32 = 8
 
 priv const DESYNC_LOG_PERIOD: u32 = 64
@@ -525,7 +530,14 @@ pub struct XhciPipe {
     pub ring: TrbRing
     pub slot: u8
     pub dci: u8
+    /// Set for a pipe that always has room for incoming data: an interrupt pipe or a stream.
     pub interrupt: Option<InterruptState>
+    /// The memory a stream receives into; address 0 for every other pipe.
+    pub buffers: os.drivers.usb.dma.DmaMemory
+}
+
+priv fn no_buffers() -> os.drivers.usb.dma.DmaMemory {
+    os.drivers.usb.dma.DmaMemory { phys_base: 0 }
 }
 
 pub struct PortProtocol {
@@ -796,7 +808,7 @@ pub fn XhciHost.open_interrupt(
         toggle: false,
         active: true,
     }
-    let index = this.add_pipe(XhciPipe { pipe, ring, slot, dci, interrupt: .Some(InterruptState.new()) })?
+    let index = this.add_pipe(XhciPipe { pipe, ring, slot, dci, interrupt: .Some(InterruptState.new()), buffers: no_buffers() })?
     this.arm_interrupt_ring(index.to_u64())
     .Some(index)
 }
@@ -829,7 +841,69 @@ pub fn XhciHost.open_bulk(mut this: XhciHost, target: os.drivers.usb.device.UsbT
         toggle: false,
         active: true,
     }
-    this.add_pipe(XhciPipe { pipe, ring, slot, dci, interrupt: .None })
+    this.add_pipe(XhciPipe { pipe, ring, slot, dci, interrupt: .None, buffers: no_buffers() })
+}
+
+/// Makes a bulk IN pipe receive without being asked, one frame into each of its buffers. When all are full
+/// the device has to wait.
+pub fn XhciHost.start_stream(mut this: XhciHost, pipe: u8) -> bool needs { hw.Hw } {
+    let index = pipe.to_u64()
+    if index >= this.pipes.len() || !this.pipes[index].pipe.active || this.pipes[index].pipe.kind != .Bulk {
+        return false
+    }
+    if this.pipes[index].interrupt.is_some() {
+        return this.recover_pipe(pipe).is_ok()
+    }
+    let buffers = os.drivers.usb.dma.DmaMemory.new(STREAM_PAGES)
+    let .Some(memory) = buffers else {
+        return false
+    }
+    this.pipes[index].buffers = memory
+    this.pipes[index].interrupt = .Some(InterruptState.new())
+    this.arm_interrupt_ring(index)
+    true
+}
+
+/// The buffers stay with the pipe for the next start.
+pub fn XhciHost.stop_stream(mut this: XhciHost, pipe: u8) needs { hw.Hw } {
+    let index = pipe.to_u64()
+    if index < this.pipes.len() && this.pipes[index].pipe.active && this.pipes[index].interrupt.is_some() {
+        let (slot, dci) = (this.pipes[index].slot, this.pipes[index].dci)
+        if this.stop_endpoint(slot, dci) is .Err(error) {
+            os.utils.bootlog.log("USB: stream stop failed s${slot} dci${dci}: ${error}\n")
+        }
+    }
+}
+
+/// The next received frame, or 0 when there is none.
+pub fn XhciHost.take_stream(mut this: XhciHost, pipe: u8, mut out: [u8]) -> Result<u64, os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    let index = pipe.to_u64()
+    if index >= this.pipes.len() || !this.pipes[index].pipe.active || this.pipes[index].buffers.phys_base == 0 {
+        return .Err(os.drivers.usb.error.UsbError.NoDevice)
+    }
+    this.drain_events()
+    if rs.map_or(this.pipes[index].interrupt, false, { state => state.desync }) {
+        this.recover_pipe(pipe)?
+    }
+    loop {
+        let next: Option<(u64, u64)> = .None
+        rs.on_some(mut this.pipes[index].interrupt, { mut state => next = rs.pop_front(mut state.ready) })
+        let .Some((slot, received)) = next else {
+            return .Ok(0)
+        }
+        // The device decides the length; what does not fit the caller's buffer is no frame of ours.
+        let fits = received <= out.len()
+        if fits {
+            read_bytes(this.receive_address(index, slot), mut out[..received])
+        }
+        let pointer = this.arm_interrupt(index, slot, STREAM_SLOT_BYTES)
+        rs.on_some(mut this.pipes[index].interrupt, { mut state => state.outstanding.push((pointer, slot)) })
+        let (slot_id, dci) = (this.pipes[index].slot, this.pipes[index].dci)
+        this.doorbell(slot_id, dci.to_u32())
+        if fits && received > 0 {
+            return .Ok(received)
+        }
+    }
 }
 
 pub fn XhciHost.close_pipe(mut this: XhciHost, pipe: u8) {
@@ -864,7 +938,7 @@ pub fn XhciHost.interrupt_drain(mut this: XhciHost, pipe: u8, mut _toggle: bool,
             break
         }
         let transferred = std.num.min(transferred, length)
-        read_bytes(this.data.page(1) + XhciHost.interrupt_offset(index, slot), mut out[..transferred])
+        read_bytes(this.receive_address(index, slot), mut out[..transferred])
         let pointer = this.arm_interrupt(index, slot, length)
         rs.on_some(mut this.pipes[index].interrupt, { mut state =>
             state.outstanding.push((pointer, slot))
@@ -1140,6 +1214,10 @@ priv fn XhciHost.release_rings(mut this: XhciHost, slot: u8) needs { hw.Hw } {
             entry.interrupt = .None
             entry.ring.mem.release()
             entry.ring.mem.phys_base = 0
+            if entry.buffers.phys_base != 0 {
+                entry.buffers.release()
+                entry.buffers.phys_base = 0
+            }
         }
     }
 }
@@ -1151,6 +1229,9 @@ priv fn XhciHost.add_pipe(mut this: XhciHost, move pipe: XhciPipe) -> Option<u8>
         let old = this.pipes[index]
         if old.ring.mem.phys_base != 0 {
             this.parked.push((old.slot, old.ring.mem))
+        }
+        if old.buffers.phys_base != 0 {
+            this.parked.push((old.slot, old.buffers))
         }
     }
     os.drivers.usb.pool.open_slot(mut this.pipes, os.drivers.usb.device.MAX_PIPES, { entry => !entry.pipe.active }, pipe)
@@ -1186,7 +1267,7 @@ pub fn XhciHost.drain_events(mut this: XhciHost) needs { hw.Hw } {
 }
 
 pub fn XhciHost.route_interrupt(mut this: XhciHost, event: Event) -> bool needs { hw.Hw } {
-    let .Some(index) = rs.position(this.pipes, { entry => entry.pipe.active && entry.pipe.kind == os.drivers.usb.device.PipeKind.Interrupt && entry.slot == event.slot() && entry.dci == event.endpoint() }) else {
+    let .Some(index) = rs.position(this.pipes, { entry => entry.pipe.active && entry.interrupt.is_some() && entry.slot == event.slot() && entry.dci == event.endpoint() }) else {
         return false
     }
     let length = this.interrupt_length(index)
@@ -1226,7 +1307,16 @@ pub fn XhciHost.route_interrupt(mut this: XhciHost, event: Event) -> bool needs 
 }
 
 pub fn XhciHost.interrupt_length(this: XhciHost, index: u64) -> u64 {
+    if this.pipes[index].buffers.phys_base != 0 {
+        return STREAM_SLOT_BYTES
+    }
     std.num.clamp(this.pipes[index].pipe.max_packet.to_u64(), 1, INTERRUPT_SLOT_BYTES)
+}
+
+/// Where the controller puts what arrives for buffer `slot` of a pipe.
+priv fn XhciHost.receive_address(this: XhciHost, index: u64, slot: u64) -> u64 {
+    let own = this.pipes[index].buffers.phys_base
+    if own != 0 { own + slot * STREAM_SLOT_BYTES } else { this.data.page(1) + XhciHost.interrupt_offset(index, slot) }
 }
 
 pub fn XhciHost.interrupt_offset(index: u64, slot: u64) -> u64 {
@@ -1235,7 +1325,7 @@ pub fn XhciHost.interrupt_offset(index: u64, slot: u64) -> u64 {
 
 pub fn XhciHost.arm_interrupt(mut this: XhciHost, index: u64, slot: u64, length: u64) -> u64 needs { hw.Hw } {
     let trb = Trb {
-        param: this.data.page(1) + XhciHost.interrupt_offset(index, slot),
+        param: this.receive_address(index, slot),
         status: length.to_u32(),
         control: TRB_NORMAL << TRB_TYPE_SHIFT | TRB_IOC,
     }

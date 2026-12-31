@@ -85,6 +85,11 @@ pub fn SetupPacket.new(request_type: u8, request: u8, value: u16, index: u16, le
     SetupPacket { request_type, request, value, index, length }
 }
 
+/// The `index`-th configuration of the device. In `get_descriptor` the second argument is an interface.
+pub fn SetupPacket.get_configuration(index: u8, length: u16) -> SetupPacket {
+    SetupPacket.new(REQUEST_DIR_DEVICE_TO_HOST, REQUEST_GET_DESCRIPTOR, DESCRIPTOR_CONFIGURATION.to_u16() << 8 | index.to_u16(), 0, length)
+}
+
 pub fn SetupPacket.get_descriptor(descriptor: u8, index: u8, length: u16) -> SetupPacket {
     SetupPacket.new(REQUEST_DIR_DEVICE_TO_HOST, REQUEST_GET_DESCRIPTOR, descriptor.to_u16() << 8, index.to_u16(), length)
 }

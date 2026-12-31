@@ -3,6 +3,9 @@ namespace os.user.config
 
 pub const PROGRAM_PATH: str = "SMOKE.ELF"
 
+/// Starts the network program carried in the kernel. The colon keeps it apart from every file name.
+pub const NET_PROGRAM: str = "kernel:net"
+
 pub const APPS_DIR: str = "APPS"
 
 pub const PROGRAM_SIZE_LIMIT: u64 = 2 * 1024 * 1024

@@ -22,7 +22,7 @@ asset_table:
     asset "user/session.elf"
     asset "user/init.elf"
     asset "user/shell.elf"
-    asset "user/none"
+    asset "user/net.elf"
     asset "user/none"
     asset "u8g2_font_6x10_tf.u8g2font"
     asset "u8g2_font_9x15_t_cyrillic.u8g2font"

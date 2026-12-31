@@ -1,9 +1,12 @@
 """Use the kernel as a person would, on every kind of disk, keyboard and mouse QEMU has."""
 import hashlib
+import http.server
+import random
 import shutil
 import struct
 import subprocess
 import sys
+import threading
 import time
 import uuid
 import zlib
@@ -13,6 +16,7 @@ from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 import test_model as tiny_model
+from net_peer import MAC, Peer
 from vm import KVM, Machine
 
 OUT = Path(sys.argv[1])
@@ -567,6 +571,144 @@ def test_recovery():
         command(m, "cat note.txt", 1)
         m.shot("cat")
         healthy(m)
+
+
+USB_NET = ["-device", "qemu-xhci,id=xhci", "-device", "usb-net,bus=xhci.0,netdev=n0,mac=52:54:00:12:34:56,id=net"]
+PAGE = b"<html><head><title>Blood OS test page</title></head><body><h1>It works</h1><p>This came over the &lt;network&gt;.</p></body></html>"
+
+
+def test_net():
+    """Pages from a real web server, through QEMU's own network."""
+    big = bytes(random.Random(1).randbytes(3_000_000))
+    asked = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self):
+            asked.append(self.path)
+            body = {"/": PAGE, "/big": big, "/slow": b"-"}.get(self.path)
+            self.send_response(200 if body else 404)
+            self.send_header("Content-Type", "text/html" if self.path == "/" else "application/octet-stream")
+            if self.path == "/big":
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                for at in range(0, len(big), 70_000):
+                    piece = big[at:at + 70_000]
+                    self.wfile.write(b"%x\r\n" % len(piece) + piece + b"\r\n")
+                self.wfile.write(b"0\r\n\r\n")
+            elif self.path == "/slow":
+                self.send_header("Content-Length", "10000000")
+                self.end_headers()
+                try:
+                    for _ in range(100):
+                        self.wfile.write(bytes(100_000))
+                        time.sleep(0.1)
+                except OSError:
+                    pass
+            else:
+                self.send_header("Content-Length", str(len(body or b"gone")))
+                self.end_headers()
+                self.wfile.write(body or b"gone")
+
+        def log_message(self, *_):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    place = f"http://10.0.2.2:{server.server_address[1]}"
+    path = disk("net")
+    with Machine(OUT, "net", [*drive(path, "d0"), "-device", "nvme,serial=A,drive=d0", "-netdev", "user,id=n0", *USB_NET]) as m:
+        m.wait("USER: prompt")
+        time.sleep(0.5)
+        command(m, f"get {place}/")
+        assert not asked and "NET: on" not in m.text(), "the network was used before it was turned on"
+        command(m, "net on", 2)
+        m.wait("NET: on", 5)
+        command(m, "ping 10.0.2.2", 1.5)
+        command(m, f"get {place}/", 1.5)
+        m.shot("page")
+        command(m, "clear")
+        command(m, f"get {place}/big big.bin", 1)
+        deadline = time.monotonic() + 30
+        while m.text().count("exited") < 5 and time.monotonic() < deadline:
+            time.sleep(0.2)
+        command(m, f"get {place}/none none.txt", 1.5)
+        command(m, f"get {place}/ note.txt", 1)
+        command(m, "get https://10.0.2.2/")
+        command(m, "get http://10.0.2.2:1/", 1.5)
+        command(m, "hwtest", 1.5)
+        m.shot("files")
+        command(m, "net off", 1)
+        before = len(asked)
+        command(m, f"get {place}/", 1)
+        assert len(asked) == before, "the network was used after it was turned off"
+        command(m, "net on", 2)
+        command(m, f"get {place}/ page.txt -y", 1.5)
+        exits = m.text().count("exited")
+        command(m, f"get {place}/slow slow.bin", 3)
+        assert m.text().count("exited") == exits, "the slow page ended too early"
+        m.call("device_del", id="net")
+        m.wait("NET: adapter removed", 10)
+        time.sleep(1.5)
+        assert m.text().count("exited") == exits + 1, "the download did not notice that the adapter is gone"
+        command(m, "net")
+        m.shot("unplugged")
+        healthy(m)
+        command(m, "shutdown", 0)
+        m.process.wait(20)
+    server.shutdown()
+    run("fsck.vfat", "-n", path)
+    assert asked == ["/", "/big", "/none", "/", "/slow"], asked
+    copy = path.with_suffix(".copy")
+    for name, body in [("big.bin", big), ("page.txt", PAGE), ("note.txt", b"line one\nline two\n")]:
+        copy.unlink(missing_ok=True)
+        run("mcopy", "-i", path, f"::/{name}", copy)
+        assert copy.read_bytes() == body, f"{name} is not what the server sent"
+    files = run("mdir", "-b", "-i", path).lower()
+    assert "none.txt" not in files and "slow.bin" not in files, files
+
+
+def test_net_hostile():
+    """A network that loses, repeats, reorders, damages and forges packets."""
+    big = bytes(random.Random(2).randbytes(400_000))
+    pages = {"/": b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n" + PAGE,
+             "/big": b"HTTP/1.1 200 OK\r\nContent-Length: 400000\r\n\r\n" + big,
+             "/junk": random.Random(3).randbytes(5000)}
+    path = disk("net_hostile")
+    peer = Peer(OUT / "vm" / "net_hostile_peer", pages, hostile=True)
+    with Machine(OUT, "net_hostile", [*drive(path, "d0"), "-device", "nvme,serial=A,drive=d0", *peer.arguments(), *USB_NET]) as m:
+        m.wait("USER: prompt")
+        time.sleep(1)
+        assert peer.frames == 0, f"the system sent something by itself: {peer.kinds}"
+        command(m, "net on", 4)
+        command(m, "ping page.test", 5)
+        # Between commands nothing answers, whoever asks.
+        quiet = peer.frames
+        for _ in range(100):
+            peer.put(b"\xff" * 6 + MAC + b"\x08\x06" + struct.pack(">HHBBH", 1, 0x0800, 6, 4, 1) + MAC + bytes([10, 9, 8, 1]) + b"\0" * 6 + bytes([10, 9, 8, 77]))
+        time.sleep(0.5)
+        assert peer.frames == quiet, "the system answered while no command was running"
+        exits = m.text().count("exited")
+        command(m, "get page.test/big big.bin", 1)
+        deadline = time.monotonic() + 40
+        while m.text().count("exited") == exits and time.monotonic() < deadline:
+            time.sleep(0.2)
+        command(m, "get page.test/", 4)
+        command(m, "get page.test/junk", 3)
+        command(m, "get nobody.test/", 3)
+        command(m, "echo still here")
+        m.shot("end")
+        healthy(m)
+        assert "0x65" not in m.text() and "fault" not in m.text().split("USER: prompt")[-1], "a program was stopped by a packet"
+        command(m, "shutdown", 0)
+        m.process.wait(20)
+    peer.close()
+    assert "/big" in peer.requests and "/junk" in peer.requests, peer.requests
+    copy = path.with_suffix(".copy")
+    copy.unlink(missing_ok=True)
+    run("mcopy", "-i", path, "::/big.bin", copy)
+    assert copy.read_bytes() == big, "the file is damaged"
 
 
 def main() -> int:

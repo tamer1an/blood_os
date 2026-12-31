@@ -54,15 +54,20 @@ pub struct InterfaceDescriptor {
 }
 
 pub fn read_config(mut host: os.drivers.usb.host.UsbHost, target: os.drivers.usb.device.UsbTarget) -> Result<Vec<u8>, os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    read_config_at(mut host, target, 0)
+}
+
+/// A device may offer several configurations; `index` counts them from 0.
+pub fn read_config_at(mut host: os.drivers.usb.host.UsbHost, target: os.drivers.usb.device.UsbTarget, index: u8) -> Result<Vec<u8>, os.drivers.usb.error.UsbError> needs { hw.Hw } {
     let header: [u8; 9] = [0u8; 9]
-    host.control_read(target, os.drivers.usb.protocol.SetupPacket.get_descriptor(os.drivers.usb.protocol.DESCRIPTOR_CONFIGURATION, 0, os.drivers.usb.protocol.CONFIG_DESCRIPTOR_HEADER_SIZE.to_u16()), mut header)?
+    host.control_read(target, os.drivers.usb.protocol.SetupPacket.get_configuration(index, os.drivers.usb.protocol.CONFIG_DESCRIPTOR_HEADER_SIZE.to_u16()), mut header)?
     let config: ConfigDescriptor = ConfigDescriptor.parse(header).ok_or(os.drivers.usb.error.UsbError.Buffer)?
     let length = std.num.min(config.total_length.to_u64(), host.max_transfer())
     if length < os.drivers.usb.protocol.CONFIG_DESCRIPTOR_HEADER_SIZE {
         return .Err(os.drivers.usb.error.UsbError.Buffer)
     }
     let raw: Vec<u8> = Vec.filled(length, 0u8)
-    host.control_read(target, os.drivers.usb.protocol.SetupPacket.get_descriptor(os.drivers.usb.protocol.DESCRIPTOR_CONFIGURATION, 0, length.to_u16()), mut raw)?
+    host.control_read(target, os.drivers.usb.protocol.SetupPacket.get_configuration(index, length.to_u16()), mut raw)?
     .Ok(raw)
 }
 

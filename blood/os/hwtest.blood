@@ -158,7 +158,11 @@ pub fn lines(vfs: os.fs.vfs.VfsManager, lang: common.i18n.Lang) -> Vec<(str, com
     out.push(row(.HwPointer, input_state(ps2_pointer || usb_pointer || i2c, MOVES_PS2.load() + MOVES_USB.load() + MOVES_I2C.load(), .WaitPointer),
         joined([seen("PS/2", ps2_pointer, MOVES_PS2.load()), seen("USB", usb_pointer, MOVES_USB.load()), seen("I2C", i2c, MOVES_I2C.load())]), lang))
     let cards = [f for f in os.drivers.pci.functions() if f.class == CLASS_NETWORK]
-    if cards.is_empty() {
+    let adapter = os.drivers.usb.net.known()
+    if adapter is .Some((vendor, product, received)) {
+        out.push(row(.HwNetwork, if received > 0 { .Works } else { .Found }, "USB Ethernet ${hex4(vendor)}:${hex4(product)}", lang))
+    }
+    if cards.is_empty() && adapter.is_none() {
         out.push(row(.HwNetwork, .Missing, "", lang))
     }
     for card in cards {

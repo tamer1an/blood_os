@@ -276,6 +276,41 @@ pub fn UsbHost.bulk_in(mut this: UsbHost, pipe: u8, mut out: [u8]) -> Result<u64
     rs.unwrap(out_)
 }
 
+/// Only the USB 3 controller driver can receive in the background.
+pub fn UsbHost.start_stream(mut this: UsbHost, pipe: u8) -> bool needs { hw.Hw } {
+    let started = false
+    this = match move this {
+        .Xhci(x) => {
+            started = x.start_stream(pipe)
+            .Xhci(x)
+        }
+        other => other
+    }
+    started
+}
+
+pub fn UsbHost.stop_stream(mut this: UsbHost, pipe: u8) needs { hw.Hw } {
+    this = match move this {
+        .Xhci(x) => {
+            x.stop_stream(pipe)
+            .Xhci(x)
+        }
+        other => other
+    }
+}
+
+pub fn UsbHost.take_stream(mut this: UsbHost, pipe: u8, mut out: [u8]) -> Result<u64, os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    let received: Result<u64, os.drivers.usb.error.UsbError> = .Err(.Unsupported)
+    this = match move this {
+        .Xhci(x) => {
+            received = x.take_stream(pipe, mut out)
+            .Xhci(x)
+        }
+        other => other
+    }
+    received
+}
+
 pub fn UsbHost.abort_pipe(mut this: UsbHost, pipe: u8) -> Result<(), os.drivers.usb.error.UsbError> needs { hw.Hw } {
     if (this is .Uhci(_) | .Ohci(_) | .Ehci(_)) {
         return .Ok(())

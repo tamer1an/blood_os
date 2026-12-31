@@ -1,0 +1,369 @@
+/// Fetching one page with HTTP/1.1 (RFC 9112).
+namespace net.http
+
+priv const HEAD_MAX: u64 = 16 * 1024
+priv const CHUNK_LINE_MAX: u64 = 256
+
+@derive(Eq, Show)
+pub enum UrlError {
+    /// `https://`, which needs encryption this system does not have.
+    Encrypted
+    Invalid
+}
+
+@derive(Eq, Show)
+pub struct Url {
+    pub host: str
+    pub port: u16
+    pub path: str
+}
+
+/// `http://` may be left out. A user name in the address is refused: it is mostly used to deceive.
+pub fn parse_url(text: str) -> Result<Url, UrlError> {
+    let bytes: [u8] = text
+    if rs.any(bytes, { b => b <= 0x20 || b >= 0x7F }) {
+        return .Err(.Invalid)
+    }
+    let rest = text.clone()
+    if rs.str_split_once(text, "://") is .Some((scheme, after)) {
+        if rs.str_eq_ignore_ascii_case(scheme, "https") {
+            return .Err(.Encrypted)
+        }
+        if !rs.str_eq_ignore_ascii_case(scheme, "http") {
+            return .Err(.Invalid)
+        }
+        rest = after
+    }
+    if rs.str_split_once(rest, "#") is .Some((before, _)) {
+        rest = before
+    }
+    let cut = rs.str_find_by(rest, { ch => ch == '/' || ch == '?' }) ?? rest.len()
+    let place = rest[..cut].clone()
+    let path = rest[cut..].clone()
+    if !path.starts_with("/") {
+        path = "/${path}"
+    }
+    let host = place.clone()
+    let port: u16 = 80
+    if rs.str_split_once(place, ":") is .Some((name, number)) {
+        host = name
+        let digits: [u8] = number
+        if rs.any(digits, { b => b < '0' || b > '9' }) {
+            return .Err(.Invalid)
+        }
+        port = rs.parse_u16(number).map_err({ move _ => UrlError.Invalid })?
+    }
+    if port == 0 || net.wire.parse_ip(host).is_none() && net.dns.query(0, host).is_none() {
+        return .Err(.Invalid)
+    }
+    .Ok(Url { host, port, path })
+}
+
+pub fn request(url: Url) -> Vec<u8> {
+    let place = if url.port == 80 { url.host.clone() } else { "${url.host}:${url.port}" }
+    std.bytes.of_str("GET ${url.path} HTTP/1.1\r\nHost: ${place}\r\nUser-Agent: BloodOS\r\nAccept: */*\r\nConnection: close\r\n\r\n")
+}
+
+@derive(Copy, Eq, Show)
+priv enum Part {
+    Head
+    /// Up to the end of the connection.
+    Rest
+    Sized
+    ChunkSize
+    Chunk
+    ChunkEnd
+    Trailer
+    Finished
+}
+
+/// Takes the answer apart as it comes in, in pieces of any size.
+pub struct Reply {
+    part: Part
+    line: Vec<u8>
+    left: u64
+    pub status: u16
+    pub kind: str
+    /// Where a redirect points to.
+    pub location: str
+    pub length: Option<u64>
+}
+
+pub fn Reply.new() -> Reply {
+    Reply { part: .Head, line: Vec.new(), left: 0, status: 0, kind: "", location: "", length: .None }
+}
+
+pub fn Reply.has_head(this: Reply) -> bool {
+    this.part != .Head
+}
+
+pub fn Reply.finished(this: Reply) -> bool {
+    this.part == .Finished
+}
+
+/// Whether nothing is missing when the connection ends now.
+pub fn Reply.complete(this: Reply) -> bool {
+    this.part == .Finished || this.part == .Rest
+}
+
+/// Adds the page's part of `data` to `out`. `.Err` when this is not HTTP.
+pub fn Reply.feed(mut this: Reply, data: [u8], mut out: Vec<u8>) -> Result<(), ()> {
+    let at: u64 = 0
+    while at < data.len() {
+        match this.part {
+            .Finished => return .Ok(())
+            .Rest => {
+                rs.extend(mut out, data[at..])
+                return .Ok(())
+            }
+            .Sized | .Chunk => {
+                let take = std.num.min(this.left, data.len() - at)
+                rs.extend(mut out, data[at..at + take])
+                at += take
+                this.left -= take
+                if this.left == 0 {
+                    this.part = if this.part == .Sized { .Finished } else { .ChunkEnd }
+                }
+            }
+            _ => {
+                this.line.push(data[at])
+                at += 1
+                if this.line.len() > (if this.part == .Head { HEAD_MAX } else { CHUNK_LINE_MAX }) {
+                    return .Err(())
+                }
+                this.line_byte()?
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Looks whether the byte just taken ends the head or a line between chunks.
+priv fn Reply.line_byte(mut this: Reply) -> Result<(), ()> {
+    if this.part == .Head {
+        if ends_with(this.line, "\r\n\r\n") || ends_with(this.line, "\n\n") {
+            let head = std.mem.take(mut this.line)
+            return this.read_head(head)
+        }
+        return .Ok(())
+    }
+    if !ends_with(this.line, "\n") {
+        return .Ok(())
+    }
+    let raw = std.mem.take(mut this.line)
+    let line = rs.from_utf8(raw)?.trim()
+    match this.part {
+        .ChunkEnd => {
+            if !line.is_empty() {
+                return .Err(())
+            }
+            this.part = .ChunkSize
+        }
+        .ChunkSize => {
+            let digits = match rs.str_split_once(line, ";") {
+                .Some((size, _)) => size.trim()
+                .None => line
+            }
+            let text: [u8] = digits
+            if text.is_empty() || text.len() > 8 || rs.any(text, { b => !is_hex(b) }) {
+                return .Err(())
+            }
+            this.left = rs.parse_hex(digits)?
+            this.part = if this.left == 0 { .Trailer } else { .Chunk }
+        }
+        _ => {
+            if line.is_empty() {
+                this.part = .Finished
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn is_hex(b: u8) -> bool {
+    b >= '0' && b <= '9' || b >= 'a' && b <= 'f' || b >= 'A' && b <= 'F'
+}
+
+priv fn ends_with(data: [u8], end: str) -> bool {
+    let tail: [u8] = end
+    data.len() >= tail.len() && data[data.len() - tail.len()..] == tail
+}
+
+priv fn Reply.read_head(mut this: Reply, head: [u8]) -> Result<(), ()> {
+    let lines = rs.str_split(printable(head), "\n")
+    let words = rs.str_split_whitespace(lines[0])
+    if words.len() < 2 || !words[0].starts_with("HTTP/1.") {
+        return .Err(())
+    }
+    let digits: [u8] = words[1]
+    if digits.len() != 3 || rs.any(digits, { b => b < '0' || b > '9' }) {
+        return .Err(())
+    }
+    this.status = rs.parse_u16(words[1])?
+    if this.status < 200 {
+        // "Wait, the answer follows."
+        return if this.status == 101 { .Err(()) } else { .Ok(()) }
+    }
+    let chunked = false
+    let length: Option<u64> = .None
+    for line in lines {
+        let .Some((name, value)) = rs.str_split_once(line, ":") else {
+            continue
+        }
+        let value = value.trim()
+        if rs.str_eq_ignore_ascii_case(name, "content-type") {
+            this.kind = rs.str_to_lowercase(value)
+        } else if rs.str_eq_ignore_ascii_case(name, "location") {
+            this.location = value
+        } else if rs.str_eq_ignore_ascii_case(name, "transfer-encoding") {
+            if !rs.str_eq_ignore_ascii_case(value, "chunked") {
+                return .Err(())
+            }
+            chunked = true
+        } else if rs.str_eq_ignore_ascii_case(name, "content-length") {
+            let number: [u8] = value
+            if number.is_empty() || number.len() > 15 || rs.any(number, { b => b < '0' || b > '9' }) {
+                return .Err(())
+            }
+            let size = rs.parse_u64(value)?
+            if length is .Some(before) && before != size {
+                return .Err(())
+            }
+            length = .Some(size)
+        }
+    }
+    if this.status == 204 || this.status == 304 {
+        this.part = .Finished
+    } else if chunked {
+        this.part = .ChunkSize
+    } else if length is .Some(size) {
+        this.length = length
+        this.left = size
+        this.part = if size == 0 { .Finished } else { .Sized }
+    } else {
+        this.part = .Rest
+    }
+    .Ok(())
+}
+
+/// Text from a stranger, safe to show: no control characters but new lines and tabs.
+pub fn printable(data: [u8]) -> str {
+    let raw: Vec<u8> = Vec.with_capacity(data.len())
+    for b in data {
+        if b >= 0x20 && b != 0x7F || b == '\n' {
+            raw.push(b)
+        } else if b == '\t' {
+            raw.push(' ')
+        }
+    }
+    let text = raw.into_str_lossy()
+    // U+0080 to U+009F are control characters too, two bytes long.
+    if !rs.any(rs.str_chars(text), { ch => ch >= 0x80 && ch < 0xA0 }) {
+        return text
+    }
+    let out: str = ""
+    for ch in rs.str_chars(text) {
+        if ch < 0x80 || ch >= 0xA0 {
+            out.push_scalar(ch)
+        }
+    }
+    out
+}
+
+priv const BLOCKS: [str; 19] = ["p", "br", "div", "li", "ul", "ol", "tr", "table", "h1", "h2", "h3", "h4", "h5", "h6", "title", "pre", "hr", "section", "header"]
+
+/// The words of an HTML page without its markup.
+pub fn page_text(html: str) -> str {
+    let bytes: [u8] = html
+    let out: Vec<u8> = Vec.with_capacity(bytes.len())
+    let at: u64 = 0
+    while at < bytes.len() {
+        let b = bytes[at]
+        if b == '<' {
+            if starts(bytes, at, "<!--") {
+                at = past(bytes, at + 4, "-->")
+                continue
+            }
+            let end = past(bytes, at, ">")
+            let name = tag_name(bytes, at + 1)
+            if name == "script" || name == "style" {
+                at = past(bytes, past(bytes, end, "</${name}"), ">")
+                continue
+            }
+            if rs.any(BLOCKS, { block => block == name }) {
+                new_line(mut out)
+            }
+            at = end
+        } else if b == '&' {
+            at = entity(bytes, at, mut out)
+        } else {
+            if b != '\n' && b != ' ' {
+                out.push(b)
+            } else if !out.is_empty() && out[out.len() - 1] != ' ' && out[out.len() - 1] != '\n' {
+                out.push(' ')
+            }
+            at += 1
+        }
+    }
+    out.into_str_lossy().trim().clone()
+}
+
+/// At most one empty line in a row.
+priv fn new_line(mut out: Vec<u8>) {
+    let n = out.len()
+    if n > 0 && !(n > 1 && out[n - 1] == '\n' && out[n - 2] == '\n') {
+        out.push('\n')
+    }
+}
+
+priv fn starts(data: [u8], at: u64, what: str) -> bool {
+    let word: [u8] = what
+    if word.len() > data.len() - at {
+        return false
+    }
+    for i in 0..word.len() {
+        if rs.to_ascii_uppercase_u8(data[at + i]) != rs.to_ascii_uppercase_u8(word[i]) {
+            return false
+        }
+    }
+    true
+}
+
+/// The place behind the next `what`, or the end.
+priv fn past(data: [u8], from: u64, what: str) -> u64 {
+    let at = from
+    while at < data.len() {
+        if starts(data, at, what) {
+            return at + what.len()
+        }
+        at += 1
+    }
+    data.len()
+}
+
+priv fn tag_name(data: [u8], from: u64) -> str {
+    let name: str = ""
+    let at = if from < data.len() && data[from] == '/' { from + 1 } else { from }
+    while at < data.len() && name.len() < 10 {
+        let b = rs.to_ascii_uppercase_u8(data[at])
+        if !(b >= 'A' && b <= 'Z' || b >= '0' && b <= '9') {
+            break
+        }
+        name.push_scalar(if b >= 'A' { (b + 32).to_u32() } else { b.to_u32() })
+        at += 1
+    }
+    name
+}
+
+priv const ENTITIES: [(str, str); 6] = [("&amp;", "&"), ("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&nbsp;", " "), ("&#39;", "'")]
+
+priv fn entity(data: [u8], at: u64, mut out: Vec<u8>) -> u64 {
+    for (name, text) in ENTITIES {
+        if starts(data, at, name) {
+            rs.extend(mut out, std.bytes.of_str(text))
+            return at + name.len()
+        }
+    }
+    out.push('&')
+    at + 1
+}

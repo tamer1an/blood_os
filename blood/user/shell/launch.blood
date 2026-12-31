@@ -35,6 +35,17 @@ pub fn chat(rest: str, lang: common.i18n.Lang) needs { user.sys.Sys } {
     start("chat", "CHAT", rest.trim(), common.i18n.Msg.UsageChat, rest.trim().is_empty(), lang)
 }
 
+/// The network commands live in a program of their own, which the kernel carries: a damaged packet can end that
+/// program but not the shell. It explains its failures itself and then returns 1.
+pub fn network(command: str, rest: str, lang: common.i18n.Lang) needs { user.sys.Sys } {
+    let result = launch("kernel:net", "${command} ${rest}".trim())
+    if result < 0 {
+        user.output.error(command, result, lang)
+    } else if result > 1 {
+        user.output.status(common.i18n.Msg.UserExitPrefix, result, lang)
+    }
+}
+
 priv fn start(command: str, path: str, args: str, usage: common.i18n.Msg, incomplete: bool, lang: common.i18n.Lang) needs { user.sys.Sys } {
     if incomplete {
         user.output.message(common.style.Style.Error, usage, lang)

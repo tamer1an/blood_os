@@ -72,6 +72,18 @@ small programs. It is not a replacement for Windows, macOS or Linux yet.
 - The `about` command shows the licence, the author of Mind OS and the author of the port, with both sources.
 - Built-in programs live in the `APPS` folder as `.mxe` files and are found first by name from any folder.
 
+## Use the network
+
+- `net on` turns on a USB Ethernet adapter and asks the network for an address; `net` shows the state and `net off`
+  turns it off. After every start the network is off.
+- `ping <address>` checks whether another computer answers.
+- `get <address>` shows a page as text; `get <address> <file>` saves it. An existing file is replaced only with `-y`, and
+  a download that breaks off leaves no file behind. Esc cancels.
+- Only `http://` works. It is not encrypted: others on the way can read and change it.
+- The adapter has to follow the CDC Ethernet standard and be connected to an xHCI (USB 3) controller. Many
+  adapters use a protocol of their own and are not recognised. Tested in QEMU only.
+- Nothing listens for connections, and nothing is answered while no network command runs.
+
 ## Run programs safely
 
 - Programs run separately from the system core and cannot read or change its memory.
@@ -116,6 +128,7 @@ small programs. It is not a replacement for Windows, macOS or Linux yet.
 
 ## What's next
 
+- Encrypted pages (`https://`).
 - A first start on a real computer, with a stick, and a list of machines that work.
 - Running out of kernel memory should stop one task and not the machine.
 - Faster answers: on recent processors the engine is slower than the original's.

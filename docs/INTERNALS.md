@@ -21,6 +21,7 @@ logs. The user-facing overview is in [README](../README.md).
 - [Storage and filesystems](#storage-and-filesystems)
 - [Input devices](#input-devices)
 - [USB stack](#usb-stack)
+- [Network](#network)
 - [Ring 3 user space](#ring-3-user-space)
 - [Terminal, logs and diagnostics](#terminal-logs-and-diagnostics)
 - [MindLM inference engine](#mindlm-inference-engine)
@@ -45,6 +46,7 @@ blood_os/
 │   ├── rt/                # Assembly and C: boot, interrupt and syscall entry, runtime host symbols
 │   ├── common/            # Shared by the kernel and Ring 3: messages, commands, palette
 │   ├── user/              # Ring 3 programs: shell, chat, demos and syscall wrappers
+│   ├── net/               # Network protocols: DHCP, DNS, TCP, HTTP
 │   ├── lm/                # MindLM inference engine
 │   ├── host/              # MindLM on the development machine (not part of BOOTX64.EFI)
 │   ├── rs/                # Helpers for text, numbers and lists
@@ -170,6 +172,22 @@ failures also switches to recovery.
 - DMA memory for the legacy controllers is allocated below 4 GiB because UHCI/OHCI/EHCI use 32-bit
   addresses; xHCI uses 64-bit structures and supports the full address space.
 
+## Network
+
+[ADR 0005](adr/0005-network-in-a-program.md) explains the division.
+
+- `os/drivers/usb/net.blood` drives CDC-ECM adapters. It looks for one when somebody first asks, chooses the
+  configuration that has the Ethernet function, and moves whole frames. The kernel puts the adapter's own
+  hardware address into every frame sent.
+- `XhciPipe` keeps receive buffers posted while the network is on; `take_stream` copies out one frame and posts the buffer
+  again. The older controllers have no such stream, so an adapter there is reported as not supported.
+- `SYS_NET` (46) needs `CAP_NET`: state, on and off, send, receive, random numbers, and 64 bytes in which the lease
+  survives between two commands. Turning off or unplugging clears them.
+- `blood/net` holds the protocols as pure functions over bytes: Ethernet, ARP, IPv4, ICMP, UDP, DHCP, DNS, one outgoing TCP
+  connection, HTTP/1.1. Fragments and IP options are dropped, and data out of order waits to be sent again.
+- `blood/user/net.blood` is the program behind `net`, `ping` and `get`. The kernel carries it as `kernel:net`, and gives it
+  `CAP_NET` and `CAP_SYS_TTY_CONFIG` if the caller has `CAP_NET`. Programs from a disk never get `CAP_NET`.
+
 ## Ring 3 user space
 
 - `blood/user` is one Blood library; every program links it with its own entry point
@@ -182,8 +200,8 @@ failures also switches to recovery.
   (`spawn`/`wait`/`exec`), memory (`brk`, anonymous `mmap`, `mmap_file`/`map_fill`), terminal
   control, input events, language, reboot, and read-only system queries. Capabilities gate
   machine-wide operations (`CAP_SYS_BOOT`, `CAP_SYS_RAWIO`, `CAP_SYS_MOUNT`, `CAP_SYS_TIME`,
-  `CAP_KILL`, `CAP_SYS_PTRACE`, `CAP_SYS_TTY_CONFIG`); a process can drop rights irreversibly, and
-  a program started by another one gets only `CAP_SYS_TTY_CONFIG`.
+  `CAP_KILL`, `CAP_SYS_PTRACE`, `CAP_SYS_TTY_CONFIG`, `CAP_NET`); a process can drop rights irreversibly, and
+  a program started by another one gets only `CAP_SYS_TTY_CONFIG`. The network program is the one exception.
 - The shell, editor, file commands, model commands and `chat` are Ring 3 programs. The kernel
   editor is shared between the recovery console and Ring 3 through a kernel edit job, and the
   streaming file pager is shared the same way, so `cat`/`read` show long files page by page in both
@@ -326,7 +344,7 @@ in one session; firmware NVRAM is not persistent with the default `-bios OVMF.fd
   and damaged data to the parsers of disks, USB, HID, ACPI and AML.
 - `blood/tools/dev make -C blood vm-test` uses the system in QEMU like a person would: every kind of disk and
   USB controller, hot-plug, exFAT and NTFS, programs, a hostile program, the editor, the mouse, recovery,
-  installation, and `chat` compared with the host tool when `target/models` has the model.
+  installation, the network with a web server and with a hostile peer (`tools/net_peer.py`), and `chat` compared with the host tool when `target/models` has the model.
 - `blood/tools/dev python3 -m pytest tests/` checks the tooling, the images and rules about the source.
 - `python -m scripts.ui_probe` drives the QEMU monitor to send keys, capture screens and check the
   terminal; `scripts/timer_check.py` verifies the 100 Hz tick against the RTC second.

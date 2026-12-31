@@ -1,0 +1,641 @@
+// The network commands: `net`, `ping` and `get`. All of the protocol work happens here, in a program with few
+// rights, and only while one of the commands runs.
+namespace user.net
+
+priv const DHCP_TRIES: u64 = 4
+priv const ARP_TRIES: u64 = 4
+priv const ARP_WAIT_MS: u64 = 500
+priv const DNS_TRIES: u64 = 3
+priv const DNS_WAIT_MS: u64 = 2_000
+priv const PINGS: u16 = 4
+priv const PING_WAIT_MS: u64 = 1_000
+priv const RESEND_MS: u64 = 1_000
+priv const RESENDS: u64 = 5
+/// A server that says nothing for so long is given up.
+priv const SILENCE_MS: u64 = 15_000
+priv const SHOW_MAX: u64 = 64 * 1024
+priv const SAVE_CHUNK: u64 = 64 * 1024
+priv const FIRST_OWN_PORT: u16 = 49152
+/// Frames taken in one go before the clock and the Esc key are looked at.
+priv const BURST: u64 = 32
+priv const STUCK_MAX: u64 = 4
+
+priv enum Problem {
+    Say(common.i18n.Msg)
+    /// An error number from the kernel, and what it was about.
+    Code(str, i64)
+}
+
+/// What the network gave us, kept by the kernel between two commands.
+@derive(Copy, Eq, Default)
+priv struct Lease {
+    ip: u32
+    mask: u32
+    router: u32
+    dns: u32
+    until: u64
+}
+
+priv struct Link {
+    mac: u64
+    lease: Lease
+    next_id: u16
+    frame: Vec<u8>
+    /// The hardware address asked for last, once it is known.
+    asked_ip: u32
+    asked_mac: Option<u64>
+    cancelled: bool
+    /// The adapter was pulled out or takes no frames.
+    lost: bool
+    /// Frames in a row that did not get out.
+    stuck: u64
+}
+
+priv struct Incoming {
+    ip: net.wire.Packet
+    data: Vec<u8>
+}
+
+priv struct Status {
+    present: bool
+    on: bool
+    mac: u64
+    vendor: u16
+    product: u16
+}
+
+priv fn status() -> Status needs { user.sys.Sys } {
+    let raw: [u8; 12] = [0u8; 12]
+    let _ = user.sys.net_status(mut raw)
+    Status { present: raw[0] & 1 != 0, on: raw[0] & 2 != 0, mac: net.wire.load_mac(raw, 2), vendor: std.bytes.load_u16_be(raw, 8), product: std.bytes.load_u16_be(raw, 10) }
+}
+
+priv fn load_lease() -> Lease needs { user.sys.Sys } {
+    let raw: [u8; 64] = [0u8; 64]
+    if user.sys.net_notes(mut raw) != 24 {
+        return Lease.default()
+    }
+    Lease { ip: std.bytes.load_u32_be(raw, 0), mask: std.bytes.load_u32_be(raw, 4), router: std.bytes.load_u32_be(raw, 8), dns: std.bytes.load_u32_be(raw, 12), until: std.bytes.load_u64_be(raw, 16) }
+}
+
+priv fn save_lease(lease: Lease) needs { user.sys.Sys } {
+    let raw: Vec<u8> = Vec.new()
+    raw.push_u32_be(lease.ip)
+    raw.push_u32_be(lease.mask)
+    raw.push_u32_be(lease.router)
+    raw.push_u32_be(lease.dns)
+    raw.push_u64_be(lease.until)
+    let _ = user.sys.net_set_notes(raw)
+}
+
+priv fn own_port() -> u16 needs { user.sys.Sys } {
+    FIRST_OWN_PORT + (user.sys.net_random() % 16384).to_u16()
+}
+
+/// Whether to give up: Esc was pressed, or the adapter is gone.
+priv fn Link.stopped(mut this: Link) -> bool needs { user.sys.Sys } {
+    if !this.cancelled && user.sys.cancel() != 0 {
+        this.cancelled = true
+    }
+    this.ended()
+}
+
+priv fn Link.ended(this: Link) -> bool {
+    this.cancelled || this.lost
+}
+
+priv fn Link.why(this: Link) -> Problem {
+    .Say(if this.lost { .NetNoAdapter } else { .NetCancelled })
+}
+
+priv fn Link.transmit(mut this: Link, to: u64, kind: u16, body: [u8]) needs { user.sys.Sys } {
+    // A frame that does not get out is the same as one that got lost: it is sent again. But each one that is stuck
+    // costs half a second, so a few in a row mean that the adapter does not work.
+    let result = user.sys.net_send(net.wire.frame(to, this.mac, kind, body))
+    this.stuck = if result < 0 { this.stuck + 1 } else { 0 }
+    this.lost = this.lost || this.stuck == STUCK_MAX || result == -(common.errno.ENODEV.to_i64())
+}
+
+priv fn Link.send_ip(mut this: Link, to_mac: u64, to: u32, proto: u8, body: [u8]) needs { user.sys.Sys } {
+    this.next_id = this.next_id.wrapping_add(1)
+    this.transmit(to_mac, net.wire.TYPE_IPV4, net.wire.packet(this.lease.ip, to, proto, this.next_id, body))
+}
+
+/// The next packet for us that has come in. Questions for our hardware address are answered on the way.
+priv fn Link.poll(mut this: Link) -> Option<Incoming> needs { user.sys.Sys } {
+    for _ in 0..BURST {
+        let count = user.sys.net_receive(mut this.frame)
+        if count <= 0 {
+            this.lost = this.lost || count == -(common.errno.ENODEV.to_i64())
+            return .None
+        }
+        let data = this.frame[..count.to_u64()].to_vec()
+        let parsed = net.wire.read_frame(data)
+        if parsed is .Some(f) && (f.to == this.mac || f.to == net.wire.BROADCAST_MAC) && f.from != this.mac {
+            let body = data[f.body.start..f.body.end].to_vec()
+            if f.kind == net.wire.TYPE_ARP {
+                this.take_arp(body)
+            } else if f.kind == net.wire.TYPE_IPV4 && net.wire.read_packet(body) is .Some(ip) && this.is_for_us(ip.to) {
+                return .Some(Incoming { ip, data: body[ip.body.start..ip.body.end].to_vec() })
+            }
+        }
+    }
+    .None
+}
+
+priv fn Link.is_for_us(this: Link, to: u32) -> bool {
+    // Before we have an address, the offer of one may come to that address.
+    to == this.lease.ip || this.lease.ip == 0
+}
+
+priv fn Link.take_arp(mut this: Link, body: [u8]) needs { user.sys.Sys } {
+    let .Some(arp) = net.wire.read_arp(body) else {
+        return
+    }
+    if this.lease.ip == 0 || arp.target != this.lease.ip {
+        return
+    }
+    if arp.request {
+        this.transmit(arp.mac, net.wire.TYPE_ARP, net.wire.arp(false, this.mac, this.lease.ip, arp.mac, arp.ip))
+    } else if arp.ip == this.asked_ip && this.asked_mac.is_none() && arp.mac >> 40 & 1 == 0 {
+        this.asked_mac = .Some(arp.mac)
+    }
+}
+
+/// Waits for a packet until `deadline`.
+priv fn Link.wait(mut this: Link, deadline: u64) -> Option<Incoming> needs { user.sys.Sys } {
+    loop {
+        if this.stopped() {
+            return .None
+        }
+        if this.poll() is .Some(packet) {
+            return .Some(packet)
+        }
+        if user.sys.uptime_ms() >= deadline {
+            return .None
+        }
+        user.sys.yield_now()
+    }
+}
+
+/// Gets an address. Two questions: who has one to offer, and may we have it.
+priv fn Link.ask_address(mut this: Link) -> Result<(), Problem> needs { user.sys.Sys } {
+    this.lease = Lease.default()
+    for attempt in 0..DHCP_TRIES {
+        let id = user.sys.net_random().to_u32()
+        let wait = 1_000u64 << attempt.to_u32()
+        this.send_dhcp(net.dhcp.message(net.dhcp.DISCOVER, id, this.mac, .None))
+        let .Some(offer) = this.wait_dhcp(id, net.dhcp.OFFER, wait) else {
+            if this.ended() {
+                return .Err(this.why())
+            }
+            continue
+        }
+        this.send_dhcp(net.dhcp.message(net.dhcp.REQUEST, id, this.mac, .Some(offer)))
+        if this.wait_dhcp(id, net.dhcp.ACK, wait) is .Some(given) {
+            this.lease = Lease { ip: given.ip, mask: given.mask, router: given.router, dns: given.dns, until: user.sys.uptime_ms().saturating_add(given.lease_s.to_u64() * 1000) }
+            save_lease(this.lease)
+            return .Ok(())
+        }
+    }
+    .Err(if this.ended() { this.why() } else { .Say(.NetNoAddress) })
+}
+
+priv fn Link.send_dhcp(mut this: Link, message: [u8]) needs { user.sys.Sys } {
+    let body = net.wire.datagram(0, net.wire.BROADCAST_IP, net.dhcp.CLIENT_PORT, net.dhcp.SERVER_PORT, message)
+    this.send_ip(net.wire.BROADCAST_MAC, net.wire.BROADCAST_IP, net.wire.PROTO_UDP, body)
+}
+
+priv fn Link.wait_dhcp(mut this: Link, id: u32, kind: u8, ms: u64) -> Option<net.dhcp.Offer> needs { user.sys.Sys } {
+    let deadline = user.sys.uptime_ms() + ms
+    while this.wait(deadline) is .Some(packet) {
+        if packet.ip.proto != net.wire.PROTO_UDP {
+            continue
+        }
+        let .Some(d) = net.wire.read_datagram(packet.ip, packet.data) else {
+            continue
+        }
+        if d.from != net.dhcp.SERVER_PORT || d.to != net.dhcp.CLIENT_PORT {
+            continue
+        }
+        if net.dhcp.read(packet.data[d.body.start..d.body.end], id, this.mac) is .Some(offer) {
+            if offer.kind == kind {
+                return .Some(offer)
+            }
+            if offer.kind == net.dhcp.NAK {
+                return .None
+            }
+        }
+    }
+    .None
+}
+
+/// The hardware address to send to for `ip`: its own, or that of the router.
+priv fn Link.route(mut this: Link, ip: u32) -> Result<u64, Problem> needs { user.sys.Sys } {
+    if !net.dhcp.usable(ip) {
+        return .Err(.Say(.NetUnreachable))
+    }
+    let near = ip & this.lease.mask == this.lease.ip & this.lease.mask
+    let hop = if near { ip } else { this.lease.router }
+    if hop == 0 || hop == this.lease.ip {
+        return .Err(.Say(.NetUnreachable))
+    }
+    this.asked_ip = hop
+    this.asked_mac = .None
+    for _ in 0..ARP_TRIES {
+        this.transmit(net.wire.BROADCAST_MAC, net.wire.TYPE_ARP, net.wire.arp(true, this.mac, this.lease.ip, 0, hop))
+        let deadline = user.sys.uptime_ms() + ARP_WAIT_MS
+        while user.sys.uptime_ms() < deadline {
+            // Nothing else is expected yet, so packets are dropped here.
+            let _ = this.poll()
+            if this.asked_mac is .Some(mac) {
+                return .Ok(mac)
+            }
+            if this.stopped() {
+                return .Err(this.why())
+            }
+            user.sys.yield_now()
+        }
+    }
+    .Err(.Say(.NetNoAnswer))
+}
+
+priv fn Link.lookup(mut this: Link, host: str) -> Result<u32, Problem> needs { user.sys.Sys } {
+    if net.wire.parse_ip(host) is .Some(ip) {
+        return .Ok(ip)
+    }
+    let digits: [u8] = host
+    if net.dns.query(0, host).is_none() || !rs.any(digits, { b => (b < '0' || b > '9') && b != '.' }) {
+        return .Err(.Say(.NetBadName))
+    }
+    let server = this.lease.dns
+    if server == 0 {
+        return .Err(.Say(.NetNoNames))
+    }
+    let mac = this.route(server)?
+    for _ in 0..DNS_TRIES {
+        let port = own_port()
+        let .Some(question) = net.dns.query(user.sys.net_random().to_u16(), host) else {
+            return .Err(.Say(.NetBadName))
+        }
+        this.send_ip(mac, server, net.wire.PROTO_UDP, net.wire.datagram(this.lease.ip, server, port, net.dns.PORT, question))
+        let deadline = user.sys.uptime_ms() + DNS_WAIT_MS
+        while this.wait(deadline) is .Some(packet) {
+            if packet.ip.from != server || packet.ip.proto != net.wire.PROTO_UDP {
+                continue
+            }
+            let .Some(d) = net.wire.read_datagram(packet.ip, packet.data) else {
+                continue
+            }
+            if d.from != net.dns.PORT || d.to != port {
+                continue
+            }
+            match net.dns.read(packet.data[d.body.start..d.body.end], question) {
+                .Some(.Address(ip)) => return .Ok(ip)
+                .Some(.Unknown) => return .Err(.Say(.NetUnknownName))
+                .None => {}
+            }
+        }
+        if this.ended() {
+            return .Err(this.why())
+        }
+    }
+    .Err(.Say(.NetNoAnswer))
+}
+
+/// Ready to send and receive: the adapter is on and we have an address.
+priv fn connect(lang: common.i18n.Lang) -> Result<Link, Problem> needs { user.sys.Sys } {
+    let s = status()
+    if !s.on {
+        return .Err(.Say(if s.present { .NetOff } else { .NetNoAdapter }))
+    }
+    let link = Link { mac: s.mac, lease: load_lease(), next_id: user.sys.net_random().to_u16(), frame: Vec.filled(1514, 0u8), asked_ip: 0, asked_mac: .None, cancelled: false, lost: false, stuck: 0 }
+    // What came in while no command was running is of no use to anybody.
+    for _ in 0..BURST {
+        if user.sys.net_receive(mut link.frame) <= 0 {
+            break
+        }
+    }
+    if link.lease.ip == 0 || user.sys.uptime_ms() >= link.lease.until {
+        user.output.message(common.style.Style.Hint, common.i18n.Msg.NetAsking, lang)
+        link.ask_address()?
+    }
+    .Ok(link)
+}
+
+priv fn row(label: common.i18n.Msg, value: str, lang: common.i18n.Lang) needs { user.sys.Sys } {
+    user.output.line(common.style.Style.Text, "  ${rs.pad_right(common.i18n.text(label, lang), 14)} ${value}")
+}
+
+priv fn command_net(rest: str, lang: common.i18n.Lang) -> Result<(), Problem> needs { user.sys.Sys } {
+    if rs.str_eq_ignore_ascii_case(rest, "on") {
+        let result = user.sys.net_switch(true)
+        if result == -(common.errno.ENODEV.to_i64()) {
+            return .Err(.Say(.NetNoAdapter))
+        }
+        if result < 0 {
+            return .Err(.Code("net", result))
+        }
+        let _ = connect(lang)?
+    } else if rs.str_eq_ignore_ascii_case(rest, "off") {
+        let result = user.sys.net_switch(false)
+        if result < 0 && result != -(common.errno.ENODEV.to_i64()) {
+            return .Err(.Code("net", result))
+        }
+        user.output.message(common.style.Style.Success, common.i18n.Msg.NetTurnedOff, lang)
+        return .Ok(())
+    } else if !rest.is_empty() {
+        return .Err(.Say(.UsageNet))
+    }
+    let s = status()
+    if !s.present {
+        return .Err(.Say(.NetNoAdapter))
+    }
+    user.output.message(if s.on { common.style.Style.Success } else { common.style.Style.Hint }, if s.on { common.i18n.Msg.NetOn } else { common.i18n.Msg.NetOff }, lang)
+    row(.NetAdapter, "${rs.hex(s.vendor.to_u64(), 4)}:${rs.hex(s.product.to_u64(), 4)}, ${net.wire.mac_text(s.mac)}", lang)
+    let lease = load_lease()
+    if s.on && lease.ip != 0 {
+        row(.NetAddress, "${net.wire.ip_text(lease.ip)} / ${net.wire.ip_text(lease.mask)}", lang)
+        row(.NetRouter, net.wire.ip_text(lease.router), lang)
+        row(.NetNames, net.wire.ip_text(lease.dns), lang)
+    }
+    .Ok(())
+}
+
+priv fn command_ping(host: str, lang: common.i18n.Lang) -> Result<(), Problem> needs { user.sys.Sys } {
+    if host.is_empty() {
+        return .Err(.Say(.UsagePing))
+    }
+    let link = connect(lang)?
+    let ip = link.lookup(host)?
+    let mac = link.route(ip)?
+    let id = user.sys.net_random().to_u16()
+    let answers: u64 = 0
+    for number in 0..PINGS {
+        let sent = user.sys.uptime_ms()
+        link.send_ip(mac, ip, net.wire.PROTO_ICMP, net.wire.echo(id, number))
+        let time: Option<u64> = .None
+        while time.is_none() && link.wait(sent + PING_WAIT_MS) is .Some(packet) {
+            if packet.ip.proto == net.wire.PROTO_ICMP && packet.ip.from == ip && net.wire.read_echo(packet.data, id) == .Some(number) {
+                time = .Some(user.sys.uptime_ms() - sent)
+            }
+        }
+        if link.ended() {
+            return .Err(link.why())
+        }
+        if time is .Some(ms) {
+            answers += 1
+            user.output.line(common.style.Style.Text, "${common.i18n.text(common.i18n.Msg.NetReplyFrom, lang)} ${net.wire.ip_text(ip)}: ${ms} ms")
+        } else {
+            user.output.message(common.style.Style.Hint, common.i18n.Msg.NetNoAnswer, lang)
+        }
+    }
+    user.output.line(if answers > 0 { common.style.Style.Success } else { common.style.Style.Error }, "${answers} / ${PINGS} ${common.i18n.text(common.i18n.Msg.NetReceived, lang)}")
+    .Ok(())
+}
+
+/// Where a page goes: into memory for the screen, or into a file.
+priv struct Sink {
+    path: str
+    fd: Option<u64>
+    pending: Vec<u8>
+    total: u64
+    cut: bool
+}
+
+priv fn write_error(move path: str, code: i64) -> Problem {
+    // Nothing written and no reason given: the drive is full or gone.
+    .Code(path, if code == 0 { -(common.errno.EIO.to_i64()) } else { code })
+}
+
+/// Takes what has gathered in `pending`; `last` empties it.
+priv fn Sink.settle(mut this: Sink, last: bool) -> Result<(), Problem> needs { user.sys.Sys } {
+    if this.path.is_empty() {
+        if this.pending.len() > SHOW_MAX {
+            this.pending.truncate(SHOW_MAX)
+            this.cut = true
+        }
+        return .Ok(())
+    }
+    if this.pending.len() < SAVE_CHUNK && !last {
+        return .Ok(())
+    }
+    if this.fd.is_none() {
+        let fd = user.sys.open(this.path, user.sys.O_WRONLY | user.sys.O_CREAT | user.sys.O_TRUNC | user.sys.O_STREAM)
+        if fd < 0 {
+            return .Err(.Code(this.path.clone(), fd))
+        }
+        this.fd = .Some(fd.to_u64())
+    }
+    let done: u64 = 0
+    while done < this.pending.len() {
+        let count = user.sys.write(this.fd ?? 0, this.pending[done..])
+        if count <= 0 {
+            return .Err(write_error(this.path.clone(), count))
+        }
+        done += count.to_u64()
+    }
+    this.total += done
+    this.pending.clear()
+    .Ok(())
+}
+
+priv fn Sink.close(mut this: Sink) -> i64 needs { user.sys.Sys } {
+    let result: i64 = 0
+    if this.fd is .Some(fd) {
+        result = user.sys.close(fd)
+    }
+    this.fd = .None
+    result
+}
+
+/// Talks to the server until the page is complete, or until enough of it is there.
+priv fn Link.fetch(mut this: Link, url: net.http.Url, mut reply: net.http.Reply, mut sink: Sink) -> Result<(), Problem> needs { user.sys.Sys } {
+    let request = net.http.request(url)
+    if request.len() > net.tcp.REQUEST_MAX {
+        return .Err(.Say(.NetBadName))
+    }
+    let ip = this.lookup(url.host)?
+    let mac = this.route(ip)?
+    let own = this.lease.ip
+    let c = net.tcp.Connection.new(own_port(), url.port, user.sys.net_random().to_u32(), request)
+    this.send_ip(mac, ip, net.wire.PROTO_TCP, c.outstanding(own, ip))
+    let heard = user.sys.uptime_ms()
+    let sent = heard
+    let pause = RESEND_MS
+    let resends: u64 = 0
+    let result: Result<(), Problem> = .Ok(())
+    loop {
+        if this.stopped() {
+            result = .Err(this.why())
+            break
+        }
+        let .Some(packet) = this.poll() else {
+            let now = user.sys.uptime_ms()
+            if c.waiting() && now - sent >= pause {
+                if resends == RESENDS {
+                    result = .Err(.Say(.NetNoAnswer))
+                    break
+                }
+                resends += 1
+                pause *= 2
+                sent = now
+                this.send_ip(mac, ip, net.wire.PROTO_TCP, c.outstanding(own, ip))
+            } else if !c.waiting() && now - heard >= SILENCE_MS {
+                result = .Err(.Say(if reply.has_head() { .NetBroken } else { .NetNoAnswer }))
+                break
+            }
+            user.sys.yield_now()
+            continue
+        }
+        if packet.ip.proto != net.wire.PROTO_TCP || packet.ip.from != ip {
+            continue
+        }
+        let .Some(segment) = net.tcp.read(packet.ip, packet.data) else {
+            continue
+        }
+        let opening = c.state == .Opening
+        let step = c.take(segment)
+        if opening && c.state == .Open {
+            heard = user.sys.uptime_ms()
+            sent = heard
+            resends = 0
+            pause = RESEND_MS
+            this.send_ip(mac, ip, net.wire.PROTO_TCP, c.outstanding(own, ip))
+            continue
+        }
+        if step.answer {
+            this.send_ip(mac, ip, net.wire.PROTO_TCP, c.answer(own, ip))
+        }
+        if step.fresh.end > step.fresh.start {
+            heard = user.sys.uptime_ms()
+            if reply.feed(packet.data[step.fresh.start..step.fresh.end], mut sink.pending).is_err() {
+                result = .Err(.Say(.NetNotHttp))
+                break
+            }
+            // Only a page that was found is worth a file.
+            if reply.has_head() && (sink.path.is_empty() || reply.status == 200) {
+                if sink.settle(false) is .Err(problem) {
+                    result = .Err(problem)
+                    break
+                }
+                if reply.length is .Some(length) && !sink.path.is_empty() {
+                    user.sys.progress(std.num.min(sink.total + sink.pending.len(), length), length, common.progress.COPY)
+                }
+            }
+            if sink.cut || reply.finished() || !sink.path.is_empty() && reply.has_head() && reply.status != 200 {
+                break
+            }
+        }
+        match c.state {
+            .Refused => {
+                result = .Err(.Say(.NetRefused))
+                break
+            }
+            .Broken => {
+                result = .Err(.Say(if reply.has_head() { .NetBroken } else { .NetNoAnswer }))
+                break
+            }
+            .Done => {
+                if !reply.complete() {
+                    result = .Err(.Say(if reply.has_head() { .NetBroken } else { .NetNotHttp }))
+                }
+                break
+            }
+            _ => {}
+        }
+    }
+    if c.state == .Open || c.state == .Done {
+        this.send_ip(mac, ip, net.wire.PROTO_TCP, c.reset(own, ip))
+    }
+    result
+}
+
+priv fn command_get(line: str, lang: common.i18n.Lang) -> Result<(), Problem> needs { user.sys.Sys } {
+    let (address, rest) = common.command.split_quoted(line)
+    let (rest, force) = user.paths.strip_force(" ${rest}")
+    let path = user.paths.unquote(rest.trim()).clone()
+    if address.is_empty() {
+        return .Err(.Say(.UsageGet))
+    }
+    let url = match net.http.parse_url(address) {
+        .Ok(url) => url
+        .Err(.Encrypted) => return .Err(.Say(.NetEncrypted))
+        .Err(.Invalid) => return .Err(.Say(.NetBadName))
+    }
+    if !path.is_empty() && !force && user.files.exists(path) {
+        return .Err(.Say(.NetFileExists))
+    }
+    let link = connect(lang)?
+    let reply = net.http.Reply.new()
+    let sink = Sink { path, fd: .None, pending: Vec.new(), total: 0, cut: false }
+    let result = link.fetch(url, mut reply, mut sink)
+    user.sys.progress_end(common.progress.COPY)
+    let good = result.is_ok() && reply.status == 200
+    if good && !sink.path.is_empty() {
+        result = sink.settle(true)
+    }
+    let created = sink.fd.is_some()
+    let closed = sink.close()
+    if result.is_ok() && closed < 0 {
+        result = .Err(.Code(sink.path.clone(), closed))
+    }
+    if result.is_err() {
+        if created {
+            // Half a file is worse than none.
+            let _ = user.sys.unlink(sink.path)
+        }
+        return result
+    }
+    if reply.status >= 300 && reply.status < 400 && !reply.location.is_empty() {
+        user.output.line(common.style.Style.Hint, "${common.i18n.text(common.i18n.Msg.NetMoved, lang)}: ${reply.location}")
+        return .Ok(())
+    }
+    if reply.status != 200 {
+        user.output.line(common.style.Style.Error, "${common.i18n.text(common.i18n.Msg.NetStatus, lang)}: ${reply.status}")
+    }
+    if !sink.path.is_empty() {
+        if good {
+            user.output.line(common.style.Style.Success, "${common.i18n.text(common.i18n.Msg.NetSaved, lang)}: ${sink.path}, ${common.format.format_size_into(sink.total)}")
+        }
+        return .Ok(())
+    }
+    let text = net.http.printable(sink.pending)
+    if reply.kind.starts_with("text/html") {
+        text = net.http.page_text(text)
+    }
+    user.output.line(common.style.Style.Text, text)
+    if sink.cut {
+        user.output.message(common.style.Style.Hint, common.i18n.Msg.NetCut, lang)
+    }
+    .Ok(())
+}
+
+priv fn run() -> u64 needs { user.sys.Sys } {
+    let lang = user.sys.lang()
+    let buffer: Vec<u8> = Vec.filled(1024, 0u8)
+    let count = user.sys.args(mut buffer)
+    let (command, rest) = common.command.split_command(user.sys.text_in(buffer, count) ?? "")
+    user.sys.set_busy(true)
+    let result: Result<(), Problem> = match command {
+        "ping" => command_ping(rest.trim(), lang)
+        "get" => command_get(rest.trim(), lang)
+        _ => command_net(rest.trim(), lang)
+    }
+    user.sys.set_busy(false)
+    match result {
+        .Ok(_) => return 0
+        .Err(.Say(message)) => user.output.message(common.style.Style.Error, message, lang)
+        .Err(.Code(what, code)) => user.output.error(what, code, lang)
+    }
+    1
+}
+
+@export("net_main")
+pub fn net_main() -> u64 {
+    let code: u64 = 0
+    provide { user.sys.Sys } {
+        code = run()
+    }
+    code
+}

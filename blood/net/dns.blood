@@ -1,0 +1,108 @@
+/// Asking for the address of a name (RFC 1035).
+namespace net.dns
+
+pub const PORT: u16 = 53
+priv const HEADER: u64 = 12
+priv const NAME_MAX: u64 = 253
+priv const LABEL_MAX: u64 = 63
+
+@derive(Copy, Eq, Show)
+pub enum Answer {
+    Address(u32)
+    /// The server knows of no such address.
+    Unknown
+}
+
+priv fn allowed(b: u8) -> bool {
+    b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '-' || b == '_'
+}
+
+/// The question as it goes over the wire; `.None` when the name cannot be asked for.
+pub fn query(id: u16, name: str) -> Option<Vec<u8>> {
+    let bytes: [u8] = name
+    if bytes.is_empty() || bytes.len() > NAME_MAX {
+        return .None
+    }
+    let out: Vec<u8> = Vec.with_capacity(HEADER + bytes.len() + 6)
+    out.push_u16_be(id)
+    out.push_u16_be(0x0100)
+    out.push_u16_be(1)
+    out.push_u16_be(0)
+    out.push_u32_be(0)
+    for label in rs.str_split(name, ".") {
+        let part: [u8] = label
+        if part.is_empty() || part.len() > LABEL_MAX || rs.any(part, { b => !allowed(b) }) {
+            return .None
+        }
+        out.push(part.len().to_u8())
+        rs.extend(mut out, part)
+    }
+    out.push(0)
+    out.push_u32_be(0x0001_0001)
+    .Some(out)
+}
+
+/// Where a name that begins at `at` ends. A pointer to another place ends it; it is not followed.
+priv fn after_name(data: [u8], at: u64) -> Option<u64> {
+    let i = at
+    while i < data.len() {
+        let len = data[i].to_u64()
+        if len == 0 {
+            return .Some(i + 1)
+        }
+        if len >= 0xC0 {
+            return rs.then_some(i + 2 <= data.len(), i + 2)
+        }
+        if len > LABEL_MAX {
+            return .None
+        }
+        i += 1 + len
+    }
+    .None
+}
+
+priv fn same_question(data: [u8], asked: [u8]) -> bool {
+    if data.len() < asked.len() {
+        return false
+    }
+    for i in HEADER..asked.len() {
+        // Length bytes are below 'A', so they are compared as they are.
+        if rs.to_ascii_uppercase_u8(data[i]) != rs.to_ascii_uppercase_u8(asked[i]) {
+            return false
+        }
+    }
+    true
+}
+
+/// What the server says to the question `asked`; `.None` when this is not an answer to it.
+pub fn read(data: [u8], asked: [u8]) -> Option<Answer> {
+    if asked.len() < HEADER || data.len() < HEADER || std.bytes.load_u16_be(data, 0) != std.bytes.load_u16_be(asked, 0) {
+        return .None
+    }
+    let flags = std.bytes.load_u16_be(data, 2)
+    if flags & 0xF800 != 0x8000 || std.bytes.load_u16_be(data, 4) != 1 || !same_question(data, asked) {
+        return .None
+    }
+    if flags & 0x000F != 0 {
+        return .Some(.Unknown)
+    }
+    let at = asked.len()
+    for _ in 0..std.bytes.load_u16_be(data, 6).to_u64() {
+        let .Some(fields) = after_name(data, at) else {
+            return .None
+        }
+        if fields + 10 > data.len() {
+            return .None
+        }
+        let len = std.bytes.load_u16_be(data, fields + 8).to_u64()
+        let value = fields + 10
+        if value + len > data.len() {
+            return .None
+        }
+        if std.bytes.load_u32_be(data, fields) == 0x0001_0001 && len == 4 {
+            return .Some(.Address(std.bytes.load_u32_be(data, value)))
+        }
+        at = value + len
+    }
+    .Some(.Unknown)
+}

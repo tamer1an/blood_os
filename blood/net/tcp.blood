@@ -1,0 +1,201 @@
+/// One outgoing TCP connection that sends a short request and then reads (RFC 9293). It takes segments in
+/// order only; what comes too early is asked for again.
+namespace net.tcp
+
+pub const FIN: u8 = 0x01
+pub const SYN: u8 = 0x02
+pub const RST: u8 = 0x04
+pub const PSH: u8 = 0x08
+pub const ACK: u8 = 0x10
+
+priv const HEADER: u64 = 20
+/// The largest segment we take: a full Ethernet frame.
+pub const SEGMENT_MAX: u16 = 1460
+/// Every server has to take this much.
+pub const REQUEST_MAX: u64 = 536
+/// Eleven full segments, fewer than the adapter driver can hold.
+pub const WINDOW: u16 = 16060
+
+@derive(Copy, Eq, Show)
+pub struct Segment {
+    pub from: u16
+    pub to: u16
+    pub seq: u32
+    pub ack: u32
+    pub flags: u8
+    pub body: net.wire.Span
+}
+
+pub fn segment(from_ip: u32, to_ip: u32, s: Segment, body: [u8]) -> Vec<u8> {
+    let opening = s.flags & SYN != 0
+    let header = if opening { HEADER + 4 } else { HEADER }
+    let out: Vec<u8> = Vec.with_capacity(header + body.len())
+    out.push_u16_be(s.from)
+    out.push_u16_be(s.to)
+    out.push_u32_be(s.seq)
+    out.push_u32_be(s.ack)
+    out.push((header / 4 << 4).to_u8())
+    out.push(s.flags)
+    out.push_u16_be(WINDOW)
+    out.push_u32_be(0)
+    if opening {
+        out.push_u16_be(0x0204)
+        out.push_u16_be(SEGMENT_MAX)
+    }
+    rs.extend(mut out, body)
+    let check = net.wire.finish(net.wire.sum(out, net.wire.pseudo(from_ip, to_ip, net.wire.PROTO_TCP, out.len())))
+    out.put_u16_be(16, check)
+    out
+}
+
+pub fn read(ip: net.wire.Packet, data: [u8]) -> Option<Segment> {
+    if data.len() < HEADER {
+        return .None
+    }
+    let header = (data[12] >> 4).to_u64() * 4
+    if header < HEADER || header > data.len() {
+        return .None
+    }
+    if net.wire.finish(net.wire.sum(data, net.wire.pseudo(ip.from, ip.to, net.wire.PROTO_TCP, data.len()))) != 0 {
+        return .None
+    }
+    .Some(Segment {
+        from: std.bytes.load_u16_be(data, 0),
+        to: std.bytes.load_u16_be(data, 2),
+        seq: std.bytes.load_u32_be(data, 4),
+        ack: std.bytes.load_u32_be(data, 8),
+        flags: data[13],
+        body: net.wire.Span { start: header, end: data.len() },
+    })
+}
+
+@derive(Copy, Eq, Show)
+pub enum State {
+    Opening
+    Open
+    /// The other side has sent everything.
+    Done
+    /// Nobody listens there.
+    Refused
+    Broken
+}
+
+/// What a segment brought: whether to answer it, and which part of its body is new.
+@derive(Copy, Eq, Show)
+pub struct Step {
+    pub answer: bool
+    pub fresh: net.wire.Span
+}
+
+priv const NOTHING: Step = Step { answer: false, fresh: net.wire.Span { start: 0, end: 0 } }
+priv const ANSWER: Step = Step { answer: true, fresh: net.wire.Span { start: 0, end: 0 } }
+
+pub struct Connection {
+    pub port: u16
+    pub peer_port: u16
+    pub state: State
+    /// The first number the other side has not confirmed, and the next one to use.
+    pub confirmed: u32
+    pub next: u32
+    /// The next number expected from the other side.
+    pub expected: u32
+    pub request: Vec<u8>
+}
+
+/// `first` should be impossible to guess: it is what keeps strangers out of the connection.
+pub fn Connection.new(port: u16, peer_port: u16, first: u32, move request: Vec<u8>) -> Connection {
+    Connection { port, peer_port, state: .Opening, confirmed: first, next: first.wrapping_add(1), expected: 0, request }
+}
+
+/// Whether something was sent that the other side has not confirmed.
+pub fn Connection.waiting(this: Connection) -> bool {
+    this.confirmed != this.next
+}
+
+priv fn Connection.make(this: Connection, seq: u32, flags: u8) -> Segment {
+    Segment { from: this.port, to: this.peer_port, seq, ack: if flags & ACK != 0 { this.expected } else { 0 }, flags, body: net.wire.Span { start: 0, end: 0 } }
+}
+
+/// What still has to be confirmed: the opening or the request. To send, and to send again.
+pub fn Connection.outstanding(this: Connection, from_ip: u32, to_ip: u32) -> Vec<u8> {
+    if this.state == .Opening {
+        segment(from_ip, to_ip, this.make(this.confirmed, SYN), [])
+    } else {
+        segment(from_ip, to_ip, this.make(this.confirmed, ACK | PSH), this.request)
+    }
+}
+
+pub fn Connection.answer(this: Connection, from_ip: u32, to_ip: u32) -> Vec<u8> {
+    segment(from_ip, to_ip, this.make(this.next, ACK), [])
+}
+
+/// Ends the connection at once, which also frees it on the other side.
+pub fn Connection.reset(this: Connection, from_ip: u32, to_ip: u32) -> Vec<u8> {
+    segment(from_ip, to_ip, this.make(this.next, RST | ACK), [])
+}
+
+pub fn Connection.take(mut this: Connection, s: Segment) -> Step {
+    if s.from != this.peer_port || s.to != this.port {
+        return NOTHING
+    }
+    match this.state {
+        .Opening => this.take_opening(s)
+        .Open => this.take_open(s)
+        _ => NOTHING
+    }
+}
+
+/// On success the request becomes outstanding; the caller sends it, which confirms the opening too.
+priv fn Connection.take_opening(mut this: Connection, s: Segment) -> Step {
+    if s.flags & ACK == 0 || s.ack != this.next {
+        return NOTHING
+    }
+    if s.flags & RST != 0 {
+        this.state = .Refused
+    } else if s.flags & SYN != 0 {
+        this.state = .Open
+        this.expected = s.seq.wrapping_add(1)
+        this.confirmed = this.next
+        this.next = this.next.wrapping_add(this.request.len().to_u32())
+    }
+    NOTHING
+}
+
+priv fn Connection.take_open(mut this: Connection, s: Segment) -> Step {
+    if s.flags & RST != 0 {
+        // Only the exact number counts (RFC 5961); a guess near it is answered, not believed.
+        if s.seq == this.expected {
+            this.state = .Broken
+            return NOTHING
+        }
+        return ANSWER
+    }
+    if s.flags & SYN != 0 {
+        return ANSWER
+    }
+    if s.flags & ACK == 0 {
+        return NOTHING
+    }
+    // All or nothing: the request is one segment.
+    if this.waiting() && s.ack == this.next {
+        this.confirmed = this.next
+    } else if s.ack != this.confirmed {
+        return ANSWER
+    }
+    let len = s.body.end - s.body.start
+    let known = this.expected.wrapping_sub(s.seq)
+    if known >= 0x8000_0000 {
+        return ANSWER
+    }
+    let known = known.to_u64()
+    let ends = s.flags & FIN != 0
+    if known > len || known == len && !ends {
+        return Step { answer: len > 0 || ends, fresh: NOTHING.fresh }
+    }
+    this.expected = this.expected.wrapping_add((len - known).to_u32())
+    if ends {
+        this.expected = this.expected.wrapping_add(1)
+        this.state = .Done
+    }
+    Step { answer: true, fresh: net.wire.Span { start: s.body.start + known, end: s.body.end } }
+}

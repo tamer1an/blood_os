@@ -37,9 +37,10 @@ The port follows Mind OS 1.1.0. It was written in December 2026 with Claude Code
 - **Devices:** USB keyboards, mice, hubs and drives on all four kinds of controller; PS/2; I2C touchpads.
 - **Programs:** each in its own memory, with limited rights; a failing one is stopped and the system goes on.
 - **Terminal:** a shell, a text editor, a pager, copy and paste, English and Ukrainian.
+- **Network, first steps:** `net on`, `ping` and `get http://...` with a USB Ethernet adapter that follows the CDC standard. It is off until you turn it on, and there is no `https://` and no Wi-Fi.
 - **Local models:** MindLM reads GGUF files and answers without a network or a graphics card.
 
-The full list is in [FEATURES.md](FEATURES.md). It is not a replacement for Linux or Windows: there is no network, no sound and no desktop.
+The full list is in [FEATURES.md](FEATURES.md). It is not a replacement for Linux or Windows: there is no sound, no desktop and no browser.
 
 <p align="center">
   <img src="docs/screenshots/home.png" width="49%" alt="Recovery console: processor, memory, drives, USB and recent events, with buttons below">

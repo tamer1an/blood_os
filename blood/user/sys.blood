@@ -62,6 +62,7 @@ priv const SYS_RESERVE: u64 = 42
 priv const SYS_AVAIL: u64 = 43
 priv const SYS_THEME: u64 = 44
 priv const SYS_PAGER: u64 = 45
+priv const SYS_NET: u64 = 46
 
 pub const CAP_SYS_BOOT: u64 = 1
 
@@ -272,6 +273,39 @@ pub fn progress_end(kind: u64) needs { Sys } {
 
 pub fn savelog() -> i64 needs { Sys } {
     Sys.plain(SYS_SAVELOG, 0, 0, 0, 0)
+}
+
+/// What the kernel knows of the network adapter: flags, the hardware address, and who made it.
+pub fn net_status(mut buffer: [u8]) -> i64 needs { Sys } {
+    Sys.into(SYS_NET, 0, mut buffer)
+}
+
+pub fn net_switch(on: bool) -> i64 needs { Sys } {
+    Sys.plain(SYS_NET, 1, rs.bool_u64(on), 0, 0)
+}
+
+pub fn net_send(frame: [u8]) -> i64 needs { Sys } {
+    Sys.out(SYS_NET, 2, frame)
+}
+
+/// 0 when nothing has come in.
+pub fn net_receive(mut frame: [u8]) -> i64 needs { Sys } {
+    Sys.into(SYS_NET, 3, mut frame)
+}
+
+pub fn net_random() -> u64 needs { Sys } {
+    let bytes: [u8; 8] = [0u8; 8]
+    let _ = Sys.into(SYS_NET, 4, mut bytes)
+    std.bytes.load_u64_be(bytes, 0)
+}
+
+/// A few bytes the kernel keeps between two runs of the network program.
+pub fn net_notes(mut buffer: [u8]) -> i64 needs { Sys } {
+    Sys.into(SYS_NET, 5, mut buffer)
+}
+
+pub fn net_set_notes(bytes: [u8]) -> i64 needs { Sys } {
+    Sys.out(SYS_NET, 6, bytes)
 }
 
 pub fn reserve(fd: u64, size: u64) -> i64 needs { Sys } {

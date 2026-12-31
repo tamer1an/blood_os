@@ -1,0 +1,272 @@
+namespace net.net_tests
+
+priv const ME: u32 = 0x0A00_020F
+priv const PEER: u32 = 0x0A00_0202
+priv const MAC: u64 = 0x5254_0012_3456
+
+/// The TCP segment inside `body`, read back as the other side would.
+priv fn arrive(from: u32, to: u32, body: [u8]) -> Option<net.tcp.Segment> {
+    let ip = net.wire.Packet { from, to, proto: net.wire.PROTO_TCP, body: net.wire.Span { start: 0, end: body.len() } }
+    net.tcp.read(ip, body)
+}
+
+priv fn reply(seq: u32, ack: u32, flags: u8, body: str) -> net.tcp.Segment {
+    net.tcp.Segment { from: 80, to: 5000, seq, ack, flags, body: net.wire.Span { start: 20, end: 20 + body.len() } }
+}
+
+priv fn opened() -> net.tcp.Connection {
+    let c = net.tcp.Connection.new(5000, 80, 0xFFFF_FFFE, std.bytes.of_str("GET"))
+    let _ = c.take(reply(0xFFFF_FFF0, 0xFFFF_FFFF, net.tcp.SYN | net.tcp.ACK, ""))
+    c
+}
+
+test "packets read back as they were built" {
+    let body = net.wire.datagram(ME, PEER, 68, 67, [1u8, 2, 3])
+    let ip = net.wire.packet(ME, PEER, net.wire.PROTO_UDP, 7, body)
+    let raw = net.wire.frame(net.wire.BROADCAST_MAC, MAC, net.wire.TYPE_IPV4, ip)
+    let f = rs.unwrap(net.wire.read_frame(raw))
+    assert f.from == MAC && f.kind == net.wire.TYPE_IPV4 && raw.len() == 60
+    let inside = raw[f.body.start..f.body.end]
+    let p = rs.unwrap(net.wire.read_packet(inside))
+    assert p.from == ME && p.to == PEER
+    let d = rs.unwrap(net.wire.read_datagram(p, inside[p.body.start..p.body.end]))
+    assert d.to == 67 && d.body.end - d.body.start == 3
+}
+
+test "a known IPv4 header has the known checksum" {
+    // The example from RFC 1071 texts: 192.168.0.1 to 192.168.0.199, UDP, 115 bytes.
+    let header: [u8; 20] = [0x45u8, 0, 0, 0x73, 0, 0, 0x40, 0, 0x40, 0x11, 0, 0, 0xC0, 0xA8, 0, 1, 0xC0, 0xA8, 0, 0xC7]
+    assert net.wire.finish(net.wire.sum(header, 0)) == 0xB861
+}
+
+test "a changed byte is noticed" {
+    let ip = net.wire.packet(ME, PEER, net.wire.PROTO_UDP, 7, net.wire.datagram(ME, PEER, 1, 2, [9u8, 9]))
+    for i in 0..ip.len() {
+        let bad = ip.clone()
+        bad[i] = bad[i] ^ 0x10
+        let good = net.wire.read_packet(bad).and_then({ move p => net.wire.read_datagram(p, bad[p.body.start..p.body.end]) })
+        assert good.is_none()
+    }
+}
+
+test "addresses" {
+    assert net.wire.parse_ip("10.0.2.15") == .Some(ME)
+    assert net.wire.ip_text(ME) == "10.0.2.15"
+    assert net.wire.mac_text(MAC) == "52:54:00:12:34:56"
+    for bad in ["", "1.2.3", "1.2.3.4.5", "1.2.3.256", "1..2.3", "a.b.c.d", "1.2.3.+4", "0001.2.3.4"] {
+        assert net.wire.parse_ip(bad).is_none()
+    }
+}
+
+test "an address offer is read, and one for somebody else is not" {
+    let m = net.dhcp.message(net.dhcp.DISCOVER, 77, MAC, .None)
+    // An answer has the shape of the question.
+    m[0] = 2
+    m.put_u32_be(16, ME)
+    let options: [u8; 27] = [53u8, 1, 2, 1, 4, 255, 255, 255, 0, 3, 4, 10, 0, 2, 2, 6, 4, 10, 0, 2, 3, 54, 4, 10, 0, 2, 2]
+    for i in 0..options.len() {
+        m[240 + i] = options[i]
+    }
+    m[267] = 255
+    let offer = rs.unwrap(net.dhcp.read(m, 77, MAC))
+    assert offer.kind == net.dhcp.OFFER && offer.ip == ME && offer.router == PEER && offer.dns == PEER + 1 && offer.lease_s == 3600
+    assert net.dhcp.read(m, 78, MAC).is_none()
+    assert net.dhcp.read(m, 77, MAC + 1).is_none()
+    // The length of the last option points behind the end.
+    let cut = m.clone()
+    cut[262] = 200
+    assert net.dhcp.read(cut, 77, MAC).is_none()
+    m.put_u32_be(16, 0x7F00_0001)
+    assert net.dhcp.read(m, 77, MAC).is_none()
+}
+
+test "names that cannot be asked for" {
+    for bad in ["", ".", "a..b", "a b", "a/b", "über.de", std.text.repeat("a", 64)] {
+        assert net.dns.query(1, bad).is_none()
+    }
+    assert net.dns.query(1, "example.com").is_some()
+}
+
+priv fn dns_answer(asked: [u8], records: [u8], count: u16) -> Vec<u8> {
+    let m = asked.to_vec()
+    m.put_u16_be(2, 0x8180)
+    m.put_u16_be(6, count)
+    rs.extend(mut m, records)
+    m
+}
+
+test "the first address is taken, behind other records" {
+    let asked = rs.unwrap(net.dns.query(9, "a.example"))
+    let alias: [u8; 14] = [0xC0u8, 12, 0, 5, 0, 1, 0, 0, 0, 9, 0, 2, 0xC0, 14]
+    let address: [u8; 16] = [0xC0u8, 12, 0, 1, 0, 1, 0, 0, 0, 9, 0, 4, 10, 0, 2, 2]
+    let both = alias.to_vec()
+    rs.extend(mut both, address)
+    let m = dns_answer(asked, both, 2)
+    assert net.dns.read(m, asked) == .Some(.Address(PEER))
+    // Another number, another question, cut short.
+    m[0] = m[0] ^ 1
+    assert net.dns.read(m, asked).is_none()
+    m[0] = m[0] ^ 1
+    m[13] = 'b'
+    assert net.dns.read(m, asked).is_none()
+    m[13] = 'a'
+    assert net.dns.read(m[..m.len() - 1], asked).is_none()
+    m.put_u16_be(2, 0x8183)
+    assert net.dns.read(m, asked) == .Some(.Unknown)
+}
+
+test "a connection opens, asks and ends, across the wrap of its numbers" {
+    let c = net.tcp.Connection.new(5000, 80, 0xFFFF_FFFE, std.bytes.of_str("GET"))
+    let syn = rs.unwrap(arrive(ME, PEER, c.outstanding(ME, PEER)))
+    assert syn.flags == net.tcp.SYN && syn.seq == 0xFFFF_FFFE && syn.body.start == 24
+    // A stranger who does not know our number.
+    let _ = c.take(reply(5, 5, net.tcp.SYN | net.tcp.ACK, ""))
+    assert c.state == .Opening
+    let _ = c.take(reply(0xFFFF_FFF0, 0xFFFF_FFFF, net.tcp.SYN | net.tcp.ACK, ""))
+    assert c.state == .Open && c.waiting()
+    let ask = rs.unwrap(arrive(ME, PEER, c.outstanding(ME, PEER)))
+    assert ask.seq == 0xFFFF_FFFF && ask.ack == 0xFFFF_FFF1 && ask.body.end - ask.body.start == 3
+    let text = "0123456789abcdefghij"
+    let step = c.take(reply(0xFFFF_FFF1, 2, net.tcp.ACK, text))
+    assert step.answer && step.fresh.end - step.fresh.start == 20 && !c.waiting()
+    // Sent twice: answered, not taken again. With five new bytes: only those.
+    assert c.take(reply(0xFFFF_FFF1, 2, net.tcp.ACK, text)).fresh.end == 0
+    let step = c.take(reply(0xFFFF_FFF1, 2, net.tcp.ACK | net.tcp.FIN, "0123456789abcdefghijKLMNO"))
+    assert step.fresh.start == 40 && step.fresh.end == 45 && c.state == .Done
+}
+
+test "strangers and early data do not get into a connection" {
+    let c = opened()
+    let first = c.expected
+    assert c.take(reply(first.wrapping_add(1), 2, net.tcp.RST, "")).answer
+    assert c.take(reply(first.wrapping_add(100), 2, net.tcp.ACK, "later")).fresh.end == 0
+    assert c.take(reply(first, 999, net.tcp.ACK, "forged")).fresh.end == 0
+    assert c.take(reply(first, 2, 0, "no ack")) == net.tcp.Step { answer: false, fresh: net.wire.Span { start: 0, end: 0 } }
+    assert c.state == .Open && c.expected == first
+    let _ = c.take(reply(first, 2, net.tcp.RST, ""))
+    assert c.state == .Broken
+}
+
+test "nobody listens" {
+    let c = net.tcp.Connection.new(5000, 80, 10, Vec.new())
+    let _ = c.take(reply(0, 11, net.tcp.RST | net.tcp.ACK, ""))
+    assert c.state == .Refused
+}
+
+test "addresses of pages" {
+    let u = rs.unwrap(net.http.parse_url("http://Example.com:8080/a?b#c").ok())
+    assert u.host == "Example.com" && u.port == 8080 && u.path == "/a?b"
+    let u = rs.unwrap(net.http.parse_url("10.0.2.2?x").ok())
+    assert u.host == "10.0.2.2" && u.port == 80 && u.path == "/?x"
+    assert net.http.parse_url("HTTPS://example.com") == .Err(.Encrypted)
+    for bad in ["", "ftp://a", "http://", "http://a b", "http://u@h/", "http://a:0/", "http://a:99999/", "http://a:/", "http://a/\r\nX: y", "http://a:+80/"] {
+        assert net.http.parse_url(bad) == .Err(.Invalid)
+    }
+}
+
+/// Feeds an answer in pieces of `size` bytes.
+priv fn fetch(text: str, size: u64) -> Option<(net.http.Reply, str)> {
+    let r = net.http.Reply.new()
+    let out: Vec<u8> = Vec.new()
+    let bytes: [u8] = text
+    let at: u64 = 0
+    while at < bytes.len() {
+        let end = std.num.min(at + size, bytes.len())
+        if r.feed(bytes[at..end], mut out).is_err() {
+            return .None
+        }
+        at = end
+    }
+    .Some((r, out.into_str_lossy()))
+}
+
+test "answers in pieces of any size" {
+    for size in [1u64, 3, 7, 1000] {
+        let (r, body) = rs.unwrap(fetch("HTTP/1.1 200 OK\r\nContent-Type: Text/HTML\r\nContent-Length: 5\r\n\r\nhelloEXTRA", size))
+        assert r.status == 200 && r.finished() && body == "hello" && r.kind == "text/html"
+        let (r, body) = rs.unwrap(fetch("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4;x=y\r\nwiki\r\n5\r\npedia\r\n0\r\n\r\n", size))
+        assert r.finished() && body == "wikipedia"
+        let (r, body) = rs.unwrap(fetch("HTTP/1.0 404 Not Found\r\n\r\ngone", size))
+        assert r.status == 404 && !r.finished() && r.complete() && body == "gone"
+        let (r, _) = rs.unwrap(fetch("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 301 Moved\r\nLocation: https://a/\r\nContent-Length: 0\r\n\r\n", size))
+        assert r.status == 301 && r.location == "https://a/" && r.finished()
+        let (r, _) = rs.unwrap(fetch("HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\nhalf", size))
+        assert !r.complete()
+    }
+}
+
+test "answers that are not HTTP" {
+    for bad in ["SSH-2.0-x\r\n\r\n", "HTTP/1.1 abc\r\n\r\n", "HTTP/1.1 200 OK\r\nContent-Length: -1\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nContent-Length: 99999999999999999999\r\n\r\n", "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nfffffffff\r\n",
+                "\r\n\r\n", std.text.repeat("x", 20000)] {
+        assert fetch(bad, 100).is_none()
+    }
+}
+
+test "text to show" {
+    assert net.http.printable(std.bytes.of_str("a\u{1B}[31mb\r\n\tc")) == "a[31mb\n c"
+    assert net.http.page_text("<html><head><title>T</title><style>p{}</style></head><body><p>One &amp; <b>two</b>\n three<br>four<script>if (a<b) x()</script></body>") == "T\n\nOne & two three\nfour"
+    assert net.http.page_text("a &unknown; < b <!-- never closed") == "a &unknown;"
+    assert net.http.page_text("<") == "" && net.http.page_text("</") == "" && net.http.page_text("x<script>") == "x"
+}
+
+/// Any bytes at all, and right packets with some bytes changed or cut off: nothing may trap.
+test "garbage is refused without harm" {
+    let r: u64 = 0x9E37_79B9_7F4A_7C15
+    let asked = rs.unwrap(net.dns.query(9, "a.example"))
+    let samples: Vec<Vec<u8>> = [
+        net.wire.packet(ME, PEER, 6, 1, net.wire.arp(true, MAC, ME, 0, PEER)),
+        net.wire.arp(true, MAC, ME, 0, PEER),
+        net.dhcp.message(net.dhcp.REQUEST, 77, MAC, .Some(net.dhcp.Offer.default())),
+        dns_answer(asked, [0xC0u8, 12, 0, 1, 0, 1, 0, 0, 0, 9, 0, 4, 10, 0, 2, 2], 3),
+        std.bytes.of_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nwiki\r\n0\r\n\r\n"),
+        std.bytes.of_str("<p>a&lt;b</p><script>x</script><!-- y -->"),
+    ]
+    for round in 0..6000 {
+        let data = samples[round % samples.len()].clone()
+        for _ in 0..round % 5 {
+            r = r ^ r << 13
+            r = r ^ r >> 7
+            r = r ^ r << 17
+            let at = (r >> 8) % data.len()
+            data[at] = r.to_u8()
+        }
+        if round % 3 == 0 {
+            data.truncate(r % (data.len() + 1))
+        }
+        let ip = net.wire.Packet { from: ME, to: PEER, proto: 17, body: net.wire.Span { start: 0, end: 0 } }
+        if net.wire.read_packet(data) is .Some(p) {
+            assert p.body.start <= p.body.end && p.body.end <= data.len()
+        }
+        let _ = net.wire.read_frame(data)
+        let _ = net.wire.read_arp(data)
+        let _ = net.wire.read_datagram(ip, data)
+        let _ = net.wire.read_echo(data, 1)
+        let _ = net.tcp.read(ip, data)
+        let _ = net.dhcp.read(data, 77, MAC)
+        let _ = net.dns.read(data, asked)
+        let out: Vec<u8> = Vec.new()
+        let reply = net.http.Reply.new()
+        let _ = reply.feed(data, mut out)
+        let _ = net.http.page_text(net.http.printable(data))
+    }
+}
+
+/// Connections survive any numbers and flags.
+test "any segment at any time" {
+    let r: u64 = 88172645463325252
+    let c = opened()
+    for round in 0..20000 {
+        r = r ^ r << 13
+        r = r ^ r >> 7
+        r = r ^ r << 17
+        if c.state != .Open {
+            c = opened()
+        }
+        let near = c.expected.wrapping_add((r >> 40).to_u32() % 64).wrapping_sub(32)
+        let step = c.take(net.tcp.Segment { from: 80, to: 5000, seq: if round % 2 == 0 { near } else { r.to_u32() }, ack: if round % 3 == 0 { r.to_u32() } else { c.next },
+            flags: (r >> 32).to_u8() & 0x17, body: net.wire.Span { start: 20, end: 20 + (r >> 50) % 40 } })
+        assert step.fresh.start <= step.fresh.end && step.fresh.end <= 60
+    }
+}

@@ -189,6 +189,7 @@ priv fn dispatch(c: os.user.context.UserContext) -> Outcome needs { hw.Hw } {
         os.user.abi.SYS_BUILD => answer(give(c.rdi, c.rsi, "${os.utils.buildinfo.VERSION}\n${os.utils.buildinfo.stamp()}"))
         os.user.abi.SYS_INFO => answer(sys_info(c.rdi, c.rsi, c.rdx))
         os.user.abi.SYS_DRIVE => guarded(os.user.cap.CAP_SYS_MOUNT, { => answer(sys_drive(c.rdi, c.rsi, c.rdx, c.r10)) })
+        os.user.abi.SYS_NET => guarded(os.user.cap.CAP_NET, { => with_interrupts({ => answer(sys_net(c.rdi, c.rsi, c.rdx)) }) })
         os.user.abi.SYS_EXEC => leave_with_path(c, { p => .Exec(p.clone()) })
         os.user.abi.SYS_EDIT => leave_with_path(c, { p => .Edit(p.clone()) })
         os.user.abi.SYS_PAGER => leave_with_path(c, { p => .Pager(p.clone()) })
@@ -223,6 +224,54 @@ priv fn checked<T>(move result: Result<T, u64>) -> Result<T, u64> needs { hw.Hw 
         let _ = FAULT_COUNT.fetch_add(1)
     }
     result
+}
+
+/// The network adapter, for one program with `CAP_NET`. What is inside a frame is that program's business.
+priv fn sys_net(op: u64, pointer: u64, len: u64) -> Result<u64, u64> needs { hw.Hw } {
+    match op {
+        os.user.abi.NET_STATUS => give(pointer, len, os.drivers.usb.net.status())
+        os.user.abi.NET_SWITCH => os.drivers.usb.net.switch(pointer != 0).map({ move _ => 0u64 }).map_err({ move e => usb_errno(e) })
+        os.user.abi.NET_SEND => {
+            if len < os.drivers.usb.net.FRAME_MIN || len > os.drivers.usb.net.FRAME_MAX {
+                return .Err(os.user.abi.EINVAL)
+            }
+            let frame: Vec<u8> = Vec.filled(len, 0u8)
+            checked(os.user.memory.read_user(pointer, mut frame))?
+            os.drivers.usb.net.send(frame).map({ move _ => len }).map_err({ move e => usb_errno(e) })
+        }
+        os.user.abi.NET_RECEIVE => {
+            let frame: Vec<u8> = Vec.filled(os.drivers.usb.net.FRAME_MAX, 0u8)
+            let count = os.drivers.usb.net.receive(mut frame).map_err({ move e => usb_errno(e) })?
+            if count == 0 { .Ok(0) } else { give(pointer, len, frame[..count]) }
+        }
+        os.user.abi.NET_RANDOM => {
+            let bytes: Vec<u8> = Vec.new()
+            bytes.push_u64_be(os.drivers.usb.net.random())
+            give(pointer, len, bytes)
+        }
+        os.user.abi.NET_NOTES_READ => give(pointer, len, os.drivers.usb.net.notes())
+        os.user.abi.NET_NOTES_WRITE => {
+            if len > os.drivers.usb.net.NOTES_MAX {
+                return .Err(os.user.abi.EINVAL)
+            }
+            let bytes: Vec<u8> = Vec.filled(len, 0u8)
+            if len > 0 {
+                checked(os.user.memory.read_user(pointer, mut bytes))?
+            }
+            os.drivers.usb.net.set_notes(bytes)
+            .Ok(0)
+        }
+        _ => .Err(os.user.abi.EINVAL)
+    }
+}
+
+priv fn usb_errno(error: os.drivers.usb.error.UsbError) -> u64 {
+    match error {
+        .NoDevice => os.user.abi.ENODEV
+        .Unsupported => os.user.abi.ENOSYS
+        .NoMemory => os.user.abi.ENOMEM
+        _ => os.user.abi.EIO
+    }
 }
 
 /// Copies all of `bytes` to a buffer of `len`, or fails with `ERANGE`.

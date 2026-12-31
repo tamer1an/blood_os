@@ -7,6 +7,7 @@ The newest version is on top. The history of Mind OS, which Blood OS is a port o
 
 - Safe test mode: when the system starts from a USB stick, it writes only to that stick; every other drive and the boot entries of the computer stay as they are.
 - The `hwtest` command shows what was found in the computer and which input devices have answered, and leaves the report as `HWTEST.TXT` on the stick.
+- A first network: with a USB Ethernet adapter, `net on` gets an address, `ping` checks another computer, and `get` shows a page or saves it to a file. The network is off until you turn it on, and only `http://` works.
 - Internal SATA drives are found even if the firmware never touched them.
 
 ## 0.1.0
