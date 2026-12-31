@@ -7,7 +7,7 @@ KERNEL_SRC := $(shell find kernel os hw rs common lm -name '*.blood')
 PROGRAMS := smoke fault hello session init shell
 CARRIED := $(PROGRAMS:%=$(OUT)/user/%.elf) $(OUT)/user/none
 
-.PHONY: build test boot-test clean
+.PHONY: build test boot-test vm-test clean
 build: $(OUT)/BOOTX64.EFI
 
 $(OUT)/%.obj: rt/%.c
@@ -39,5 +39,7 @@ test:
 	python3 tools/slots.py && blood check . && blood test .
 boot-test: build
 	python3 tools/boot_test.py $(OUT)
+vm-test: build
+	python3 tools/vm_test.py $(OUT)
 clean:
 	rm -rf $(OUT)

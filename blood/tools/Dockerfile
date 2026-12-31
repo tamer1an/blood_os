@@ -3,7 +3,7 @@ FROM debian:trixie-slim
 ARG BLOOD_VERSION=0.0.28
 ARG BLOOD_SHA256=6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates clang-19 curl git libc6-dev lld-19 llvm-19 make musl-dev ovmf \
+      ca-certificates clang-19 curl dosfstools exfatprogs git libc6-dev lld-19 llvm-19 make mtools musl-dev ntfs-3g ovmf \
       python3 python3-pil python3-pytest qemu-system-x86 \
  && rm -rf /var/lib/apt/lists/* \
  && ln -s /usr/bin/lld-link-19 /usr/local/bin/lld-link \
@@ -15,4 +15,4 @@ RUN curl -fsSL -o /tmp/blood.tgz \
  && echo "${BLOOD_SHA256}  /tmp/blood.tgz" | sha256sum -c - \
  && mkdir -p /opt/blood && tar -xzf /tmp/blood.tgz -C /opt/blood --no-same-owner \
  && chmod -R a+rX /opt/blood && rm /tmp/blood.tgz
-ENV PATH=/opt/blood:/usr/local/bin:/usr/bin:/bin
+ENV PATH=/opt/blood:/usr/local/bin:/usr/bin:/usr/sbin:/bin

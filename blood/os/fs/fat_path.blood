@@ -71,13 +71,8 @@ pub fn os.fs.fat.FatFs.create_dir(mut this: os.fs.fat.FatFs, drive: os.drivers.b
         let lba: u32 = (try base.checked_add(sector)).ok().ok_or(os.fs.error.FsError.Corrupt)?
         drive.write_sector(lba, zero)?
     }
-    let parent: u32 = if cluster != 0 {
-        cluster
-    } else if this.is_fat32 {
-        this.root_cluster
-    } else {
-        0
-    }
+    // The root is written as 0 here, also on FAT32 where it has a cluster of its own.
+    let parent: u32 = if this.is_fat32 && cluster == this.root_cluster { 0 } else { cluster }
     this.write_dot_entries(drive, new_cluster, parent)?
     if this.create_entry(drive, cluster, name, os.fs.fat.ATTR_DIRECTORY, new_cluster, 0) is .Err(err) {
         let _ = this.free_chain(drive, new_cluster)

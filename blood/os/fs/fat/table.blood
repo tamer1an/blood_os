@@ -2,6 +2,11 @@ namespace os.fs.fat.table
 
 priv const FAT_UPDATE_BATCH: u64 = 512
 
+priv const INFO_LEAD: u32 = 0x4161_5252
+priv const INFO_SIGNATURE: u32 = 0x6141_7272
+priv const INFO_FREE: u64 = 488
+priv const INFO_UNKNOWN: u32 = 0xFFFF_FFFF
+
 pub fn os.fs.fat.FatFs.eoc(this: os.fs.fat.FatFs) -> u32 {
     if this.is_fat32 {
         os.fs.fat.FAT32_EOC
@@ -55,21 +60,8 @@ pub fn os.fs.fat.FatFs.read_fat_entry_cached(
 }
 
 pub fn os.fs.fat.FatFs.write_fat_entry(this: os.fs.fat.FatFs, drive: os.drivers.block.BlockDevice, cluster: u32, value: u32) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
-    let (lba, offset) = this.fat_entry_loc(cluster)?
-    let buf_: [u8; 512] = [0u8; 512]
-    drive.read_sector(lba, mut buf_)?
-    if this.is_fat32 {
-        let old = std.bytes.load_u32_le(buf_, offset)
-        let new = old & ~os.fs.fat.FAT32_VALUE_MASK | value & os.fs.fat.FAT32_VALUE_MASK
-        rs.copy(mut buf_[offset..offset + 4], rs.to_le_bytes_u32(new))
-    } else {
-        rs.copy(mut buf_[offset..offset + 2], rs.to_le_bytes_u16(value.to_u16()))
-    }
-    for copy in 0..this.num_fats {
-        let copy_lba: u32 = (try copy.checked_mul(this.sectors_per_fat)).ok().and_then({ move offset => (try lba.checked_add(offset)).ok() }).ok_or(os.fs.error.FsError.Corrupt)?
-        drive.write_sector(copy_lba, buf_)?
-    }
-    .Ok(())
+    let updates: [(u32, u32); 1] = [(cluster, value)]
+    this.apply_fat_updates(drive, mut updates)
 }
 
 pub fn os.fs.fat.FatFs.find_free_cluster(this: os.fs.fat.FatFs, drive: os.drivers.block.BlockDevice, start: u32) -> Result<Option<u32>, os.fs.error.FsError> needs { hw.Hw } {
@@ -186,6 +178,7 @@ pub fn os.fs.fat.FatFs.apply_fat_updates(this: os.fs.fat.FatFs, drive: os.driver
     })
     let buf_: [u8; 512] = [0u8; 512]
     let index: u64 = 0u64
+    let freed: i64 = 0
     while index < updates.len() {
         let lba = this.fat_entry_loc(updates[index].0)?.0
         drive.read_sector(lba, mut buf_)?
@@ -198,6 +191,7 @@ pub fn os.fs.fat.FatFs.apply_fat_updates(this: os.fs.fat.FatFs, drive: os.driver
             if this.is_fat32 {
                 let old = std.bytes.load_u32_le(buf_, offset)
                 let new = old & ~os.fs.fat.FAT32_VALUE_MASK | value & os.fs.fat.FAT32_VALUE_MASK
+                freed += is_free(new) - is_free(old)
                 rs.copy(mut buf_[offset..offset + 4], rs.to_le_bytes_u32(new))
             } else {
                 rs.copy(mut buf_[offset..offset + 2], rs.to_le_bytes_u16(value.to_u16()))
@@ -209,7 +203,28 @@ pub fn os.fs.fat.FatFs.apply_fat_updates(this: os.fs.fat.FatFs, drive: os.driver
             drive.write_sector(copy_lba, buf_)?
         }
     }
+    this.count_free(drive, freed)
     .Ok(())
+}
+
+priv fn is_free(entry: u32) -> i64 {
+    if entry & os.fs.fat.FAT32_VALUE_MASK == os.fs.fat.FAT_ENTRY_FREE { 1 } else { 0 }
+}
+
+/// Keeps the volume's count of free clusters right. Others only take it as a hint, so an error does not
+/// matter, but a count that cannot be true is marked as unknown.
+priv fn os.fs.fat.FatFs.count_free(this: os.fs.fat.FatFs, drive: os.drivers.block.BlockDevice, freed: i64) needs { hw.Hw } {
+    let buf_: [u8; 512] = [0u8; 512]
+    if this.info_lba == 0 || freed == 0 || drive.read_sector(this.info_lba, mut buf_).is_err() {
+        return
+    }
+    let count = std.bytes.load_u32_le(buf_, INFO_FREE)
+    if std.bytes.load_u32_le(buf_, 0) != INFO_LEAD || std.bytes.load_u32_le(buf_, 484) != INFO_SIGNATURE || count == INFO_UNKNOWN {
+        return
+    }
+    let new = count.to_i64() + freed
+    rs.copy(mut buf_[INFO_FREE..INFO_FREE + 4], rs.to_le_bytes_u32(if new < 0 || new > this.cluster_count.to_i64() { INFO_UNKNOWN } else { new.to_u32() }))
+    let _ = drive.write_sector(this.info_lba, buf_)
 }
 
 pub fn os.fs.fat.FatFs.allocate_chain(mut this: os.fs.fat.FatFs, drive: os.drivers.block.BlockDevice, needed: u64) -> Result<Option<Vec<u32>>, os.fs.error.FsError> needs { hw.Hw } {

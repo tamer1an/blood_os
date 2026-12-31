@@ -48,6 +48,8 @@ pub struct FatFs {
     pub root_entries: u32
     pub cluster_count: u32
     pub alloc_hint: u32
+    /// Where FAT32 keeps its count of free clusters; 0 when it has none.
+    pub info_lba: u32
 }
 
 pub const FAT32_EOC: u32 = 0x0FFF_FFFF
@@ -155,6 +157,7 @@ pub fn FatFs.open_partition(drive: os.drivers.block.BlockDevice, part_start_lba:
         return .Err(os.fs.error.FsError.NotFat)
     }
     let reserved_sectors = std.bytes.load_u16_le(boot_sector, 14).to_u32()
+    let info_sector = std.bytes.load_u16_le(boot_sector, 48).to_u32()
     let num_fats = boot_sector[16].to_u32()
     let root_entries = std.bytes.load_u16_le(boot_sector, 17).to_u32()
     if !(num_fats is 1 | 2) {
@@ -230,6 +233,7 @@ pub fn FatFs.open_partition(drive: os.drivers.block.BlockDevice, part_start_lba:
         root_entries,
         cluster_count,
         alloc_hint: 2,
+        info_lba: if is_fat32 && info_sector > 0 && info_sector < reserved_sectors { part_start_lba + info_sector } else { 0 },
     })
 }
 

@@ -31,6 +31,8 @@ Defects found in the Rust kernel while porting it. The Blood port avoids each of
 26. Damaged font data trapped; the header is validated.
 27. The installer took any unreadable `Boot####` for a free one and an unreadable `BootOrder` for an empty
     one, so it could overwrite other systems' boot entries. Not tested against real firmware variables.
+28. FAT32: `..` of a folder in the root pointed at the root's cluster instead of 0, and the count of free
+    clusters was never updated. `fsck.vfat` rejects both; found by the tests in `blood/tools/vm_test.py`.
 
 Open: programs can take all free frames; children inherit all rights by default; running out of heap traps.
 Not yet fuzzed: USB descriptors, HID reports, ACPI/AML, system calls.

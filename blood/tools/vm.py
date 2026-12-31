@@ -1,0 +1,118 @@
+"""A QEMU machine with the Blood kernel that a test can type into, click in and take pictures of."""
+import json
+import shutil
+import socket
+import struct
+import subprocess
+import time
+import zlib
+from pathlib import Path
+
+OVMF = Path("/usr/share/OVMF")
+KEYS = {" ": "spc", "\n": "ret", ".": "dot", "/": "slash", "-": "minus", ",": "comma", ";": "semicolon",
+        "\\": "backslash", "=": "equal", "'": "apostrophe"}
+SHIFTED = {"_": "minus", ":": "semicolon", "?": "slash", "!": "1", ">": "dot", "<": "comma", "|": "backslash",
+           '"': "apostrophe", "+": "equal", "*": "8", "(": "9", ")": "0"}
+
+
+class Machine:
+    def __init__(self, out: Path, name: str, args: list[str], memory: str = "256M"):
+        self.dir = out / "vm" / name
+        shutil.rmtree(self.dir, ignore_errors=True)
+        self.dir.mkdir(parents=True)
+        self.log = self.dir / "serial.log"
+        self.log.write_bytes(b"")
+        shutil.copy2(OVMF / "OVMF_VARS_4M.fd", self.dir / "vars.fd")
+        qmp = self.dir / "qmp"
+        command = [
+            "qemu-system-x86_64", "-m", memory, "-cpu", "max", "-smp", "4", "-display", "none", "-net", "none",
+            "-serial", f"file:{self.log}", "-qmp", f"unix:{qmp},server=on,wait=off",
+            "-drive", f"if=pflash,format=raw,readonly=on,file={OVMF / 'OVMF_CODE_4M.fd'}",
+            "-drive", f"if=pflash,format=raw,file={self.dir / 'vars.fd'}", *args,
+        ]
+        if Path("/dev/kvm").exists():
+            command += ["-enable-kvm"]
+        self.process = subprocess.Popen(command)
+        deadline = time.monotonic() + 10
+        while not qmp.exists():
+            if time.monotonic() > deadline or self.process.poll() is not None:
+                raise RuntimeError("QEMU did not start")
+            time.sleep(0.05)
+        self.socket = socket.socket(socket.AF_UNIX)
+        self.socket.connect(str(qmp))
+        self.stream = self.socket.makefile("rw")
+        self.stream.readline()
+        self.call("qmp_capabilities")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.process.kill()
+        self.process.wait()
+        self.socket.close()
+
+    def call(self, name: str, **arguments):
+        self.stream.write(json.dumps({"execute": name, "arguments": arguments}) + "\n")
+        self.stream.flush()
+        while True:
+            answer = json.loads(self.stream.readline())
+            if "error" in answer:
+                raise RuntimeError(f"{name}: {answer['error']}")
+            if "return" in answer:
+                return answer["return"]
+
+    def text(self) -> str:
+        return self.log.read_text("utf-8", "replace")
+
+    def wait(self, mark: str, seconds: float = 60, after: int = 0) -> int:
+        """Waits for `mark` on the serial port and returns where it ends."""
+        deadline = time.monotonic() + seconds
+        while True:
+            at = self.text().find(mark, after)
+            if at >= 0:
+                return at + len(mark)
+            if time.monotonic() > deadline or self.process.poll() is not None:
+                raise RuntimeError(f"no {mark!r} on the serial port:\n{self.text()[-3000:]}")
+            time.sleep(0.1)
+
+    def key(self, *codes: str, hold: int = 30):
+        self.call("send-key", keys=[{"type": "qcode", "data": code} for code in codes], **{"hold-time": hold})
+        time.sleep(hold / 1000 + 0.04)
+
+    def type(self, text: str):
+        for ch in text:
+            if ch in SHIFTED:
+                self.key("shift", SHIFTED[ch])
+            elif ch.isupper():
+                self.key("shift", ch.lower())
+            else:
+                self.key(KEYS.get(ch, ch))
+
+    def move(self, dx: int, dy: int):
+        self.call("input-send-event", events=[
+            {"type": "rel", "data": {"axis": "x", "value": dx}}, {"type": "rel", "data": {"axis": "y", "value": dy}}])
+        time.sleep(0.03)
+
+    def button(self, name: str = "left"):
+        for down in (True, False):
+            self.call("input-send-event", events=[{"type": "btn", "data": {"button": name, "down": down}}])
+            time.sleep(0.12)
+
+    def shot(self, name: str) -> Path:
+        """Saves the screen as PNG."""
+        raw = self.dir / f"{name}.ppm"
+        self.call("screendump", filename=str(raw))
+        fields = raw.read_bytes().split(maxsplit=4)
+        width, height = int(fields[1]), int(fields[2])
+        pixels = raw.read_bytes()[-width * height * 3:]
+        rows = b"".join(b"\0" + pixels[y * width * 3:(y + 1) * width * 3] for y in range(height))
+        raw.unlink()
+
+        def chunk(kind: bytes, data: bytes) -> bytes:
+            return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+        path = self.dir / f"{name}.png"
+        path.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+                         + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
+        return path
