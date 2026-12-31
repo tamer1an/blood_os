@@ -1,0 +1,667 @@
+/// The console: a history of lines, an input line, and on top of them the dashboard, the pager, the text
+/// editor or a user's session. Painting only ever covers what `dirty` names.
+namespace os.terminal
+
+priv const INPUT_LIMIT: u64 = 512
+
+/// Backspace held down this long removes more and more characters at once.
+priv const REPEAT_GAP_MS: u64 = 250
+priv const REPEAT_DELAY_MS: u64 = 1000
+priv const REPEAT_RAMP_MS: u64 = 400
+priv const REPEAT_MAX_STEP: u64 = 24
+
+/// History rows kept beyond those on the screen.
+priv const SCROLLBACK_ROWS: u64 = 512
+
+priv const SCROLL_LINES_PER_DETENT: u64 = 3
+
+priv const SCROLL_DETENTS_MAX: u64 = 16
+
+/// What the console needs from the rest of the kernel.
+pub struct Host {
+    pub cpu: os.drivers.cpu_.CpuInfo
+    pub boot: os.uefi.BootInfo
+    pub vfs: os.fs.vfs.VfsManager
+}
+
+@derive(Copy, Eq)
+pub enum ConsoleMode {
+    Recovery
+    User
+}
+
+pub struct TerminalLine {
+    pub text: str
+    pub color: common.palette.Rgb
+    /// The line goes on from the row above, so copying must not break it there.
+    pub continuation: bool
+}
+
+/// What changed since the last painting.
+@derive(Default)
+pub struct TerminalDirty {
+    pub full: bool
+    pub lines_from: Option<u64>
+    pub input: bool
+    pub header: bool
+    pub chips: Option<os.terminal.chip_layout.Rect>
+    pub menu: Option<os.terminal.chip_layout.Rect>
+    pub editor: Option<os.terminal.chip_layout.Rect>
+}
+
+pub fn merge(old: Option<os.terminal.chip_layout.Rect>, area: os.terminal.chip_layout.Rect) -> Option<os.terminal.chip_layout.Rect> {
+    if old is .Some(rect) { .Some(rect.union(area)) } else { .Some(area) }
+}
+
+pub struct KernelTerminal {
+    pub metrics: os.ui.Metrics
+    pub screen_w: i32
+    pub screen_h: i32
+    pub text_px: i32
+    /// History rows that fit on the screen.
+    pub capacity: u64
+    pub mode: ConsoleMode
+    pub dirty: TerminalDirty
+
+    pub history: Vec<TerminalLine>
+    pub history_scroll: u64
+    pub input: str
+    pub cursor: u64
+    pub input_history: Vec<str>
+    pub history_pos: Option<u64>
+    pub draft: str
+    pub backspace_hold_ms: u64
+    pub backspace_last_ms: u64
+
+    pub pager: Option<os.terminal.pager.Pager>
+    /// The program that waits for the pager to close.
+    pub pager_session: Option<os.user.table.Owner>
+    pub pager_history_start: Option<u64>
+    pub auto_pager: bool
+
+    pub selection: Option<os.terminal.mouse.Selection>
+    pub selecting: bool
+    pub left_down: bool
+    pub clipboard: os.terminal.clipboard.Clipboard
+    pub last_output: Vec<str>
+
+    pub menu: Option<os.terminal.dashboard.Menu>
+    pub hover: Option<os.terminal.chip_layout.Hover>
+    pub layout: os.terminal.chip_layout.Layout
+    pub layout_lang: common.i18n.Lang
+
+    pub editor: Option<os.terminal.editor.Editor>
+    pub editor_notice: Option<(str, common.palette.Rgb)>
+    pub editor_esc_pending: bool
+    pub edit_session: Option<os.terminal.edit_view.EditSession>
+
+    /// Whether a session runs; its programs belong to `os.user.sched`.
+    pub session: bool
+    pub session_prompt: str
+    pub session_hint: str
+    /// Whether the unfinished line stands in the history.
+    pub session_live: bool
+    pub session_tail: str
+    pub session_tail_style: common.style.Style
+    pub session_history: Vec<str>
+    pub session_pos: Option<u64>
+    pub session_draft: str
+    pub session_exec: bool
+    pub chat_esc_at: Option<u64>
+    pub force_exit_at: Option<u64>
+    pub hold_seen: bool
+    pub busy_visible: bool
+    pub progress_visible: bool
+    pub progress_tick: u64
+
+    pub ram_visible: bool
+    pub ram_events: u64
+    pub ram_text_cache: Option<str>
+}
+
+/// How many rows of history fit between the header and the input line.
+pub fn capacity_for(ui: os.ui.Metrics, screen_h: i32) -> u64 {
+    let bottom = os.ui.prompt_baseline(ui, screen_h) - ui.line_height() - 2
+    std.num.max((bottom - os.ui.body_top(ui)) / ui.line_height(), 4).to_u64()
+}
+
+pub fn KernelTerminal.new(metrics: os.ui.Metrics, screen_w: i32, screen_h: i32) -> KernelTerminal needs { hw.Hw } {
+    let text_px = std.num.max(screen_w - 2 * metrics.scale(40), 8)
+    // "M" and "Ш" are the widest letters there are.
+    let widest = std.num.max(std.num.max(metrics.terminal_char_w(0x4D), metrics.terminal_char_w(0x428)), 1)
+    os.services.console.set_columns(std.num.max(text_px / widest, 1).to_u64())
+    KernelTerminal {
+        metrics,
+        screen_w,
+        screen_h,
+        text_px,
+        capacity: capacity_for(metrics, screen_h),
+        mode: ConsoleMode.Recovery,
+        dirty: all_dirty(),
+        history: Vec.new(),
+        history_scroll: 0,
+        input: "",
+        cursor: 0,
+        input_history: Vec.new(),
+        history_pos: .None,
+        draft: "",
+        backspace_hold_ms: 0,
+        backspace_last_ms: 0,
+        pager: .None,
+        pager_session: .None,
+        pager_history_start: .None,
+        auto_pager: false,
+        selection: .None,
+        selecting: false,
+        left_down: false,
+        clipboard: os.terminal.clipboard.Clipboard.new(),
+        last_output: Vec.new(),
+        menu: .None,
+        hover: .None,
+        layout: os.terminal.dashboard.layout(metrics, screen_w, screen_h),
+        layout_lang: os.utils.i18n.current_lang(),
+        editor: .None,
+        editor_notice: .None,
+        editor_esc_pending: false,
+        edit_session: .None,
+        session: false,
+        session_prompt: "",
+        session_hint: "",
+        session_live: false,
+        session_tail: "",
+        session_tail_style: common.style.Style.Text,
+        session_history: Vec.new(),
+        session_pos: .None,
+        session_draft: "",
+        session_exec: false,
+        chat_esc_at: .None,
+        force_exit_at: .None,
+        hold_seen: false,
+        busy_visible: false,
+        progress_visible: false,
+        progress_tick: 0,
+        ram_visible: os.services.console.ram_visible(),
+        ram_events: 0,
+        ram_text_cache: .None,
+    }
+}
+
+priv fn all_dirty() -> TerminalDirty {
+    let dirty: TerminalDirty = TerminalDirty.default()
+    dirty.full = true
+    dirty
+}
+
+pub fn KernelTerminal.set_mode(mut this: KernelTerminal, mode: ConsoleMode) {
+    if this.mode != mode {
+        this.mode = mode
+        this.dirty.full = true
+    }
+}
+
+pub fn KernelTerminal.enter_recovery(mut this: KernelTerminal) needs { hw.Hw } {
+    this.mode = ConsoleMode.Recovery
+    os.services.console.set_input_hold(false)
+    this.clear()
+}
+
+pub fn KernelTerminal.pager_active(this: KernelTerminal) -> bool {
+    this.pager.is_some()
+}
+
+pub fn KernelTerminal.auto_pager_active(this: KernelTerminal) -> bool {
+    this.pager.is_some() && this.auto_pager
+}
+
+pub fn KernelTerminal.take_dirty(mut this: KernelTerminal) -> TerminalDirty {
+    std.mem.take(mut this.dirty)
+}
+
+pub fn KernelTerminal.invalidate(mut this: KernelTerminal) {
+    this.dirty.full = true
+}
+
+/// The buttons are as wide as their labels, so another language moves them.
+pub fn KernelTerminal.ensure_layout(mut this: KernelTerminal) needs { hw.Hw } {
+    let lang = os.utils.i18n.current_lang()
+    if lang != this.layout_lang {
+        this.layout = os.terminal.dashboard.layout(this.metrics, this.screen_w, this.screen_h)
+        this.layout_lang = lang
+    }
+}
+
+pub fn KernelTerminal.dashboard_visible(this: KernelTerminal) -> bool {
+    this.mode == ConsoleMode.Recovery && this.editor.is_none() && this.history.is_empty() && this.pager.is_none() && !this.session
+}
+
+pub fn KernelTerminal.push_line(mut this: KernelTerminal, text: str, color: common.palette.Rgb) needs { hw.Hw } {
+    let rows = os.utils.text.wrap_px(text, this.text_px, { ch => this.metrics.terminal_char_w(ch) })
+    for row in rows {
+        this.push_row(row.clone(), color, false)
+    }
+}
+
+priv fn KernelTerminal.push_row(mut this: KernelTerminal, move text: str, color: common.palette.Rgb, continuation: bool) {
+    while this.history.len() >= this.capacity + SCROLLBACK_ROWS {
+        let _ = rs.remove(mut this.history, 0)
+        if this.pager_history_start is .Some(start) {
+            this.pager_history_start = .Some(start.saturating_sub(1))
+        }
+        this.selection = .None
+        this.dirty.full = true
+    }
+    let index = this.history.len()
+    // Someone who scrolled back keeps looking at the same rows.
+    if this.history_scroll > 0 {
+        this.history_scroll += 1
+    }
+    this.history.push(TerminalLine { text, color, continuation })
+    this.history_scroll = std.num.min(this.history_scroll, this.max_scroll())
+    let moved = this.history_scroll == 0 && this.history_rows() > this.capacity
+    this.mark_row(if moved { this.history_start() } else { index })
+}
+
+/// Rows of the history, with the unfinished line of a session.
+pub fn KernelTerminal.history_rows(this: KernelTerminal) -> u64 {
+    this.history.len() + rs.bool_u64(this.session_live && !this.session_tail.is_empty())
+}
+
+priv fn KernelTerminal.max_scroll(this: KernelTerminal) -> u64 {
+    this.history_rows().saturating_sub(this.capacity)
+}
+
+/// The first row on the screen.
+pub fn KernelTerminal.history_start(this: KernelTerminal) -> u64 {
+    let last = this.max_scroll()
+    last - std.num.min(this.history_scroll, last)
+}
+
+priv fn KernelTerminal.scroll_steps(mut this: KernelTerminal, lines: u64, up: bool) {
+    if this.editor.is_some() || lines == 0 {
+        return
+    }
+    this.history_scroll = if up { std.num.min(this.history_scroll + lines, this.max_scroll()) } else { this.history_scroll.saturating_sub(lines) }
+    this.dirty.full = true
+}
+
+pub fn KernelTerminal.scroll_page(mut this: KernelTerminal, up: bool) {
+    this.scroll_steps(std.num.max(this.capacity - 1, 1), up)
+}
+
+/// Turns of the wheel; down past the end of what the pager showed asks it for more.
+pub fn KernelTerminal.scroll_by(mut this: KernelTerminal, detents: i32, vfs: os.fs.vfs.VfsManager) needs { hw.Hw } {
+    let up = detents > 0
+    let count = std.num.min(rs.unsigned_abs_i32(detents).to_u64(), SCROLL_DETENTS_MAX)
+    if count == 0 || this.editor.is_some() {
+        return
+    }
+    if this.pager.is_none() {
+        this.scroll_steps(count * SCROLL_LINES_PER_DETENT, up)
+        return
+    }
+    this.auto_pager = false
+    this.clear_selection()
+    for _ in 0..count {
+        if this.pager.is_none() {
+            return
+        }
+        if up || this.history_scroll > 0 {
+            this.scroll_steps(SCROLL_LINES_PER_DETENT, up)
+        } else {
+            this.fill_pager_page(vfs)
+        }
+    }
+}
+
+/// Back to an empty console without a session.
+pub fn KernelTerminal.clear(mut this: KernelTerminal) needs { hw.Hw } {
+    this.clear_screen()
+    this.end_session()
+}
+
+pub fn KernelTerminal.clear_screen(mut this: KernelTerminal) needs { hw.Hw } {
+    let again = os.user.abi.errno(os.user.abi.EAGAIN)
+    this.finish_edit_session(again)
+    this.finish_pager_session(again)
+    this.pager = .None
+    this.auto_pager = false
+    this.pager_history_start = .None
+    this.history.clear()
+    this.history_scroll = 0
+    this.selection = .None
+    this.left_down = false
+    this.selecting = false
+    this.menu = .None
+    this.editor = .None
+    this.editor_notice = .None
+    this.editor_esc_pending = false
+    this.session_tail.clear()
+    this.session_tail_style = common.style.Style.Text
+    this.session_live = false
+    this.input.clear()
+    this.cursor = 0
+    this.history_pos = .None
+    this.draft.clear()
+    this.dirty = all_dirty()
+}
+
+pub fn KernelTerminal.close_menu(mut this: KernelTerminal) {
+    if this.menu.take().is_some() {
+        this.dirty.full = true
+    }
+}
+
+pub fn KernelTerminal.toggle_menu(mut this: KernelTerminal, chip_index: u64, kind: os.terminal.dashboard.MenuKind, vfs: os.fs.vfs.VfsManager) needs { hw.Hw } {
+    if this.menu is .Some(menu) && menu.chip_index == chip_index {
+        this.close_menu()
+        return
+    }
+    let items: Vec<os.terminal.dashboard.MenuItem> = Vec.new()
+    if kind == os.terminal.dashboard.MenuKind.Drives {
+        let active: Option<u8> = vfs.current_drive().map({ move drive => drive.id })
+        for drive in vfs.drives() {
+            if drive.is_online() {
+                items.push(os.terminal.dashboard.MenuItem {
+                    label: "${std.text.from_scalar(0x41 + (drive.id % 26).to_u32())}: ${drive.model}",
+                    action: os.terminal.dashboard.MenuAction.Drive(drive.id),
+                    active: active == .Some(drive.id),
+                })
+            }
+        }
+        if items.is_empty() {
+            this.push_line(os.utils.i18n.tr(common.i18n.Msg.NoDrivesDetected), os.terminal.theme.red())
+            return
+        }
+    } else {
+        let current = os.utils.i18n.current_lang()
+        for (name, lang) in [("English", common.i18n.Lang.En), ("Українська", common.i18n.Lang.Uk)] {
+            items.push(os.terminal.dashboard.MenuItem {
+                label: name.clone(),
+                action: os.terminal.dashboard.MenuAction.Lang(lang),
+                active: current == lang,
+            })
+        }
+    }
+    this.menu = .Some(os.terminal.dashboard.Menu { kind, chip_index, items, hover: .None })
+    this.dirty.full = true
+}
+
+pub fn KernelTerminal.apply_menu(mut this: KernelTerminal, action: os.terminal.dashboard.MenuAction, vfs: os.fs.vfs.VfsManager) needs { hw.Hw } {
+    match action {
+        .Drive(id) => {
+            let switched = vfs.switch_drive(id)
+            if switched is .Err(err) {
+                this.push_line(os.fs.error.err_text(err), os.terminal.theme.red())
+            }
+        }
+        .Lang(lang) => os.utils.i18n.set_lang(lang)
+    }
+    this.dirty.full = true
+}
+
+/// Left, right, home and end in the input line; false for any other key.
+pub fn KernelTerminal.move_cursor(mut this: KernelTerminal, key: os.drivers.keys.Key) -> bool {
+    let next = match key {
+        .Left => os.terminal.line_edit.prev_boundary(this.input, this.cursor)
+        .Right => os.terminal.line_edit.next_boundary(this.input, this.cursor)
+        .Home => 0
+        .End => this.input.len()
+        _ => return false
+    }
+    if next != this.cursor {
+        this.cursor = next
+        this.dirty.input = true
+    }
+    true
+}
+
+pub fn KernelTerminal.handle_key(mut this: KernelTerminal, key: os.drivers.keys.Key, host: Host, display: os.drivers.display.KernelDisplay) needs { hw.Hw } {
+    if this.editor.is_some() {
+        this.handle_editor_key(key, host.vfs)
+        return
+    }
+    if this.pager.is_some() {
+        this.handle_pager_key(key, host.vfs)
+        return
+    }
+    this.close_menu()
+    if this.move_cursor(key) {
+        return
+    }
+    let changed = match key {
+        .Char(c) => !rs.char_is_control(c) && os.terminal.line_edit.insert(mut this.input, mut this.cursor, c, INPUT_LIMIT)
+        .Delete => os.terminal.line_edit.delete(mut this.input, mut this.cursor)
+        .Backspace => this.backspace()
+        .Paste => this.paste_input(INPUT_LIMIT)
+        .Enter => {
+            let entered = std.mem.take(mut this.input)
+            os.terminal.history.remember(mut this.input_history, entered)
+            this.history_pos = .None
+            this.draft.clear()
+            this.enter(entered, host, display)
+            true
+        }
+        .Up => {
+            this.history_previous()
+            true
+        }
+        .Down => {
+            this.history_next()
+            true
+        }
+        .PageUp => {
+            this.scroll_page(true)
+            false
+        }
+        .PageDown => {
+            this.scroll_page(false)
+            false
+        }
+        .Copy => {
+            this.copy_or_last()
+            false
+        }
+        _ => false
+    }
+    this.dirty.input = this.dirty.input || changed
+}
+
+/// How many characters one backspace removes now.
+pub fn KernelTerminal.backspace_step(mut this: KernelTerminal, now: u64) -> u64 {
+    let gap = now.saturating_sub(this.backspace_last_ms)
+    this.backspace_hold_ms = if gap > REPEAT_GAP_MS { 0 } else { this.backspace_hold_ms.saturating_add(gap) }
+    this.backspace_last_ms = now
+    if this.backspace_hold_ms < REPEAT_DELAY_MS {
+        return 1
+    }
+    std.num.min(1 + (this.backspace_hold_ms - REPEAT_DELAY_MS) / REPEAT_RAMP_MS, REPEAT_MAX_STEP)
+}
+
+priv fn KernelTerminal.backspace(mut this: KernelTerminal) -> bool needs { hw.Hw } {
+    let removed = false
+    for _ in 0..this.backspace_step(os.utils.timer.uptime_ms()) {
+        if !os.terminal.line_edit.backspace(mut this.input, mut this.cursor) {
+            break
+        }
+        removed = true
+    }
+    removed
+}
+
+priv fn KernelTerminal.set_input(mut this: KernelTerminal, move text: str, pos: Option<u64>) {
+    this.input = text
+    this.cursor = this.input.len()
+    this.history_pos = pos
+}
+
+priv fn KernelTerminal.history_previous(mut this: KernelTerminal) {
+    let pos = this.history_pos ?? this.input_history.len()
+    if pos == 0 {
+        return
+    }
+    if this.history_pos.is_none() {
+        this.draft = this.input.clone()
+    }
+    this.set_input(this.input_history[pos - 1].clone(), .Some(pos - 1))
+}
+
+priv fn KernelTerminal.history_next(mut this: KernelTerminal) {
+    let .Some(pos) = this.history_pos else {
+        return
+    }
+    if pos + 1 < this.input_history.len() {
+        this.set_input(this.input_history[pos + 1].clone(), .Some(pos + 1))
+    } else {
+        this.set_input(this.draft.clone(), .None)
+    }
+}
+
+/// Runs a command and shows what it said.
+pub fn KernelTerminal.enter(mut this: KernelTerminal, move entered: str, host: Host, display: os.drivers.display.KernelDisplay) needs { hw.Hw } {
+    this.cursor = 0
+    this.history_scroll = 0
+    if this.history.is_empty() {
+        this.dirty.full = true
+    }
+    this.push_line("", os.terminal.theme.text())
+    this.push_line("${os.terminal.dashboard.PROMPT}${entered}", os.terminal.theme.teal())
+    this.push_line("", os.terminal.theme.text())
+    this.last_output.clear()
+    let started = os.utils.timer.uptime_ms()
+    let output = os.terminal.commands.execute_command(entered, host, { done, total => this.paint_scan_progress(display, done, total, started) })
+    match output {
+        .Single(text, color) => {
+            this.last_output.push(text.clone())
+            this.push_line(text, color)
+        }
+        .Multiple(lines) => {
+            this.last_output = [line.0.clone() for line in lines]
+            this.emit_output(lines, host.vfs)
+        }
+        .Clear => this.clear()
+        .StartFilePager { path, handle } => this.open_file_pager(path.clone(), handle.clone(), host.vfs)
+        .StartLogPager { lines } => {
+            this.last_output = lines.clone()
+            this.start_log_pager(lines.clone(), false, host.vfs)
+        }
+        .StartEditor { path, content } => this.open_editor(path.clone(), content)
+        .StartUser => {
+            let started = this.start_user_session(os.user.space.Embedded.Init.bytes(), "")
+            if started is .Err(why) {
+                this.push_line("${os.utils.i18n.tr(common.i18n.Msg.UserFailed)} ${why}", os.terminal.theme.red())
+            }
+        }
+    }
+    this.dirty.input = true
+}
+
+/// Shows lines at once when they fit under what is there, and page by page when not.
+priv fn KernelTerminal.emit_output(mut this: KernelTerminal, rows: [(str, common.palette.Rgb)], vfs: os.fs.vfs.VfsManager) needs { hw.Hw } {
+    let needed: u64 = 0
+    for (text, _) in rows {
+        needed += os.utils.text.wrap_px(text, this.text_px, { ch => this.metrics.terminal_char_w(ch) }).len()
+    }
+    if needed <= this.capacity.saturating_sub(this.history.len()) {
+        for (text, color) in rows {
+            this.push_line(text, color)
+        }
+        return
+    }
+    this.start_pager(os.terminal.pager.Pager.output(rs.vec_of(rows), this.metrics, this.text_px), false, vfs)
+}
+
+priv fn KernelTerminal.start_pager(mut this: KernelTerminal, move pager: os.terminal.pager.Pager, auto: bool, vfs: os.fs.vfs.VfsManager) needs { hw.Hw } {
+    this.selection = .None
+    this.pager_history_start = .Some(this.history.len())
+    this.pager = .Some(pager)
+    this.auto_pager = auto
+    this.dirty.full = true
+    this.fill_pager_page(vfs)
+}
+
+/// `auto` turns the pages by itself, until a key is pressed.
+pub fn KernelTerminal.start_log_pager(mut this: KernelTerminal, move lines: Vec<str>, auto: bool, vfs: os.fs.vfs.VfsManager) needs { hw.Hw } {
+    this.push_line(os.utils.i18n.tr(common.i18n.Msg.LogTitle), os.terminal.theme.mauve())
+    this.start_pager(os.terminal.pager.Pager.text(lines, this.metrics, this.text_px), auto, vfs)
+}
+
+pub fn KernelTerminal.start_user_pager(mut this: KernelTerminal, job: os.user.pager.Job, vfs: os.fs.vfs.VfsManager) needs { hw.Hw } {
+    this.pager_session = .Some(job.owner)
+    this.open_file_pager(job.path.clone(), job.handle.clone(), vfs)
+}
+
+priv fn KernelTerminal.open_file_pager(mut this: KernelTerminal, path: str, move handle: os.fs.vfs.OpenFile, vfs: os.fs.vfs.VfsManager) needs { hw.Hw } {
+    this.selection = .None
+    this.push_line("${os.utils.i18n.tr(common.i18n.Msg.CatHeaderPrefix)}${path}", os.terminal.theme.mauve())
+    if handle.size() == 0 {
+        this.push_line(os.utils.i18n.tr(common.i18n.Msg.EmptyFile), os.terminal.theme.overlay())
+        this.finish_pager_session(0)
+        return
+    }
+    this.start_pager(os.terminal.pager.Pager.file(handle, this.metrics, this.text_px), false, vfs)
+}
+
+/// Lets the program that asked for the pager go on.
+priv fn KernelTerminal.finish_pager_session(mut this: KernelTerminal, code: u64) needs { hw.Hw } {
+    if this.pager_session.take() is .Some(owner) {
+        os.user.sched.wake_pager(owner, code)
+    }
+}
+
+priv fn KernelTerminal.close_pager(mut this: KernelTerminal, why: str, color: common.palette.Rgb) needs { hw.Hw } {
+    this.pager = .None
+    this.pager_history_start = .None
+    this.auto_pager = false
+    this.dirty.full = true
+    this.push_line("", os.terminal.theme.text())
+    this.push_line(why, color)
+    this.finish_pager_session(0)
+}
+
+priv fn KernelTerminal.handle_pager_key(mut this: KernelTerminal, key: os.drivers.keys.Key, vfs: os.fs.vfs.VfsManager) needs { hw.Hw } {
+    this.auto_pager = false
+    match key {
+        .Copy => this.copy_pager()
+        .Save | .Layout | .Paste | .F11 => {}
+        _ => {
+            this.clear_selection()
+            if key == .Escape || key == .Char(0x71) || key == .Char(0x51) {
+                this.close_pager(os.utils.i18n.tr(common.i18n.Msg.PagerQuit), os.terminal.theme.overlay())
+            } else {
+                this.fill_pager_page(vfs)
+            }
+        }
+    }
+}
+
+/// Shows the pager's next page, and closes the pager after the last one.
+pub fn KernelTerminal.fill_pager_page(mut this: KernelTerminal, vfs: os.fs.vfs.VfsManager) needs { hw.Hw } {
+    let .Some(pager) = this.pager.take() else {
+        return
+    }
+    if pager.is_output() {
+        // A page of output starts on an empty screen.
+        this.clear()
+        this.pager_history_start = .Some(0)
+    }
+    let page: Vec<os.terminal.pager.PageLine> = Vec.new()
+    let state = pager.next_page(vfs, mut page, this.capacity.saturating_sub(2))
+    let end = if pager.is_log() {
+        common.i18n.Msg.LogEnd
+    } else if pager.is_output() {
+        common.i18n.Msg.OutputEnd
+    } else {
+        common.i18n.Msg.PagerEnd
+    }
+    let size = pager.size()
+    this.pager = .Some(pager)
+    for line in page {
+        this.push_row(line.text.clone(), line.color, line.continuation)
+    }
+    match state {
+        .Running => {}
+        .Eof => this.close_pager(os.utils.i18n.tr(end), os.terminal.theme.overlay())
+        .Binary => this.close_pager("${os.utils.i18n.tr(common.i18n.Msg.BinaryPrefix)}${size}${os.utils.i18n.tr(common.i18n.Msg.BytesSuffix)}", os.terminal.theme.lavender())
+        .Error(err) => this.close_pager(os.fs.error.err_text(err), os.terminal.theme.red())
+    }
+}

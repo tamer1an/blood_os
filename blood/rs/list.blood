@@ -332,6 +332,11 @@ pub fn ends_with(v: [u8], p: [u8]) -> bool {
     v.len() >= p.len() && v[v.len() - p.len()..].eq(p)
 }
 
+/// The items from `from` on; none when there are not that many.
+pub fn sub_list<T: std.Clone>(v: [T], from: u64) -> Vec<T> {
+    [v[i].clone() for i in std.num.min(from, v.len())..v.len()]
+}
+
 pub fn join(v: [str], sep: str) -> str {
     let out: str = ""
     for i in 0..v.len() {

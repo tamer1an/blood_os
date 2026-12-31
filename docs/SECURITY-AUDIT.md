@@ -1,34 +1,36 @@
-# Security audit
+# Security audit (in progress)
 
-Findings from porting Mind OS from Rust to Blood. Each entry names the original code, what an attacker gains, and the
-fix in the port. Testing was in QEMU and on host-side simulated disks only, never on real hardware.
+Defects found in the Rust kernel while porting it. The Blood port avoids each of them; the Rust code in
+`src/` is unchanged unless noted. Checked in QEMU and with unit tests only, not on hardware.
 
-## Trust boundaries
+1. exFAT ignored the valid data length, so stale disk contents could be read (also fixed in Rust).
+2. AHCI write commands never set the Write bit.
+3. AHCI DMA went into caller memory, also after a timeout.
+4. NVMe reused DMA slots after a timeout.
+5. xHCI transfer rings could be used after being freed.
+6. Reattaching USB storage used up slots without a limit.
+7. NVMe command identifiers wrapped into live ones.
+8. No `swapgs` on entry: a program could stop the kernel.
+9. A program's MXCSR, AC, TF and DF were carried into the kernel.
+10. The whole kernel was mapped in user page tables; now only `.entry`.
+11. `make_executable` dropped NX on 512 pages.
+12. The kernel image was writable and executable, with CR0.WP off.
+13. SYSRET is replaced by IRETQ.
+14. Single-stepping in a program flooded the log.
+15. The spurious interrupt handler tested the wrong register.
+16. The x2APIC ICR was written in two halves.
+17. The IOAPIC level flag used bit 14 instead of 15.
+18. A pid could be reused while its old process still ran; now tickets.
+19. A wake-up could be lost while waiting.
+20. Edit and pager jobs were queued before the process was put back.
+21. Programs could exhaust the kernel heap with write buffers.
+22. ASLR came only from the time stamp counter; RDRAND is mixed in.
+23. IOAPIC entries were written in the wrong order.
+24. ATA drive numbers could collide with those of other controllers.
+25. The GOP mode was not checked against the framebuffer size.
+26. Damaged font data trapped; the header is validated.
+27. The installer took any unreadable `Boot####` for a free one and an unreadable `BootOrder` for an empty
+    one, so it could overwrite other systems' boot entries. Not tested against real firmware variables.
 
-| Boundary | Who controls the data |
-|---|---|
-| Disk contents: partition tables, FAT, exFAT, NTFS | Anyone who can hand over a USB stick |
-| USB, HID and ACPI descriptors | The device or the firmware |
-| Program files and system calls | Whoever wrote the program |
-| Model files (GGUF) | Whoever made the model |
-
-## Findings
-
-### 1. exFAT files expose deleted data (medium, fixed)
-
-`src/kernel/fs/exfat/file.rs` read `data_len` bytes and ignored the valid data length. Bytes between the two were
-never written by the file's owner; the clusters still hold whatever used them before. A program allowed to read such a
-file saw contents of deleted files. The port returns zeros there (`blood/os/fs/exfat/file.blood`, test "bytes never
-written read as zeros").
-
-## Checked, no defect found
-
-- FAT, exFAT, NTFS and partition parsers: 20,000 rounds of corrupted images per parser in an optimised build, with
-  exFAT entry checksums repaired so the damage reaches the code behind them. No trap and no hang; each parser mounts
-  more than a quarter of the damaged images, and removing a bounds check in the NTFS or partition parser makes the test
-  fail. The FAT and exFAT runs have not been checked with a removed check. `make test` runs 300 rounds.
-
-## Differences that matter
-
-- Integer overflow traps in Blood where a Rust release build wraps. That turns silent corruption into a halt, so every
-  sum on untrusted data has to be checked; the corruption tests exist to find the ones that are not.
+Open: programs can take all free frames; children inherit all rights by default; running out of heap traps.
+Not yet fuzzed: USB descriptors, HID reports, ACPI/AML, system calls.

@@ -1,0 +1,310 @@
+/// Shows files, logs and long output one screen at a time.
+namespace os.terminal.pager
+
+priv const FILE_CHUNK: u64 = 4096
+
+priv const TAB_SPACES: u8 = 4
+
+pub enum PagerState {
+    Running
+    Eof
+    Binary
+    Error(os.fs.error.FsError)
+}
+
+pub struct PageLine {
+    pub text: str
+    pub color: common.palette.Rgb
+    pub continuation: bool
+}
+
+pub enum FeedResult {
+    Pending
+    Char(u32)
+    Invalid
+}
+
+pub struct Utf8Stream {
+    pub acc: [u8; 4]
+    pub acc_len: u64
+    pub need: u64
+}
+
+pub fn Utf8Stream.new() -> Utf8Stream {
+    Utf8Stream { acc: [0; 4], acc_len: 0, need: 0 }
+}
+
+pub fn Utf8Stream.feed_byte(mut this: Utf8Stream, byte: u8) -> FeedResult {
+    if this.acc_len == 0 {
+        if byte < 0x80 {
+            return FeedResult.Char(byte.to_u32())
+        }
+        this.need = if byte & 0xE0 == 0xC0 {
+            2
+        } else if byte & 0xF0 == 0xE0 {
+            3
+        } else if byte & 0xF8 == 0xF0 {
+            4
+        } else {
+            return FeedResult.Invalid
+        }
+        this.acc[0] = byte
+        this.acc_len = 1
+        return FeedResult.Pending
+    }
+    if byte & 0xC0 != 0x80 {
+        return FeedResult.Invalid
+    }
+    this.acc[this.acc_len] = byte
+    this.acc_len += 1
+    if this.acc_len < this.need {
+        return FeedResult.Pending
+    }
+    let sequence: [u8; 4] = [this.acc[0], this.acc[1], this.acc[2], this.acc[3]]
+    let decoded: Option<u32> = if rs.from_utf8(sequence[..this.need]) is .Ok(text) { rs.first(rs.str_chars(text)) } else { .None }
+    this.acc_len = 0
+    match decoded {
+        .Some(ch) => FeedResult.Char(ch)
+        .None => FeedResult.Invalid
+    }
+}
+
+
+pub struct FilePager {
+    pub handle: os.fs.vfs.OpenFile
+    pub decoder: Utf8Stream
+    pub line: str
+    pub width_px: i32
+    pub pending_spaces: u8
+    pub line_continuation: bool
+    pub input: Vec<u8>
+    pub input_pos: u64
+    pub input_len: u64
+    pub eof: bool
+    pub binary: bool
+    pub error: Option<os.fs.error.FsError>
+    pub metrics: os.ui.Metrics
+    pub max_px: i32
+}
+
+pub fn FilePager.new(move handle: os.fs.vfs.OpenFile, metrics: os.ui.Metrics, max_px: i32) -> FilePager {
+    FilePager {
+        handle,
+        decoder: Utf8Stream.new(),
+        line: rs.empty_str(),
+        width_px: 0,
+        pending_spaces: 0,
+        line_continuation: false,
+        input: Vec.filled(FILE_CHUNK, 0u8),
+        input_pos: 0,
+        input_len: 0,
+        eof: false,
+        binary: false,
+        error: .None,
+        metrics,
+        max_px: std.num.max(max_px, 1),
+    }
+}
+
+pub fn FilePager.size(this: FilePager) -> u64 {
+    this.handle.size()
+}
+
+pub fn FilePager.fill(mut this: FilePager, vfs: os.fs.vfs.VfsManager) -> bool needs { hw.Hw } {
+    if this.input_pos < this.input_len {
+        return true
+    }
+    if this.eof {
+        return false
+    }
+    this.input_pos = 0
+    this.input_len = 0
+    match vfs.read_handle(mut this.handle, mut this.input) {
+        .Ok(0) => {
+            this.eof = true
+            false
+        }
+        .Ok(count) => {
+            this.input_len = count
+            true
+        }
+        .Err(err) => {
+            this.error = .Some(err)
+            this.eof = true
+            false
+        }
+    }
+}
+
+pub fn FilePager.flush_line(mut this: FilePager, mut page: Vec<PageLine>, continuation: bool) needs { hw.Hw } {
+    page.push(PageLine { text: std.mem.take(mut this.line), color: os.terminal.theme.text(), continuation })
+    this.width_px = 0
+}
+
+pub fn FilePager.push_char(mut this: FilePager, ch: u32, mut page: Vec<PageLine>) needs { hw.Hw } {
+    let advance = std.num.max(this.metrics.terminal_char_w(ch), 0)
+    if this.width_px + advance > this.max_px && !this.line.is_empty() {
+        let continuation = this.line_continuation
+        this.flush_line(mut page, continuation)
+        this.line_continuation = true
+    }
+    this.line.push_scalar(ch)
+    this.width_px += advance
+}
+
+pub fn FilePager.next_page(mut this: FilePager, vfs: os.fs.vfs.VfsManager, mut page: Vec<PageLine>, page_len: u64) -> PagerState needs { hw.Hw } {
+    while page.len() < page_len {
+        if this.pending_spaces > 0 {
+            this.pending_spaces -= 1
+            this.push_char(' ', mut page)
+            continue
+        }
+        if this.input_pos >= this.input_len && !this.fill(vfs) {
+            break
+        }
+        let byte = this.input[this.input_pos]
+        this.input_pos += 1
+        match this.decoder.feed_byte(byte) {
+            FeedResult.Pending => {}
+            FeedResult.Invalid => {
+                this.binary = true
+                break
+            }
+            FeedResult.Char('\n') => {
+                let continuation = this.line_continuation
+                this.flush_line(mut page, continuation)
+                this.line_continuation = false
+                if page.len() >= page_len {
+                    break
+                }
+            }
+            FeedResult.Char('\r') => {}
+            FeedResult.Char('\t') => { this.pending_spaces = TAB_SPACES }
+            FeedResult.Char(ch) if rs.char_is_control(ch) => {
+                this.binary = true
+                break
+            }
+            FeedResult.Char(ch) => this.push_char(ch, mut page)
+        }
+    }
+    if this.error is .Some(err) {
+        return PagerState.Error(err)
+    }
+    if this.binary {
+        return PagerState.Binary
+    }
+    if this.eof && this.pending_spaces == 0 && this.input_pos >= this.input_len {
+        if !this.line.is_empty() {
+            if page.len() >= page_len {
+                return PagerState.Running
+            }
+            let continuation = this.line_continuation
+            this.flush_line(mut page, continuation)
+            this.line_continuation = false
+        }
+        if page.len() < page_len {
+            return PagerState.Eof
+        }
+    }
+    PagerState.Running
+}
+
+
+@derive(Copy, Eq)
+pub enum TextKind {
+    Log
+    Output
+}
+
+pub struct TextPager {
+    pub lines: Vec<PageLine>
+    pub next: u64
+    pub kind: TextKind
+}
+
+pub fn TextPager.new(
+    move lines: Vec<(str, common.palette.Rgb)>,
+    metrics: os.ui.Metrics,
+    max_px: i32,
+    kind: TextKind,
+) -> TextPager needs { hw.Hw } {
+    let wrapped: Vec<PageLine> = Vec.new()
+    for (line, color) in lines {
+        let v1 = os.utils.text.wrap_px(line, max_px, { ch => metrics.terminal_char_w(ch) })
+        for text in v1 {
+            wrapped.push(PageLine { text: text.clone(), color, continuation: false })
+        }
+    }
+    TextPager { lines: wrapped, next: 0, kind }
+}
+
+pub fn TextPager.next_page(mut this: TextPager, mut page: Vec<PageLine>, page_len: u64) -> PagerState {
+    while page.len() < page_len {
+        if this.next >= this.lines.len() {
+            return PagerState.Eof
+        }
+        page.push(this.lines[this.next].clone())
+        this.next += 1
+    }
+    PagerState.Running
+}
+
+pub fn TextPager.all_text(this: TextPager) -> str {
+    let text = os.terminal.clipboard.join_rows([(line.text.clone(), line.continuation) for line in this.lines])
+    if !this.lines.is_empty() {
+        text.push_scalar('\n')
+    }
+    text
+}
+
+
+/// One of the two; which one never changes.
+pub struct Pager {
+    pub file: Option<FilePager>
+    pub text: Option<TextPager>
+}
+
+pub fn Pager.file(move handle: os.fs.vfs.OpenFile, metrics: os.ui.Metrics, max_px: i32) -> Pager {
+    Pager { file: .Some(FilePager.new(move handle, metrics, max_px)), text: .None }
+}
+
+pub fn Pager.text(move lines: Vec<str>, metrics: os.ui.Metrics, max_px: i32) -> Pager needs { hw.Hw } {
+    let color = os.terminal.theme.text()
+    let rows = [(line.clone(), color) for line in lines]
+    Pager { file: .None, text: .Some(TextPager.new(move rows, metrics, max_px, TextKind.Log)) }
+}
+
+pub fn Pager.output(move lines: Vec<(str, common.palette.Rgb)>, metrics: os.ui.Metrics, max_px: i32) -> Pager needs { hw.Hw } {
+    Pager { file: .None, text: .Some(TextPager.new(move lines, metrics, max_px, TextKind.Output)) }
+}
+
+pub fn Pager.is_log(this: Pager) -> bool {
+    this.text is .Some(pager) && pager.kind == TextKind.Log
+}
+
+pub fn Pager.is_output(this: Pager) -> bool {
+    this.text is .Some(pager) && pager.kind == TextKind.Output
+}
+
+pub fn Pager.size(this: Pager) -> u64 {
+    rs.map_or(this.file, 0, { pager => pager.size() })
+}
+
+/// Everything the pager will ever show; a file is too large for that.
+pub fn Pager.all_text(this: Pager) -> Option<str> {
+    if this.text is .Some(pager) { .Some(pager.all_text()) } else { .None }
+}
+
+pub fn Pager.next_page(mut this: Pager, vfs: os.fs.vfs.VfsManager, mut page: Vec<PageLine>, page_len: u64) -> PagerState needs { hw.Hw } {
+    if this.file.take() is .Some(pager) {
+        let state = pager.next_page(vfs, mut page, page_len)
+        this.file = .Some(pager)
+        return state
+    }
+    let .Some(pager) = this.text.take() else {
+        return PagerState.Eof
+    }
+    let state = pager.next_page(mut page, page_len)
+    this.text = .Some(pager)
+    state
+}

@@ -1,0 +1,369 @@
+/// The user's session in the terminal: its output, its input line and how it ends.
+namespace os.terminal.session
+
+pub enum SessionEnd {
+    Exit(u64)
+    Fault
+}
+
+pub fn SessionEnd.failed(this: SessionEnd) -> bool {
+    match this {
+        .Exit(code) => code != 0
+        .Fault => true
+    }
+}
+
+priv const SESSION_INPUT_LIMIT: u64 = 255
+
+/// A second Escape within this time ends a chat instead of its answer.
+priv const SECOND_ESCAPE_MS: u64 = 2_000
+
+/// How long a chat may take to end before its session is closed.
+priv const FORCE_EXIT_MS: u64 = 4_000
+
+priv const PROGRESS_REDRAW_MS: u64 = 100
+
+priv const DROPS_LOGGED: u32 = 8
+
+pub const DROPS: hw.AtomicU32 = hw.AtomicU32 { slot: 3053 }
+
+priv fn note_session_drop(reason: str) needs { hw.Hw } {
+    if DROPS.fetch_add(1) < DROPS_LOGGED {
+        os.utils.bootlog.log("INPUT: session key dropped (${reason}) at ${os.utils.timer.uptime_ms()} ms\n")
+    }
+}
+
+pub fn os.terminal.KernelTerminal.session_active(this: os.terminal.KernelTerminal) -> bool {
+    this.session
+}
+
+/// Whether a chat has the console; a chat is a session that explains its input line.
+pub fn os.terminal.KernelTerminal.chat_session(this: os.terminal.KernelTerminal) -> bool {
+    this.session && !this.session_hint.is_empty()
+}
+
+pub fn os.terminal.KernelTerminal.session_busy(this: os.terminal.KernelTerminal) -> bool needs { hw.Hw } {
+    this.session && os.services.console.session_busy()
+}
+
+/// Escape in a chat: stops the answer, or ends the chat when there is none or it is the second one.
+pub fn os.terminal.KernelTerminal.request_chat_cancel(mut this: os.terminal.KernelTerminal) needs { hw.Hw } {
+    let now = os.utils.timer.uptime_ms()
+    let busy = os.services.console.session_busy()
+    let exit = !busy || rs.some_and(this.chat_esc_at, { at => now.saturating_sub(at) < SECOND_ESCAPE_MS })
+    os.services.console.request_session_cancel(exit)
+    this.chat_esc_at = .Some(now)
+    if exit {
+        this.force_exit_at = .Some(now.saturating_add(FORCE_EXIT_MS))
+    }
+    os.utils.bootlog.log("USER: chat escape busy ${rs.bool_u8(busy)} code ${if exit { 2u8 } else { 1u8 }}\n")
+    os.services.input.reset()
+    this.dirty.input = true
+}
+
+pub fn os.terminal.KernelTerminal.request_copy_cancel(mut this: os.terminal.KernelTerminal) needs { hw.Hw } {
+    os.services.console.request_session_cancel(false)
+    os.services.input.reset()
+    this.dirty.input = true
+}
+
+pub fn os.terminal.KernelTerminal.cancel_input(mut this: os.terminal.KernelTerminal) needs { hw.Hw } {
+    if !this.input.is_empty() {
+        this.input.clear()
+        this.cursor = 0
+        this.session_input_changed()
+    }
+}
+
+/// Whether a chat was told to end and did not.
+pub fn os.terminal.KernelTerminal.watchdog_expired(mut this: os.terminal.KernelTerminal) -> bool needs { hw.Hw } {
+    if !os.services.console.session_busy() {
+        this.chat_esc_at = .None
+        this.force_exit_at = .None
+        return false
+    }
+    this.session && rs.some_and(this.force_exit_at, { at => os.utils.timer.uptime_ms() >= at })
+}
+
+/// Whether the session's first program has handed over to the next one.
+pub fn os.terminal.KernelTerminal.session_executed(this: os.terminal.KernelTerminal) -> bool {
+    this.session_exec
+}
+
+/// Stops the session's programs and forgets all it showed outside the history.
+pub fn os.terminal.KernelTerminal.end_session(mut this: os.terminal.KernelTerminal) needs { hw.Hw } {
+    if this.session {
+        os.user.sched.stop()
+    }
+    this.session = false
+    this.edit_session = .None
+    if this.pager_session.take().is_some() {
+        this.pager = .None
+        this.pager_history_start = .None
+        this.auto_pager = false
+    }
+    os.services.console.clear_progress()
+    os.services.console.clear_session_text()
+    this.session_prompt.clear()
+    this.session_hint.clear()
+    this.session_live = false
+    this.busy_visible = false
+    this.history_scroll = 0
+    this.input.clear()
+    this.cursor = 0
+    this.chat_esc_at = .None
+    this.force_exit_at = .None
+    this.hold_seen = false
+}
+
+priv fn os.terminal.KernelTerminal.clear_tail(mut this: os.terminal.KernelTerminal) {
+    this.session_tail.clear()
+    this.session_tail_style = common.style.Style.Text
+}
+
+pub fn os.terminal.KernelTerminal.start_user_session(mut this: os.terminal.KernelTerminal, bytes: [u8], prompt: str) -> Result<(), str> needs { hw.Hw } {
+    this.end_session()
+    this.clear_tail()
+    os.services.console.set_input_hold(true)
+    os.user.start_session(bytes)?
+    this.session = true
+    this.session_exec = false
+    this.session_prompt = prompt.clone()
+    this.dirty.full = true
+    .Ok(())
+}
+
+/// Closes a session that runs; false when there is none.
+pub fn os.terminal.KernelTerminal.close_session(mut this: os.terminal.KernelTerminal) -> bool needs { hw.Hw } {
+    if !this.session {
+        return false
+    }
+    this.end_session()
+    this.clear_tail()
+    this.session_exec = false
+    os.services.console.set_input_hold(false)
+    this.push_line(os.utils.i18n.tr(common.i18n.Msg.SessionStopped), os.terminal.theme.overlay())
+    this.dirty.full = true
+    true
+}
+
+/// Hands the input line to the session after the user changed it.
+priv fn os.terminal.KernelTerminal.session_input_changed(mut this: os.terminal.KernelTerminal) needs { hw.Hw } {
+    os.services.input.replace_line(this.input)
+    this.session_pos = .None
+    this.session_draft.clear()
+    this.dirty.input = true
+}
+
+pub fn os.terminal.KernelTerminal.handle_session_key(mut this: os.terminal.KernelTerminal, key: os.drivers.keys.Key) needs { hw.Hw } {
+    if os.services.console.session_busy() {
+        note_session_drop("busy")
+        return
+    }
+    if key == .PageUp || key == .PageDown {
+        this.scroll_page(key == .PageUp)
+        return
+    }
+    if !this.chat_session() && os.services.console.input_hold() {
+        note_session_drop("hold")
+        return
+    }
+    if this.move_cursor(key) {
+        return
+    }
+    let changed = match key {
+        .Char(c) => !rs.char_is_control(c) && os.terminal.line_edit.insert(mut this.input, mut this.cursor, c, SESSION_INPUT_LIMIT)
+        .Backspace => os.terminal.line_edit.backspace(mut this.input, mut this.cursor)
+        .Delete => os.terminal.line_edit.delete(mut this.input, mut this.cursor)
+        .Paste => this.paste_input(SESSION_INPUT_LIMIT)
+        .Up => {
+            this.session_previous()
+            false
+        }
+        .Down => {
+            this.session_next()
+            false
+        }
+        .Copy => {
+            this.copy_or_last()
+            false
+        }
+        .Enter => {
+            this.send_line()
+            false
+        }
+        _ => false
+    }
+    if changed {
+        this.session_input_changed()
+    }
+}
+
+priv fn os.terminal.KernelTerminal.push_output(mut this: os.terminal.KernelTerminal, lines: [os.services.console.Line]) needs { hw.Hw } {
+    for line in lines {
+        this.push_line(line.text, os.terminal.theme.style_color(line.style))
+    }
+}
+
+/// Gives the input line to the program that waits for it, and keeps it in the history.
+priv fn os.terminal.KernelTerminal.send_line(mut this: os.terminal.KernelTerminal) needs { hw.Hw } {
+    this.push_output(os.services.console.drain_lines())
+    let tail = os.services.console.take_tail()
+    if !this.input.is_empty() {
+        if this.session_hint.is_empty() {
+            this.push_line("${this.session_prompt}${tail.text}${this.input}", os.terminal.theme.teal())
+            this.push_line("", os.terminal.theme.text())
+        }
+        os.terminal.history.remember(mut this.session_history, this.input.clone())
+    }
+    this.session_input_changed()
+    os.services.input.push_key(.Enter)
+    this.clear_tail()
+    this.history_scroll = 0
+    this.input.clear()
+    this.cursor = 0
+}
+
+priv fn os.terminal.KernelTerminal.set_session_input(mut this: os.terminal.KernelTerminal, move text: str) needs { hw.Hw } {
+    this.input = text
+    this.cursor = this.input.len()
+    os.services.input.replace_line(this.input)
+    this.dirty.input = true
+}
+
+priv fn os.terminal.KernelTerminal.session_previous(mut this: os.terminal.KernelTerminal) needs { hw.Hw } {
+    if this.session_history.is_empty() {
+        return
+    }
+    if this.session_pos.is_none() {
+        this.session_draft = this.input.clone()
+    }
+    let next = (this.session_pos ?? this.session_history.len()).saturating_sub(1)
+    this.session_pos = .Some(next)
+    this.set_session_input(this.session_history[next].clone())
+}
+
+priv fn os.terminal.KernelTerminal.session_next(mut this: os.terminal.KernelTerminal) needs { hw.Hw } {
+    let .Some(position) = this.session_pos else {
+        return
+    }
+    if position + 1 < this.session_history.len() {
+        this.session_pos = .Some(position + 1)
+        this.set_session_input(this.session_history[position + 1].clone())
+    } else {
+        this.session_pos = .None
+        this.set_session_input(std.mem.take(mut this.session_draft))
+    }
+}
+
+/// Takes what the session did since the last call. Returns how it ended, once it has.
+pub fn os.terminal.KernelTerminal.tick_session(mut this: os.terminal.KernelTerminal) -> Option<SessionEnd> needs { hw.Hw } {
+    if !this.session {
+        return .None
+    }
+    let step = os.user.sched.step()
+    let hold = os.services.console.input_hold()
+    if this.hold_seen && !hold {
+        this.history_scroll = 0
+        this.dirty.full = true
+    }
+    this.hold_seen = hold
+    if step.exec {
+        this.session_exec = true
+        this.clear_tail()
+    }
+    let prompt = os.services.console.session_prompt() ?? ""
+    let hint = os.services.console.session_hint() ?? ""
+    if prompt != this.session_prompt || hint != this.session_hint {
+        this.session_prompt = prompt
+        this.session_hint = hint
+        this.dirty.input = true
+    }
+    if os.services.console.take_clear() {
+        this.clear_screen()
+    }
+    this.push_output(step.lines)
+    this.push_output(os.services.console.drain_lines())
+    let tail = os.services.console.tail_line()
+    if os.services.console.input_hold() {
+        if !this.input.is_empty() {
+            this.input.clear()
+            this.cursor = 0
+            this.dirty.input = true
+        }
+        if !tail.text.trim().is_empty() {
+            os.services.console.set_input_hold(false)
+        }
+    }
+    this.show_tail(tail)
+    this.show_progress()
+    if !step.finished {
+        return .None
+    }
+    let last = std.mem.take(mut this.session_tail)
+    let style = this.session_tail_style
+    this.end_session()
+    this.clear_tail()
+    this.dirty.input = true
+    if !last.is_empty() && style != common.style.Style.Command {
+        this.push_line(last, os.terminal.theme.style_color(style))
+    }
+    if step.fault is .Some(fault) {
+        let (name, rip) = (os.user.fault.name(fault.kind), rs.hex(fault.rip, 0))
+        let (addr, error) = (rs.hex(fault.address, 0), rs.hex(fault.error, 0))
+        os.utils.bootlog.log("USER: fault kind=${name} error=0x${error} rip=0x${rip} addr=0x${addr}\n")
+        this.push_line("${os.utils.i18n.tr(common.i18n.Msg.UserFault)}: ${name} @ 0x${rip} addr 0x${addr} err 0x${error}", os.terminal.theme.red())
+        return .Some(SessionEnd.Fault)
+    }
+    let code = step.exit ?? 0
+    if code != 0 {
+        this.push_line("${os.utils.i18n.tr(common.i18n.Msg.UserExitPrefix)}: 0x${rs.hex(code, 0)}", os.terminal.theme.overlay())
+    }
+    .Some(SessionEnd.Exit(code))
+}
+
+/// Shows the line that the session has not ended yet: in the history when the session has a prompt of its
+/// own, in front of the input otherwise.
+priv fn os.terminal.KernelTerminal.show_tail(mut this: os.terminal.KernelTerminal, tail: os.services.console.Line) needs { hw.Hw } {
+    let custom = this.custom_session()
+    if !custom && this.session_live {
+        this.session_live = false
+        this.dirty.full = true
+    }
+    if this.editor.is_some() {
+        return
+    }
+    if tail.text.is_empty() {
+        this.clear_tail()
+        if this.session_live {
+            this.session_live = false
+            this.dirty.full = true
+        }
+        return
+    }
+    if custom && !this.session_live {
+        this.session_live = true
+        this.mark_row(this.history_start())
+    }
+    if this.session_tail != tail.text || this.session_tail_style != tail.style {
+        this.session_tail = tail.text.clone()
+        this.session_tail_style = tail.style
+        this.dirty.input = this.dirty.input || !custom
+        this.mark_row(this.history.len())
+    }
+}
+
+priv fn os.terminal.KernelTerminal.show_progress(mut this: os.terminal.KernelTerminal) needs { hw.Hw } {
+    let busy = os.services.console.session_busy()
+    let active = os.services.console.progress_active()
+    let now = os.utils.timer.uptime_ms()
+    if busy != this.busy_visible {
+        this.busy_visible = busy
+        this.dirty.input = true
+    }
+    if active != this.progress_visible || active && now.saturating_sub(this.progress_tick) >= PROGRESS_REDRAW_MS {
+        this.progress_visible = active
+        this.progress_tick = now
+        this.dirty.input = true
+    }
+}

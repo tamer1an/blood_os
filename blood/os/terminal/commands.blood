@@ -1,0 +1,569 @@
+/// What the recovery console's commands do.
+namespace os.terminal.commands
+
+/// What the terminal should do with a command's result.
+pub enum CommandOutput {
+    Single(str, common.palette.Rgb)
+    Multiple(Vec<(str, common.palette.Rgb)>)
+    Clear
+    StartFilePager { path: str, handle: os.fs.vfs.OpenFile }
+    StartLogPager { lines: Vec<str> }
+    StartEditor { path: str, content: Vec<u8> }
+    StartUser
+}
+
+priv fn single(text: str, color: common.palette.Rgb) -> CommandOutput {
+    CommandOutput.Single(text.clone(), color)
+}
+
+priv fn error(text: str) -> CommandOutput needs { hw.Hw } {
+    CommandOutput.Single(text.clone(), os.terminal.theme.red())
+}
+
+priv const PATH_LIMIT: u64 = 48
+
+pub fn clamp_path(path: str, max: u64) -> str {
+    let chars: Vec<u32> = rs.str_chars(path)
+    if chars.len() <= max {
+        return path.clone()
+    }
+    let keep = max.saturating_sub(3) / 2
+    "${rs.collect_str(chars[..keep])}...${rs.collect_str(chars[chars.len() - keep..])}"
+}
+
+priv fn styled(move lines: Vec<(str, common.style.Style)>) -> CommandOutput needs { hw.Hw } {
+    CommandOutput.Multiple([(line.0.clone(), os.terminal.theme.style_color(line.1)) for line in lines])
+}
+
+priv fn list_command(vfs: os.fs.vfs.VfsManager, target: Option<str>) -> CommandOutput needs { hw.Hw } {
+    let listing: Result<(str, Vec<os.fs.entry.FsEntry>), os.fs.error.FsError> = match target {
+        .Some(path) => vfs.list_dir_at(path)
+        .None => vfs.list_dir_at(".")
+    }
+    let (path, entries) = match listing {
+        .Ok(listing) => listing
+        .Err(err) => return error(os.fs.error.err_text(err))
+    }
+    let title = os.utils.i18n.tr(common.i18n.Msg.DirTitlePrefix)
+    title.push(clamp_path(path, PATH_LIMIT))
+    let output: Vec<(str, common.palette.Rgb)> = rs.vec_of([(title, os.terminal.theme.mauve())])
+    if entries.is_empty() {
+        output.push((os.utils.i18n.tr(common.i18n.Msg.EmptyDir), os.terminal.theme.overlay()))
+        return CommandOutput.Multiple(output)
+    }
+    let items: Vec<common.listing.Item> = [common.listing.Item { name: (x1).name.clone(), is_dir: (x1).is_dir, size: (x1).size } for x1 in entries]
+    let v1 = os.terminal.listing.layout(items, os.services.console.columns())
+    for (text, kind) in v1 {
+        output.push((text.clone(), if kind == common.listing.RowKind.Dir { os.terminal.theme.teal() } else { os.terminal.theme.text() }))
+    }
+    CommandOutput.Multiple(output)
+}
+
+priv fn cat_command(vfs: os.fs.vfs.VfsManager, target: str) -> CommandOutput needs { hw.Hw } {
+    match vfs.open_handle(target) {
+        .Ok(handle) => CommandOutput.StartFilePager { path: clamp_path(target, PATH_LIMIT), handle }
+        .Err(err) => error(os.fs.error.err_text(err))
+    }
+}
+
+priv fn split_write_args(rest: str) -> Option<(str, str)> {
+    let rest = rest.trim_start()
+    let quoted = rs.str_strip_prefix(rest, "\"")
+    let split: Option<(str, str)> = if quoted is .Some(after) {
+        rs.str_split_once(after, "\"")
+    } else {
+        let at = rs.str_find_by(rest, rs.char_is_whitespace)?
+        .Some((rest[..at].clone(), rest[at..].clone()))
+    }
+    let (name, tail) = split?
+    let body = tail.trim().clone()
+    if name.is_empty() {
+        return .None
+    }
+    if body.len() >= 2 && body.starts_with("\"") && body.ends_with("\"") {
+        body = body[1..body.len() - 1].clone()
+    }
+    .Some((name, body))
+}
+
+priv fn write_command(vfs: os.fs.vfs.VfsManager, rest: str) -> CommandOutput needs { hw.Hw } {
+    if rest.is_empty() {
+        return error(os.utils.i18n.tr(common.i18n.Msg.UsageWrite))
+    }
+    let (target, body) = match split_write_args(rest) {
+        .Some(parts) => parts
+        .None => (quoted_arg([rest.clone()]), rs.empty_str())
+    }
+    if body.is_empty() {
+        return open_editor(vfs, move target)
+    }
+    let data = body
+    data.push_scalar('\n')
+    match vfs.write_file(target, data) {
+        .Ok(()) => {
+            let msg = os.utils.i18n.tr(common.i18n.Msg.WriteOkPrefix)
+            msg.push(clamp_path(target, PATH_LIMIT))
+            CommandOutput.Single(msg, os.terminal.theme.green())
+        }
+        .Err(err) => error(os.fs.error.err_text(err))
+    }
+}
+
+priv fn bench(vfs: os.fs.vfs.VfsManager, arg: Option<str>) -> CommandOutput needs { hw.Hw } {
+    let .Some(drive) = vfs.current_drive() else {
+        return error(os.utils.i18n.tr(common.i18n.Msg.NoDrivesDetected))
+    }
+    if !drive.is_online() {
+        return error(os.utils.i18n.tr(common.i18n.Msg.ErrDriveOffline))
+    }
+    let mib: u32 = match arg {
+        .Some(raw) => match rs.parse_u32(raw.trim()) {
+            .Ok(value) if value > 0 => std.num.min(value, BENCH_MIB_MAX)
+            _ => return error(os.utils.i18n.tr(common.i18n.Msg.BadBenchSize))
+        }
+        .None => BENCH_MIB_DEFAULT
+    }
+    let sectors = std.num.min((mib.to_u64() * (1024u64 * 1024 / os.drivers.block.SECTOR_SIZE)), drive.sectors().to_u64()).to_u32()
+    if sectors == 0 {
+        return error(os.utils.i18n.tr(common.i18n.Msg.NoDrivesDetected))
+    }
+    let buf_: Vec<u8> = Vec.filled(BENCH_CHUNK.to_u64() * os.drivers.block.SECTOR_SIZE, 0u8)
+    let hz = os.utils.timer.tsc_hz()
+    let start_tsc = os.utils.timer.read_tsc()
+    let started_ms = os.utils.timer.uptime_ms()
+    let done: u32 = 0u32
+    while done < sectors {
+        let run = std.num.min((sectors - done), BENCH_CHUNK)
+        if drive.read_sectors(done, run, mut buf_).is_err() {
+            return error(os.utils.i18n.tr(common.i18n.Msg.ErrRead))
+        }
+        done += run
+    }
+    let elapsed_us = std.num.max((match hz {
+        .Some(hz) => os.utils.timer.read_tsc().wrapping_sub(start_tsc) * 1_000_000 / hz
+        .None => os.utils.timer.uptime_ms().saturating_sub(started_ms) * 1000
+    }), 1)
+    let bytes = sectors.to_u64() * os.drivers.block.SECTOR_SIZE
+    let tenths = bytes * 10 * 1_000_000 / (elapsed_us * 1024 * 1024)
+    let text = os.utils.i18n.tr(common.i18n.Msg.BenchPrefix)
+    text.push("${bytes / (1024u64 * 1024)} MiB")
+    text.push(os.utils.i18n.tr(common.i18n.Msg.BenchIn))
+    text.push("${elapsed_us / 1000}.${elapsed_us % 1000 / 100}")
+    text.push(os.utils.i18n.tr(common.i18n.Msg.BenchMillis))
+    text.push("${tenths / 10}.${tenths % 10}")
+    text.push(os.utils.i18n.tr(common.i18n.Msg.BenchSpeed))
+    CommandOutput.Single(text, os.terminal.theme.green())
+}
+
+priv fn quoted_arg(args: [str]) -> str {
+    let joined = rs.join(args, " ")
+    let trimmed = joined.trim()
+    if trimmed.starts_with("\"") && trimmed.ends_with("\"") && trimmed.len() >= 2 {
+        return trimmed[1..trimmed.len() - 1].clone()
+    }
+    trimmed.clone()
+}
+
+/// `gguf scan <file>` and `gguf <file> scan` both ask for a full scan.
+pub fn gguf_args(parts: [str]) -> Option<(str, bool)> {
+    let first = parts.len() > 2 && parts[1] == "scan"
+    let last = parts.len() > 2 && rs.str_eq_ignore_ascii_case(parts[parts.len() - 1], "scan")
+    let target = if first {
+        quoted_arg(parts[2..])
+    } else if last {
+        quoted_arg(parts[1..parts.len() - 1])
+    } else {
+        quoted_arg(rs.sub_list(parts, 1))
+    }
+    if target.trim().is_empty() || target == "scan" { .None } else { .Some((target, first || last)) }
+}
+
+priv fn gguf_command(vfs: os.fs.vfs.VfsManager, parts: [str], progress: (u64, u64) -> ()) -> CommandOutput needs { hw.Hw } {
+    let .Some((target, full_scan)) = gguf_args(parts) else {
+        return error(os.utils.i18n.tr(common.i18n.Msg.UsageGguf))
+    }
+    let lines: Result<Vec<str>, os.lm_.error.LmError> = if full_scan {
+        os.lm_.scan.scan_with_progress(vfs, target, progress).map({ move scan => os.lm_.report.scan_lines(scan) })
+    } else {
+        os.lm_.summary.describe(vfs, target).map({ move summary => os.lm_.report.summary_lines(summary) })
+    }
+    match lines {
+        .Ok(lines) => {
+            let output = Vec.with_capacity(lines.len() + 1)
+            output.push(("${os.utils.i18n.tr(common.i18n.Msg.GgufTitle)} ${target}", os.terminal.theme.mauve()))
+            rs.extend(mut output, [(line.clone(), os.terminal.theme.subtext()) for line in lines])
+            CommandOutput.Multiple(output)
+        }
+        .Err(os.lm_.error.LmError.Fs(err)) => error(os.fs.error.err_text(err))
+        .Err(os.lm_.error.LmError.Gguf(err)) => {
+            CommandOutput.Single("${os.utils.i18n.tr(common.i18n.Msg.GgufInvalid)} ${err}", os.terminal.theme.red())
+        }
+        .Err(os.lm_.error.LmError.Source) => error(os.utils.i18n.tr(common.i18n.Msg.ErrRead))
+    }
+}
+
+/// What the editor should start with; a file that does not exist yet is empty.
+priv fn read_editor_content(vfs: os.fs.vfs.VfsManager, path: str) -> Result<Vec<u8>, CommandOutput> needs { hw.Hw } {
+    let read = vfs.read_file_in(vfs.current_context(), path, os.terminal.editor.EDITOR_MAX_BYTES)
+    match read {
+        .Ok(found) => .Ok(found.1.clone())
+        .Err(.NotFound) => .Ok(Vec.new())
+        .Err(.BufferTooSmall) => .Err(error(os.utils.i18n.tr(common.i18n.Msg.EditorTooLarge)))
+        .Err(err) => .Err(error(os.fs.error.err_text(err)))
+    }
+}
+
+priv fn open_editor(vfs: os.fs.vfs.VfsManager, move path: str) -> CommandOutput needs { hw.Hw } {
+    match read_editor_content(vfs, path) {
+        .Ok(content) => CommandOutput.StartEditor { path, content }
+        .Err(output) => output
+    }
+}
+
+priv const BENCH_MIB_DEFAULT: u32 = 4
+
+priv const BENCH_MIB_MAX: u32 = 256
+
+priv const BENCH_CHUNK: u32 = 256
+
+pub fn execute_command(
+    input: str,
+    host: os.terminal.Host,
+    progress: (u64, u64) -> (),
+) -> CommandOutput needs { hw.Hw } {
+    let vfs = host.vfs
+    let text = input.trim()
+    if text.is_empty() {
+        return CommandOutput.Multiple(Vec.new())
+    }
+    let parts: Vec<str> = rs.str_split_whitespace(text)
+    let .Some(parsed) = common.command.Command.parse(parts[0]) else {
+        return error(os.utils.i18n.tr(common.i18n.Msg.UnknownCommand))
+    }
+    if !common.command.allowed(parsed, common.command.Target.Kernel) {
+        return error(os.utils.i18n.tr(common.i18n.Msg.UnknownCommand))
+    }
+    match parsed {
+        common.command.Command.Help => {
+            let list: Vec<(str, common.palette.Rgb)> = rs.vec_of([(os.utils.i18n.tr(common.i18n.Msg.HelpSystemTitle), os.terminal.theme.lavender())])
+            let width = common.command.usage_width(common.command.Target.Kernel) + common.command.HELP_GAP
+            for group in common.command.HELP_GROUPS {
+                let started: bool = false
+                let v2 = common.command.help_entries(common.command.Target.Kernel)
+                for entry in v2 {
+                    if common.command.group_of(entry.command) != group {
+                        continue
+                    }
+                    if !started {
+                        started = true
+                        list.push((os.utils.i18n.tr(group.title()), os.terminal.theme.green()))
+                        let rule = "  "
+                        for _ in 0..width {
+                            rule.push_scalar('-')
+                        }
+                        list.push((rule, os.terminal.theme.subtext()))
+                    }
+                    let line = "  "
+                    line.push(entry.usage)
+                    let v3 = rs.str_chars(entry.usage)
+                    for _ in v3.len()..width {
+                        line.push_scalar(' ')
+                    }
+                    line.push("- ")
+                    line.push(os.utils.i18n.tr(entry.description))
+                    list.push((line, os.terminal.theme.subtext()))
+                }
+            }
+            CommandOutput.Multiple(list)
+        }
+        common.command.Command.Start => {
+            if parts.len() != 1 {
+                return error(os.utils.i18n.tr(common.i18n.Msg.UsageStart))
+            }
+            CommandOutput.StartUser
+        }
+        common.command.Command.Edit => {
+            let target = quoted_arg(parts[1..])
+            if target.trim().is_empty() {
+                return error(os.utils.i18n.tr(common.i18n.Msg.UsageEdit))
+            }
+            open_editor(vfs, move target)
+        }
+        common.command.Command.Keys => match rs.at(parts, 1).map({ move raw => rs.str_to_lowercase(raw) }) {
+            .None => {
+                let msg = os.utils.i18n.tr(common.i18n.Msg.KeysNowPrefix)
+                msg.push(os.drivers.keymap.layout().label())
+                CommandOutput.Single(msg, os.terminal.theme.teal())
+            }
+            .Some(name) => {
+                let layout: os.drivers.keymap.KeyboardLayout = match name {
+                    "eng" | "en" | "english" => os.drivers.keymap.KeyboardLayout.En
+                    "uk" | "ua" | "ukrainian" => os.drivers.keymap.KeyboardLayout.Uk
+                    _ => return error(os.utils.i18n.tr(common.i18n.Msg.BadKeys))
+                }
+                os.drivers.keymap.set_layout(layout)
+                let msg = os.utils.i18n.tr(common.i18n.Msg.KeysNowPrefix)
+                msg.push(layout.label())
+                CommandOutput.Single(msg, os.terminal.theme.green())
+            }
+        }
+        common.command.Command.Lang => match rs.at(parts, 1) {
+            .Some("en") => {
+                os.utils.i18n.set_lang(common.i18n.Lang.En)
+                single(os.utils.i18n.tr(common.i18n.Msg.LangNow), os.terminal.theme.green())
+            }
+            .Some("uk") => {
+                os.utils.i18n.set_lang(common.i18n.Lang.Uk)
+                single(os.utils.i18n.tr(common.i18n.Msg.LangNow), os.terminal.theme.green())
+            }
+            .Some(_) => error(os.utils.i18n.tr(common.i18n.Msg.BadLang))
+            .None => single(os.utils.i18n.tr(common.i18n.Msg.LangNow), os.terminal.theme.green())
+        }
+        common.command.Command.Theme => match rs.at(parts, 1) {
+            .None => CommandOutput.Single("${os.utils.i18n.tr(common.i18n.Msg.ThemeNowPrefix)}${os.terminal.theme.active_kind().name()}", os.terminal.theme.green())
+            .Some(name) => match common.theme.ThemeKind.parse(name) {
+                .Some(kind) => {
+                    let _ = os.terminal.theme.set_kind(kind)
+                    CommandOutput.Single("${os.utils.i18n.tr(common.i18n.Msg.ThemeNowPrefix)}${kind.name()}", os.terminal.theme.green())
+                }
+                .None => error(os.utils.i18n.tr(common.i18n.Msg.BadTheme))
+            }
+        }
+        common.command.Command.Drives => styled(os.sysinfo.drives(vfs))
+        common.command.Command.Drive => {
+            if parts.len() < 2 || parts.len() > 3 {
+                return error(os.utils.i18n.tr(common.i18n.Msg.UsageDrive))
+            }
+            let .Some(id) = common.command.parse_drive_id(parts[1]) else {
+                return error(os.utils.i18n.tr(common.i18n.Msg.BadDriveNumber))
+            }
+            let number: Option<u32> = match rs.at(parts, 2) {
+                .Some(raw) => match rs.parse_u32(raw) {
+                    .Ok(number) => .Some(number)
+                    .Err(_) => return error(os.utils.i18n.tr(common.i18n.Msg.BadPartitionNumber))
+                }
+                .None => .None
+            }
+            styled(os.sysinfo.drive(vfs, id, number))
+        }
+        common.command.Command.Info => {
+            let title = os.utils.i18n.tr(common.i18n.Msg.InfoTitlePrefix)
+            title.push(os.utils.buildinfo.VERSION)
+            let build = os.utils.i18n.tr(common.i18n.Msg.InfoBuildPrefix)
+            build.push(os.utils.buildinfo.stamp())
+            let heap = os.utils.i18n.tr(common.i18n.Msg.InfoHeapPrefix)
+            heap.push("${hw.Hw.heap_size() / (1024u64 * 1024)}")
+            heap.push(os.utils.i18n.tr(common.i18n.Msg.InfoHeapSuffix))
+            let list: Vec<(str, common.palette.Rgb)> = rs.vec_of([
+                (title, os.terminal.theme.green()),
+                (build, os.terminal.theme.subtext()),
+                (os.utils.i18n.tr(common.i18n.Msg.InfoArch), os.terminal.theme.subtext()),
+                (os.utils.i18n.tr(common.i18n.Msg.InfoStorage), os.terminal.theme.subtext()),
+                (heap, os.terminal.theme.subtext()),
+                (os.utils.i18n.tr(common.i18n.Msg.InfoInput), os.terminal.theme.subtext()),
+                (os.utils.i18n.tr(common.i18n.Msg.InfoLicense), os.terminal.theme.subtext()),
+            ])
+            CommandOutput.Multiple(list)
+        }
+        common.command.Command.About => {
+            let list: Vec<(str, common.palette.Rgb)> = rs.vec_of([
+                (os.utils.i18n.tr(common.i18n.Msg.AboutTagline), os.terminal.theme.green()),
+                (os.utils.i18n.tr(common.i18n.Msg.AboutCopyright), os.terminal.theme.subtext()),
+                (os.utils.i18n.tr(common.i18n.Msg.AboutLicense), os.terminal.theme.subtext()),
+                (os.utils.i18n.tr(common.i18n.Msg.AboutWarranty), os.terminal.theme.subtext()),
+                (os.utils.i18n.tr(common.i18n.Msg.AboutLicenseFile), os.terminal.theme.overlay()),
+            ])
+            let lang = os.utils.i18n.current_lang()
+            list.push((os.utils.i18n.tr(common.i18n.Msg.AboutThanksHeader), os.terminal.theme.teal()))
+            for credit in common.credits.THANKS {
+                let line = "  "
+                line.push(credit.name(lang))
+                line.push(" - ")
+                line.push(credit.role(lang))
+                list.push((line, os.terminal.theme.text()))
+            }
+            let source = os.utils.i18n.tr(common.i18n.Msg.AboutSourcePrefix)
+            source.push("https://github.com/AndriiDiakun/mind_os")
+            list.push((source, os.terminal.theme.teal()))
+            let build = os.utils.i18n.tr(common.i18n.Msg.AboutBuildPrefix)
+            build.push(os.utils.buildinfo.stamp())
+            list.push((build, os.terminal.theme.subtext()))
+            CommandOutput.Multiple(list)
+        }
+        common.command.Command.Cpu => {
+            let (line, style) = os.sysinfo.cpu_line(host.cpu.brand_str())
+            CommandOutput.Single(line, os.terminal.theme.style_color(style))
+        }
+        common.command.Command.Mem => {
+            let (usable, total) = os.sysinfo.memory_bytes()
+            styled(os.sysinfo.memory(usable, total))
+        }
+        common.command.Command.Ram => {
+            let visible: bool = match rs.at(parts, 1) {
+                .None | .Some("toggle") => os.services.console.toggle_ram_visible()
+                .Some("on") => {
+                    os.services.console.set_ram_visible(true)
+                    true
+                }
+                .Some("off") => {
+                    os.services.console.set_ram_visible(false)
+                    false
+                }
+                .Some(_) => return error(os.utils.i18n.tr(common.i18n.Msg.UsageRam))
+            }
+            CommandOutput.Single(os.utils.i18n.tr(if visible {
+                common.i18n.Msg.RamOn
+            } else {
+                common.i18n.Msg.RamOff
+            }).clone(), os.terminal.theme.green())
+        }
+        common.command.Command.Paging => {
+            let snapshot = os.memory.paging.snapshot()
+            let list: Vec<(str, common.palette.Rgb)> = rs.vec_of([(os.utils.i18n.tr(common.i18n.Msg.PagingTitle), os.terminal.theme.mauve())])
+            let v4 = os.memory.paging.report.lines(snapshot)
+            rs.extend(mut list, [(line.clone(), os.terminal.theme.subtext()) for line in v4])
+            CommandOutput.Multiple(list)
+        }
+        common.command.Command.Clear => CommandOutput.Clear
+        common.command.Command.Reboot => match rs.at(parts, 1).map({ move raw => rs.str_to_lowercase(raw) }) {
+            .None => {
+                let _ = os.utils.reboot.request()
+                single(os.utils.i18n.tr(common.i18n.Msg.RebootMsg), os.terminal.theme.red())
+            }
+            .Some(mode) if mode == "recovery" => {
+                let _ = os.utils.reboot.request_recovery()
+                single(os.utils.i18n.tr(common.i18n.Msg.RebootRecoveryMsg), os.terminal.theme.red())
+            }
+            .Some(_) => error(os.utils.i18n.tr(common.i18n.Msg.UsageReboot))
+        }
+        common.command.Command.Shutdown => {
+            if parts.len() > 1 {
+                return error(os.utils.i18n.tr(common.i18n.Msg.UsageShutdown))
+            }
+            let _ = os.utils.reboot.request_shutdown()
+            single(os.utils.i18n.tr(common.i18n.Msg.ShutdownMsg), os.terminal.theme.red())
+        }
+        common.command.Command.Int3 => {
+            hw.Hw.trap()
+            single(os.utils.i18n.tr(common.i18n.Msg.Int3Ok), os.terminal.theme.green())
+        }
+        common.command.Command.Log => {
+            let lines = os.utils.bootlog.report()
+            if lines.is_empty() {
+                single(os.utils.i18n.tr(common.i18n.Msg.LogEmpty), os.terminal.theme.overlay())
+            } else {
+                CommandOutput.StartLogPager { lines }
+            }
+        }
+        common.command.Command.Bench => bench(vfs, rs.at(parts, 1))
+        common.command.Command.Gguf => gguf_command(vfs, parts, progress)
+        common.command.Command.Usb => {
+            if rs.at(parts, 1) == .Some("bench") {
+                return bench(vfs, rs.at(parts, 2))
+            }
+            CommandOutput.StartLogPager { lines: os.drivers.usb.diagnostics.report(vfs) }
+        }
+        common.command.Command.Savelog => match os.diagnostics.save_log(vfs) {
+            .Ok(()) => single(os.utils.i18n.tr(common.i18n.Msg.BootLogSaved), os.terminal.theme.green())
+            .Err(_) => single(os.utils.i18n.tr(common.i18n.Msg.BootLogFailed), os.terminal.theme.red())
+        }
+        common.command.Command.Uptime => {
+            os.utils.serial.write_str("TRACE uptime ticks=${os.utils.timer.ticks()} rtc=${os.utils.cmos.seconds_of_day()}\n")
+            let units = common.format.UptimeUnits {
+                days: os.utils.i18n.tr(common.i18n.Msg.UptimeDays),
+                hours: os.utils.i18n.tr(common.i18n.Msg.UptimeHours),
+                minutes: os.utils.i18n.tr(common.i18n.Msg.UptimeMinutes),
+                seconds: os.utils.i18n.tr(common.i18n.Msg.UptimeSeconds),
+            }
+            let msg = os.utils.i18n.tr(common.i18n.Msg.UptimePrefix)
+            msg.push(common.format.format_uptime_into(os.utils.timer.uptime_ms() / 1000, units))
+            CommandOutput.Single(msg, os.terminal.theme.teal())
+        }
+        common.command.Command.Install => {
+            let check = rs.at(parts, 2) == .Some("check")
+            os.install.run(vfs, host.boot, rs.at(parts, 1), check)
+        }
+        common.command.Command.Uninstall => os.install.uninstall(vfs, host.boot, rs.at(parts, 1))
+        common.command.Command.Ls => {
+            let target: Option<str> = if parts.len() < 2 {
+                .None
+            } else {
+                .Some(quoted_arg(parts[1..]))
+            }
+            list_command(vfs, target)
+        }
+        common.command.Command.Cd => {
+            let target: str = if parts.len() < 2 {
+                "/"
+            } else {
+                quoted_arg(parts[1..])
+            }
+            match vfs.change_dir(target) {
+                .Ok(()) => CommandOutput.Single(clamp_path(vfs.current_path(), PATH_LIMIT), os.terminal.theme.teal())
+                .Err(err) => error(os.fs.error.err_text(err))
+            }
+        }
+        common.command.Command.Pwd => {
+            if vfs.drives().is_empty() {
+                return error(os.utils.i18n.tr(common.i18n.Msg.NoDrivesDetected))
+            }
+            let msg = os.utils.i18n.tr(common.i18n.Msg.CurrentPathPrefix)
+            msg.push(clamp_path(vfs.current_path(), PATH_LIMIT))
+            CommandOutput.Single(msg, os.terminal.theme.teal())
+        }
+        common.command.Command.Cat => {
+            if parts.len() < 2 {
+                return error(os.utils.i18n.tr(common.i18n.Msg.UsageCat))
+            }
+            cat_command(vfs, quoted_arg(parts[1..]))
+        }
+        common.command.Command.Write => write_command(vfs, text[parts[0].len()..].trim_start())
+        common.command.Command.Rm => {
+            if parts.len() < 2 {
+                return error(os.utils.i18n.tr(common.i18n.Msg.UsageRm))
+            }
+            let target = quoted_arg(parts[1..])
+            match vfs.delete_file(target) {
+                .Ok(()) => {
+                    let msg = os.utils.i18n.tr(common.i18n.Msg.RmOkPrefix)
+                    msg.push(clamp_path(target, PATH_LIMIT))
+                    CommandOutput.Single(msg, os.terminal.theme.green())
+                }
+                .Err(err) => error(os.fs.error.err_text(err))
+            }
+        }
+        common.command.Command.Mkdir => {
+            if parts.len() < 2 {
+                return error(os.utils.i18n.tr(common.i18n.Msg.UsageMkdir))
+            }
+            let target = quoted_arg(parts[1..])
+            match vfs.create_dir(target) {
+                .Ok(path) => {
+                    let msg = os.utils.i18n.tr(common.i18n.Msg.MkdirOkPrefix)
+                    msg.push(clamp_path(path, PATH_LIMIT))
+                    CommandOutput.Single(msg, os.terminal.theme.green())
+                }
+                .Err(err) => error(os.fs.error.err_text(err))
+            }
+        }
+        common.command.Command.Rmdir => {
+            if parts.len() < 2 {
+                return error(os.utils.i18n.tr(common.i18n.Msg.UsageRmdir))
+            }
+            let target = quoted_arg(parts[1..])
+            match vfs.delete_dir(target) {
+                .Ok(()) => {
+                    let msg = os.utils.i18n.tr(common.i18n.Msg.RmdirOkPrefix)
+                    msg.push(clamp_path(target, PATH_LIMIT))
+                    CommandOutput.Single(msg, os.terminal.theme.green())
+                }
+                .Err(err) => error(os.fs.error.err_text(err))
+            }
+        }
+        common.command.Command.Echo => {
+            CommandOutput.Single(text[parts[0].len()..].trim_start().clone(), os.terminal.theme.text())
+        }
+        _ => error(os.utils.i18n.tr(common.i18n.Msg.UnknownCommand))
+    }
+}
+

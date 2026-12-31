@@ -1,0 +1,135 @@
+/// The ring that turns while the kernel starts: a bright head with a fading tail and a glow.
+namespace os.boot_screen.ring
+
+priv const ARC_SPAN: i32 = 20_000
+
+priv const HEAD_AHEAD: i32 = 1_400
+
+priv const HEAD_CORE: i32 = 3
+
+priv const TAIL_DIM: u16 = 80
+
+priv const GLOW_MAX_ALPHA: u16 = 96
+
+priv const FIXED_SHIFT: i32 = 10
+
+pub fn paint(
+    display: os.drivers.display.KernelDisplay,
+    ui: os.ui.Metrics,
+    layout: os.boot_screen.layout.Layout,
+    frame_angle: u8,
+) needs { hw.Hw } {
+    let clear = layout.ring_clear
+    display.fill_rect(clear.x, clear.y, clear.w, clear.h, os.boot_screen.BG)
+    let cx = layout.ring_cx
+    let cy = layout.ring_cy
+    let radius = layout.ring_r
+    paint_track(display, cx, cy, radius)
+    let samples = std.num.clamp((radius * 16), 960, 3_072)
+    let extent = std.num.clamp((radius / 4), ui.scale(10), ui.scale(32))
+    let head = frame_angle.to_u16().wrapping_mul(256)
+    for index in 0..samples {
+        let angle = (index.to_u32() * 65_536 / samples.to_u32()).to_u16()
+        let cos = common.math.cos_q16(angle)
+        let sin = common.math.sin_q16(angle)
+        let behind = head.wrapping_sub(angle).to_i32()
+        if behind >= 0 {
+            let alpha = os.boot_gfx.arc_alpha(behind, ARC_SPAN)
+            if alpha == 0 {
+                continue
+            }
+            blend_at(display, cx, cy, cos, sin, radius, os.boot_screen.ACCENT, alpha)
+            blend_at(display, cx, cy, cos, sin, radius - 1, os.boot_screen.ACCENT, (alpha.to_u16() * TAIL_DIM / 255).to_u8())
+            blend_at(display, cx, cy, cos, sin, radius + 1, os.boot_screen.ACCENT, (alpha.to_u16() * TAIL_DIM / 255).to_u8())
+        }
+        let halo = head_halo(behind)
+        if halo == 0 {
+            continue
+        }
+        for distance in 1..=extent {
+            let level = os.boot_gfx.glow_alpha(distance, extent).to_u16() * halo.to_u16() / 255
+            let lit = (level * GLOW_MAX_ALPHA / 255).to_u8()
+            if lit < 6 {
+                continue
+            }
+            add_splat(display, cx, cy, cos, sin, radius + distance, os.boot_screen.ACCENT, lit)
+        }
+    }
+    paint_head(display, cx, cy, radius, head)
+}
+
+priv fn head_halo(behind: i32) -> u8 {
+    if behind >= 0 {
+        return os.boot_gfx.arc_alpha(behind, ARC_SPAN)
+    }
+    let ahead = -behind
+    if ahead >= HEAD_AHEAD {
+        return 0
+    }
+    let inverse = (HEAD_AHEAD - ahead).to_u32()
+    (inverse * inverse * 255 / (HEAD_AHEAD * HEAD_AHEAD).to_u32()).to_u8()
+}
+
+priv fn paint_head(display: os.drivers.display.KernelDisplay, cx: i32, cy: i32, radius: i32, head: u16) needs { hw.Hw } {
+    let cos = common.math.cos_q16(head)
+    let sin = common.math.sin_q16(head)
+    let x = cx + cos * radius / 1024
+    let y = cy + sin * radius / 1024
+    let r = HEAD_CORE + 1
+    display.fill_circle(x - r, y - r, r * 2, os.boot_screen.HEAD)
+}
+
+priv fn paint_track(display: os.drivers.display.KernelDisplay, cx: i32, cy: i32, radius: i32) needs { hw.Hw } {
+    if radius <= 0 {
+        return
+    }
+    display.stroke_circle(cx - radius - 1, cy - radius - 1, radius * 2 + 2, 2, os.boot_screen.DEEP)
+}
+
+priv fn blend_at(
+    display: os.drivers.display.KernelDisplay,
+    cx: i32,
+    cy: i32,
+    cos: i32,
+    sin: i32,
+    radius: i32,
+    color: common.palette.Rgb,
+    alpha: u8,
+) needs { hw.Hw } {
+    if alpha == 0 || radius <= 0 {
+        return
+    }
+    let x = cx + cos * radius / 1024
+    let y = cy + sin * radius / 1024
+    display.blend_pixel(x, y, color, alpha)
+}
+
+priv fn add_splat(
+    display: os.drivers.display.KernelDisplay,
+    cx: i32,
+    cy: i32,
+    cos: i32,
+    sin: i32,
+    radius: i32,
+    color: common.palette.Rgb,
+    alpha: u8,
+) needs { hw.Hw } {
+    let xf = cx * 1024 + cos * radius
+    let yf = cy * 1024 + sin * radius
+    let x = xf >> FIXED_SHIFT
+    let y = yf >> FIXED_SHIFT
+    let fx = xf & 1023
+    let fy = yf & 1023
+    let alpha = alpha.to_i32()
+    let weights: [(i32, i32, i32); 4] = [
+        (x, y, alpha * (1024 - fx) * (1024 - fy)), (x + 1, y, alpha * fx * (1024 - fy)),
+        (x, y + 1, alpha * (1024 - fx) * fy), (x + 1, y + 1, alpha * fx * fy),
+    ]
+    for (px, py, weight) in weights {
+        let value = (weight >> 20).to_u8()
+        if value > 0 {
+            display.add_pixel(px, py, color, value)
+        }
+    }
+}
+

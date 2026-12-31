@@ -50,3 +50,16 @@ pub fn Metrics.face(this: Metrics) -> os.font.Face {
 pub fn Metrics.terminal_text_width(this: Metrics, text: str) -> i32 needs { hw.Hw } {
     os.font.width(this.face(), text)
 }
+
+pub fn Metrics.terminal_char_w(this: Metrics, ch: u32) -> i32 needs { hw.Hw } {
+    os.font.char_width(this.face(), ch)
+}
+
+/// Baseline of the first text line under the header.
+pub fn body_top(ui: Metrics) -> i32 {
+    ui.scale(92)
+}
+
+pub fn prompt_baseline(ui: Metrics, screen_h: i32) -> i32 {
+    screen_h - ui.scale(30)
+}

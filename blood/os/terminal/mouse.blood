@@ -1,0 +1,275 @@
+/// The pointer in the terminal: buttons, menus, and marking text to copy it.
+namespace os.terminal.mouse
+
+@derive(Copy, Eq)
+pub struct Selection {
+    pub anchor: (u64, u64)
+    pub focus: (u64, u64)
+}
+
+/// First and last marked place, as row and byte.
+priv fn Selection.ordered(this: Selection) -> ((u64, u64), (u64, u64)) {
+    if this.anchor <= this.focus { (this.anchor, this.focus) } else { (this.focus, this.anchor) }
+}
+
+/// Takes the pointer's new place and buttons.
+pub fn os.terminal.KernelTerminal.pointer(mut this: os.terminal.KernelTerminal, x: i32, y: i32, buttons: u8, host: os.terminal.Host, display: os.drivers.display.KernelDisplay) needs { hw.Hw } {
+    if this.editor.is_some() {
+        this.pointer_editor(x, y, buttons)
+        return
+    }
+    let left = buttons & 1 != 0
+    let pressed = left && !this.left_down
+    if this.pager.is_some() {
+        if this.hover.take().is_some() {
+            this.dirty.header = true
+            this.dirty.chips = this.layout.band()
+        }
+    } else {
+        this.ensure_layout()
+        this.mark_hover(this.layout.hover_at(this.dashboard_visible(), x, y))
+        if this.dashboard_visible() && this.menu.is_some() {
+            this.mark_menu_hover(this.menu_item_at(x, y))
+        }
+        if pressed && this.click(x, y, host, display) {
+            this.left_down = true
+            return
+        }
+    }
+    if pressed {
+        this.left_down = true
+        this.begin_selection(x, y)
+    } else {
+        this.update_selection(x, y, left)
+    }
+}
+
+/// Lets what lies under the pointer act on a click; false when that is only text.
+priv fn os.terminal.KernelTerminal.click(mut this: os.terminal.KernelTerminal, x: i32, y: i32, host: os.terminal.Host, display: os.drivers.display.KernelDisplay) -> bool needs { hw.Hw } {
+    if this.mode == os.terminal.ConsoleMode.Recovery && this.layout.home_at(x, y) {
+        this.clear()
+        return true
+    }
+    let (input_y, input_h) = this.input_band()
+    if y >= input_y && y < input_y + input_h {
+        this.selecting = false
+        this.clear_selection()
+        this.place_cursor(x)
+        return true
+    }
+    if !this.dashboard_visible() {
+        return false
+    }
+    if this.menu_item_at(x, y) is .Some(index) && this.menu is .Some(menu) {
+        let action = menu.items[index].action
+        this.close_menu()
+        this.apply_menu(action, host.vfs)
+        return true
+    }
+    match this.layout.chip_at(x, y) {
+        .Some((index, .Drives)) => this.toggle_menu(index, os.terminal.dashboard.MenuKind.Drives, host.vfs)
+        .Some((index, .Lang)) => this.toggle_menu(index, os.terminal.dashboard.MenuKind.Lang, host.vfs)
+        .Some((_, .Command(command))) => {
+            let command = command.clone()
+            this.close_menu()
+            this.enter(command, host, display)
+        }
+        .None => this.close_menu()
+    }
+    true
+}
+
+priv fn os.terminal.KernelTerminal.menu_item_at(this: os.terminal.KernelTerminal, x: i32, y: i32) -> Option<u64> needs { hw.Hw } {
+    if this.menu_box() is .Some(rect) && this.menu is .Some(menu) {
+        os.terminal.dashboard.menu_item_at(rect, x, y, menu.items.len())
+    } else {
+        .None
+    }
+}
+
+/// Where the open menu is.
+priv fn os.terminal.KernelTerminal.menu_box(this: os.terminal.KernelTerminal) -> Option<os.terminal.dashboard.MenuRect> needs { hw.Hw } {
+    if this.menu is .Some(menu) && menu.chip_index < this.layout.chips.len() {
+        .Some(os.terminal.dashboard.menu_rect(this.metrics, this.screen_w, this.layout.chips[menu.chip_index], menu.items))
+    } else {
+        .None
+    }
+}
+
+/// Sets what the pointer is over, and marks what looks different for it.
+pub fn os.terminal.KernelTerminal.mark_hover(mut this: os.terminal.KernelTerminal, new: Option<os.terminal.chip_layout.Hover>) {
+    let old = this.hover
+    if old == new {
+        return
+    }
+    this.hover = new
+    for hover in rs.somes([old, new]) {
+        match hover {
+            .Home => { this.dirty.header = true }
+            .Chip(index) => if this.layout.chip_region(index) is .Some(area) {
+                this.dirty.chips = os.terminal.merge(this.dirty.chips, area)
+            }
+        }
+    }
+}
+
+priv fn os.terminal.KernelTerminal.mark_menu_hover(mut this: os.terminal.KernelTerminal, new: Option<u64>) needs { hw.Hw } {
+    let .Some(rect) = this.menu_box() else {
+        return
+    }
+    let .Some(menu) = this.menu.take() else {
+        return
+    }
+    let old = menu.hover
+    menu.hover = new
+    this.menu = .Some(menu)
+    if old != new {
+        for index in rs.somes([old, new]) {
+            this.dirty.menu = os.terminal.merge(this.dirty.menu, os.terminal.dashboard.menu_row_rect(this.metrics, rect, index))
+        }
+    }
+}
+
+priv fn os.terminal.KernelTerminal.begin_selection(mut this: os.terminal.KernelTerminal, x: i32, y: i32) needs { hw.Hw } {
+    this.clear_selection()
+    this.selecting = this.inside_text(y)
+    if this.selecting {
+        let point = this.text_point(x, y)
+        this.selection = .Some(Selection { anchor: point, focus: point })
+        this.mark_row(point.0)
+    }
+}
+
+/// Extends the marked text while the button is down; letting go copies it.
+priv fn os.terminal.KernelTerminal.update_selection(mut this: os.terminal.KernelTerminal, x: i32, y: i32, left: bool) needs { hw.Hw } {
+    if left {
+        if this.selecting && !this.history.is_empty() && this.selection is .Some(selection) {
+            let old = selection
+            let point = this.text_point(x, y)
+            if point != old.focus {
+                this.selection = .Some(Selection { anchor: old.anchor, focus: point })
+                this.mark_row(std.num.min(old.focus.0, point.0))
+            }
+        }
+        return
+    }
+    if this.left_down && this.selecting {
+        this.selecting = false
+        let _ = this.copy_selection()
+    }
+    this.left_down = false
+}
+
+/// Marks the history from `row` on as changed.
+pub fn os.terminal.KernelTerminal.mark_row(mut this: os.terminal.KernelTerminal, row: u64) {
+    if !this.dirty.full {
+        this.dirty.lines_from = .Some(std.num.min(this.dirty.lines_from ?? row, row))
+    }
+}
+
+priv fn os.terminal.KernelTerminal.text_top(this: os.terminal.KernelTerminal) -> i32 needs { hw.Hw } {
+    let (top, _) = this.glyph_band(this.row_baseline(0))
+    top
+}
+
+/// How many history rows are on the screen.
+priv fn os.terminal.KernelTerminal.rows_shown(this: os.terminal.KernelTerminal) -> u64 {
+    std.num.min(this.capacity, this.history_rows() - this.history_start())
+}
+
+priv fn os.terminal.KernelTerminal.inside_text(this: os.terminal.KernelTerminal, y: i32) -> bool needs { hw.Hw } {
+    let top = this.text_top()
+    y >= top && y < top + this.rows_shown().to_i32() * this.metrics.line_height()
+}
+
+priv fn os.terminal.KernelTerminal.place_cursor(mut this: os.terminal.KernelTerminal, x: i32) needs { hw.Hw } {
+    let (input_x, start, end) = this.input_view()
+    this.cursor = os.terminal.line_edit.cursor_at_x(this.input, start, end, x - input_x, { ch => this.metrics.terminal_char_w(ch) })
+    this.dirty.input = true
+}
+
+/// Row of the history and byte in it at a place on the screen.
+priv fn os.terminal.KernelTerminal.text_point(this: os.terminal.KernelTerminal, x: i32, y: i32) -> (u64, u64) needs { hw.Hw } {
+    let shown = this.rows_shown()
+    if this.history.is_empty() || shown == 0 {
+        return (0, 0)
+    }
+    let below = (std.num.max(y - this.text_top(), 0) / this.metrics.line_height()).to_u64()
+    let row = std.num.min(this.history_start() + std.num.min(below, shown - 1), this.history.len() - 1)
+    let target = std.num.max(x - this.left_x(), 0)
+    let width = 0
+    for (index, ch) in rs.str_char_indices(this.history[row].text) {
+        width += this.metrics.terminal_char_w(ch)
+        if width > target {
+            return (row, index)
+        }
+    }
+    (row, this.history[row].text.len())
+}
+
+/// The marked bytes of a row.
+pub fn os.terminal.KernelTerminal.selection_span(this: os.terminal.KernelTerminal, row: u64, len: u64) -> Option<(u64, u64)> {
+    let selection = this.selection?
+    let (start, end) = selection.ordered()
+    if row < start.0 || row > end.0 {
+        return .None
+    }
+    let from = if row == start.0 { std.num.min(start.1, len) } else { 0 }
+    let to = if row == end.0 { std.num.min(end.1, len) } else { len }
+    rs.then_some(from < to, (from, to))
+}
+
+priv fn os.terminal.KernelTerminal.line_at(this: os.terminal.KernelTerminal, row: u64) -> Option<(str, bool)> {
+    if row < this.history.len() { .Some((this.history[row].text.clone(), this.history[row].continuation)) } else { .None }
+}
+
+pub fn os.terminal.KernelTerminal.clear_selection(mut this: os.terminal.KernelTerminal) {
+    if this.selection.take() is .Some(selection) {
+        this.mark_row(std.num.min(selection.anchor.0, selection.focus.0))
+    }
+}
+
+priv fn os.terminal.KernelTerminal.copy_selection(mut this: os.terminal.KernelTerminal) -> bool {
+    let .Some(selection) = this.selection else {
+        return false
+    }
+    let (start, end) = selection.ordered()
+    let text = os.terminal.clipboard.selection_text({ row => this.line_at(row) }, start, end)
+    let found = text.is_some()
+    if text is .Some(text) {
+        this.clipboard.set(text.clone())
+    }
+    found
+}
+
+/// Copies the marked text, or else what the last command said.
+pub fn os.terminal.KernelTerminal.copy_or_last(mut this: os.terminal.KernelTerminal) {
+    if !this.copy_selection() && !this.last_output.is_empty() {
+        this.clipboard.set(rs.join(this.last_output, "\n"))
+    }
+}
+
+/// Copies the marked text, or else all that the pager shows.
+pub fn os.terminal.KernelTerminal.copy_pager(mut this: os.terminal.KernelTerminal) {
+    if this.copy_selection() {
+        return
+    }
+    let all: Option<str> = if this.pager is .Some(pager) { pager.all_text() } else { .None }
+    let start = this.pager_history_start ?? this.history.len()
+    let text = all ?? os.terminal.clipboard.range_text({ row => this.line_at(row) }, start, this.history.len())
+    if !text.is_empty() {
+        this.clipboard.set(text)
+    }
+}
+
+pub fn os.terminal.KernelTerminal.paste_input(mut this: os.terminal.KernelTerminal, limit: u64) -> bool needs { hw.Hw } {
+    let text = this.clipboard.text().clone()
+    match os.terminal.clipboard.paste_line(text, mut this.input, mut this.cursor, limit) {
+        os.terminal.clipboard.PasteOutcome.Inserted => true
+        os.terminal.clipboard.PasteOutcome.Empty => false
+        os.terminal.clipboard.PasteOutcome.Rejected => {
+            this.push_line(os.utils.i18n.tr(common.i18n.Msg.PasteUseEditor), os.terminal.theme.lavender())
+            false
+        }
+    }
+}

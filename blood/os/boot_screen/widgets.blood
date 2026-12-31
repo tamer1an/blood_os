@@ -1,0 +1,180 @@
+/// The parts of the boot screen around the ring.
+namespace os.boot_screen.widgets
+
+priv const SMALL_CHAR_W: i32 = 6
+
+pub fn paint_frame(
+    display: os.drivers.display.KernelDisplay,
+    ui: os.ui.Metrics,
+    layout: os.boot_screen.layout.Layout,
+    ratio: i32,
+) needs { hw.Hw } {
+    paint_title(display, layout)
+    paint_bar(display, layout, ratio)
+    if layout.show_checklist {
+        paint_checklist(display, ui, layout, ratio)
+        paint_status(display, layout, ratio)
+    }
+    if layout.hint is .Some(hint) {
+        small_text(display, os.boot_screen.HINT, hint, os.boot_screen.DIM)
+    }
+    small_text(display, os.boot_screen.FOOTER, layout.footer, os.boot_screen.FOOTER_DIM)
+}
+
+pub fn paint_progress(
+    display: os.drivers.display.KernelDisplay,
+    ui: os.ui.Metrics,
+    layout: os.boot_screen.layout.Layout,
+    ratio: i32,
+) needs { hw.Hw } {
+    clear(display, layout.bar_clear)
+    paint_bar(display, layout, ratio)
+    if layout.show_checklist {
+        clear(display, layout.checklist_clear)
+        paint_checklist(display, ui, layout, ratio)
+        paint_status(display, layout, ratio)
+    }
+}
+
+pub fn paint_log(display: os.drivers.display.KernelDisplay, layout: os.boot_screen.layout.Layout) needs { hw.Hw } {
+    let .Some(log) = layout.log else {
+        return
+    }
+    if log.rows == 0 {
+        return
+    }
+    let area = os.boot_screen.layout.Area.new(log.x - 8, log.y - log.row_h, log.w + 16, (log.rows.to_i32() + 1) * log.row_h + 8)
+    clear(display, area)
+    let max_chars = std.num.max((log.w / SMALL_CHAR_W), 1).to_u64()
+    let lines: Vec<str> = Vec.new()
+    let v1 = os.utils.bootlog.recent(std.num.min(log.rows.saturating_mul(8), os.utils.bootlog.CAPACITY))
+    for line in v1 {
+        rs.extend(mut lines, os.utils.text.wrap_line(line, max_chars))
+    }
+    let start = lines.len().saturating_sub(log.rows)
+    let v2 = lines[start..]
+    for row in 0..v2.len() {
+        let line = v2[row]
+        let baseline = log.y + row.to_i32() * log.row_h
+        let _ = os.font.draw(display, .Tiny, log.x, baseline, line, os.boot_screen.DIM)
+    }
+}
+
+priv fn clear(display: os.drivers.display.KernelDisplay, area: os.boot_screen.layout.Area) needs { hw.Hw } {
+    display.fill_rect(area.x, area.y, area.w, area.h, os.boot_screen.BG)
+}
+
+priv fn small_text(
+    display: os.drivers.display.KernelDisplay,
+    text: str,
+    at: (i32, i32),
+    color: common.palette.Rgb,
+) needs { hw.Hw } {
+    let _ = os.font.draw(display, .Tiny, at.0, at.1, text, color)
+}
+
+priv fn paint_title(display: os.drivers.display.KernelDisplay, layout: os.boot_screen.layout.Layout) needs { hw.Hw } {
+    let face = os.boot_screen.layout.title_face(layout.title_large)
+    let _ = os.font.draw(display, face, layout.title.0, layout.title.1, os.boot_screen.TITLE_LEFT, os.boot_screen.WHITE)
+    let _ = os.font.draw(display, face, layout.title_right.0, layout.title_right.1, os.boot_screen.TITLE_RIGHT, os.boot_screen.WHITE)
+}
+
+priv fn paint_bar(display: os.drivers.display.KernelDisplay, layout: os.boot_screen.layout.Layout, ratio: i32) needs { hw.Hw } {
+    let area = layout.bar
+    if area.w <= 0 || area.h <= 0 {
+        return
+    }
+    let radius = std.num.max((area.h / 2), 1)
+    paint_bar_glow(display, area, radius)
+    fill_rounded(display, area, radius, os.boot_screen.TRACK)
+    let filled = area.w * std.num.clamp(ratio, 0, 100) / 100
+    if filled > 1 {
+        let fill = os.boot_screen.layout.Area.new(area.x, area.y, filled, area.h)
+        fill_rounded(display, fill, std.num.min((area.h / 2), filled / 2), os.boot_screen.ACCENT)
+    }
+}
+
+priv fn paint_bar_glow(display: os.drivers.display.KernelDisplay, area: os.boot_screen.layout.Area, radius: i32) needs { hw.Hw } {
+    let extent = os.boot_screen.layout.bar_glow(area.h)
+    for i1 in 0..(extent + 1).saturating_sub(1) {
+        let step = (1 + ((extent + 1).saturating_sub(1) - 1 - i1))
+        let level = (extent - step) * 255 / extent
+        let alpha = (level * 210 / 255).to_u8()
+        let color = common.palette.rgb(os.boot_gfx.blend_u8(os.boot_screen.BG.r, os.boot_screen.GLOW_NEAR.r, alpha), os.boot_gfx.blend_u8(os.boot_screen.BG.g, os.boot_screen.GLOW_NEAR.g, alpha), os.boot_gfx.blend_u8(os.boot_screen.BG.b, os.boot_screen.GLOW_NEAR.b, alpha))
+        fill_rounded(display, area.inflate(step), radius + step, color)
+    }
+}
+
+priv fn fill_rounded(
+    display: os.drivers.display.KernelDisplay,
+    area: os.boot_screen.layout.Area,
+    radius: i32,
+    color: common.palette.Rgb,
+) needs { hw.Hw } {
+    if area.w <= 0 || area.h <= 0 {
+        return
+    }
+    display.fill_round(area.x, area.y, area.w, area.h, radius, color)
+}
+
+priv fn paint_checklist(
+    display: os.drivers.display.KernelDisplay,
+    ui: os.ui.Metrics,
+    layout: os.boot_screen.layout.Layout,
+    ratio: i32,
+) needs { hw.Hw } {
+    let radius = std.num.clamp(ui.scale(6), 5, 9)
+    let text_x = layout.list_x
+    let marker_cx = layout.list_x + layout.bar.w - radius
+    let completed = os.boot_screen.layout.completed_stages(ratio)
+    let current = os.boot_screen.layout.current_stage(ratio)
+    for index in 0..os.boot_screen.STAGES.len() {
+        let stage = os.boot_screen.STAGES[index]
+        let baseline = layout.list_y + index.to_i32() * layout.list_row
+        let marker_cy = baseline - ui.scale(6)
+        let state: Marker = if index < completed {
+            Marker.Done
+        } else if current == .Some(index) {
+            Marker.Current
+        } else {
+            Marker.Pending
+        }
+        paint_marker(display, marker_cx, marker_cy, radius, state)
+        let color = match state {
+            Marker.Done => os.boot_screen.WHITE
+            Marker.Current => os.boot_screen.WHITE
+            Marker.Pending => os.boot_screen.DIM
+        }
+        let _ = os.font.draw(display, .Large, text_x, baseline, stage, color)
+    }
+}
+
+priv fn paint_status(display: os.drivers.display.KernelDisplay, layout: os.boot_screen.layout.Layout, ratio: i32) needs { hw.Hw } {
+    if ratio < 100 {
+        return
+    }
+    let _ = os.font.draw(display, .Large, layout.list_x, layout.status_y, os.boot_screen.FINAL_LABEL, os.boot_screen.WHITE)
+}
+
+@derive(Copy, Eq)
+pub enum Marker {
+    Done
+    Current
+    Pending
+}
+
+priv fn paint_marker(display: os.drivers.display.KernelDisplay, cx: i32, cy: i32, radius: i32, state: Marker) needs { hw.Hw } {
+    let (x, y, d) = (cx - radius, cy - radius, radius * 2)
+    match state {
+        Marker.Done => {
+            display.fill_circle(x, y, d, os.boot_screen.ACCENT)
+            display.line(cx - radius / 2, cy, cx - 1, cy + radius / 2, 2, os.boot_screen.BG)
+            display.line(cx - 1, cy + radius / 2, cx + radius / 2 + 1, cy - radius / 2, 2, os.boot_screen.BG)
+        }
+        Marker.Current => {
+            display.stroke_circle(x, y, d, 2, os.boot_screen.ACCENT)
+            display.fill_circle(cx - 2, cy - 2, 4, os.boot_screen.ACCENT)
+        }
+        Marker.Pending => display.stroke_circle(x, y, d, 1, os.boot_screen.DIM)
+    }
+}

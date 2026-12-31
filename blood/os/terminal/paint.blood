@@ -1,0 +1,351 @@
+/// Drawing the terminal: whole, or only the parts that changed.
+namespace os.terminal.paint
+
+pub fn os.terminal.KernelTerminal.write_at(this: os.terminal.KernelTerminal, display: os.drivers.display.KernelDisplay, x: i32, baseline: i32, text: str, color: common.palette.Rgb) needs { hw.Hw } {
+    let _ = os.font.draw(display, this.metrics.face(), x, baseline, text, color)
+}
+
+pub fn os.terminal.KernelTerminal.width_of(this: os.terminal.KernelTerminal, text: str) -> i32 needs { hw.Hw } {
+    this.metrics.terminal_text_width(text)
+}
+
+pub fn os.terminal.KernelTerminal.left_x(this: os.terminal.KernelTerminal) -> i32 {
+    this.metrics.scale(40)
+}
+
+pub fn os.terminal.KernelTerminal.input_baseline(this: os.terminal.KernelTerminal) -> i32 {
+    os.ui.prompt_baseline(this.metrics, this.screen_h)
+}
+
+/// Baseline of the history row that is `index` rows below the top.
+pub fn os.terminal.KernelTerminal.row_baseline(this: os.terminal.KernelTerminal, index: u64) -> i32 {
+    os.ui.body_top(this.metrics) + index.to_i32() * this.metrics.line_height()
+}
+
+/// Top and height of the strip that text on a baseline can touch.
+pub fn os.terminal.KernelTerminal.glyph_band(this: os.terminal.KernelTerminal, baseline: i32) -> (i32, i32) needs { hw.Hw } {
+    let (ascent, descent) = os.font.extent(this.metrics.face())
+    let top = std.num.max(baseline - ascent - 1, 0)
+    (top, std.num.max(baseline - descent + 1 - top, 0))
+}
+
+pub fn os.terminal.KernelTerminal.input_band(this: os.terminal.KernelTerminal) -> (i32, i32) needs { hw.Hw } {
+    this.glyph_band(this.input_baseline())
+}
+
+priv fn os.terminal.KernelTerminal.draw_history_line(this: os.terminal.KernelTerminal, display: os.drivers.display.KernelDisplay, row: u64, line: os.terminal.TerminalLine, baseline: i32) needs { hw.Hw } {
+    if this.selection_span(row, line.text.len()) is .Some((from, to)) {
+        let x0 = this.left_x() + this.width_of(line.text[..from].clone())
+        let x1 = this.left_x() + this.width_of(line.text[..to].clone())
+        let (y, h) = this.glyph_band(baseline)
+        display.fill_rect(x0, y, x1 - x0, h, os.terminal.theme.selection())
+    }
+    this.write_at(display, this.left_x(), baseline, line.text, line.color)
+}
+
+/// Draws the history rows on the screen, from `first` on.
+priv fn os.terminal.KernelTerminal.draw_history(this: os.terminal.KernelTerminal, display: os.drivers.display.KernelDisplay, first: u64) needs { hw.Hw } {
+    let start = this.history_start()
+    let end = std.num.min(start + this.capacity, this.history_rows())
+    for i in std.num.max(first, start)..std.num.max(std.num.min(this.history.len(), end), std.num.max(first, start)) {
+        this.draw_history_line(display, i, this.history[i], this.row_baseline(i - start))
+    }
+    let index = this.history.len()
+    if this.session_live && !this.session_tail.is_empty() && this.history_scroll == 0 && index >= start && index < end {
+        let line = os.terminal.TerminalLine {
+            text: this.session_tail.clone(),
+            color: os.terminal.theme.style_color(this.session_tail_style),
+            continuation: false,
+        }
+        this.draw_history_line(display, index, line, this.row_baseline(index - start))
+    }
+}
+
+pub fn os.terminal.KernelTerminal.prompt_text(this: os.terminal.KernelTerminal) -> str {
+    if this.session { this.session_prompt.clone() } else { os.terminal.dashboard.PROMPT }
+}
+
+/// Whether the session shows a prompt of its own, instead of writing one to the console.
+pub fn os.terminal.KernelTerminal.custom_session(this: os.terminal.KernelTerminal) -> bool {
+    this.session && !this.session_prompt.is_empty()
+}
+
+/// Where the input line starts, and which part of it fits.
+pub fn os.terminal.KernelTerminal.input_view(this: os.terminal.KernelTerminal) -> (i32, u64, u64) needs { hw.Hw } {
+    let tail = if this.custom_session() { 0 } else { this.width_of(this.session_tail) }
+    let x = this.left_x() + this.width_of(this.prompt_text()) + tail
+    let available = std.num.max(this.screen_w - x - this.metrics.scale(40) - this.width_of("_"), 1)
+    let (start, end) = os.terminal.line_edit.visible_window(this.input, this.cursor, available, { ch => this.metrics.terminal_char_w(ch) })
+    (x, start, end)
+}
+
+priv fn os.terminal.KernelTerminal.caret_rect(this: os.terminal.KernelTerminal) -> Option<os.terminal.chip_layout.Rect> needs { hw.Hw } {
+    if this.pager.is_some() || this.editor.is_some() || this.idle_hint().is_some() || this.custom_session() && !this.session_tail.is_empty() {
+        return .None
+    }
+    let (y, h) = this.input_band()
+    let (input_x, start, _) = this.input_view()
+    let x = input_x + this.width_of(this.input[start..this.cursor].clone())
+    .Some(os.terminal.chip_layout.Rect.new(x, y, this.width_of("_"), h))
+}
+
+/// What an empty input line says.
+priv fn os.terminal.KernelTerminal.idle_hint(this: os.terminal.KernelTerminal) -> Option<str> needs { hw.Hw } {
+    if this.pager.is_some() || this.editor.is_some() || !this.input.is_empty() {
+        return .None
+    }
+    if this.session {
+        return rs.then_some(!this.session_hint.is_empty(), this.session_hint.clone())
+    }
+    rs.then_some(this.mode == os.terminal.ConsoleMode.Recovery, os.utils.i18n.tr(common.i18n.Msg.RecoveryHint))
+}
+
+priv fn os.terminal.KernelTerminal.history_band(this: os.terminal.KernelTerminal, first: u64) -> (i32, i32) needs { hw.Hw } {
+    let start = this.history_start()
+    let end = std.num.min(start + this.capacity, this.history_rows())
+    let first = std.num.max(first, start)
+    if first >= end {
+        return (0, 0)
+    }
+    let (top, _) = this.glyph_band(this.row_baseline(first - start))
+    let (last, height) = this.glyph_band(this.row_baseline(end - 1 - start))
+    (top, std.num.max(last + height - top, 0))
+}
+
+/// The smallest rectangle around everything `dirty` names; the pointer is lifted when it lies in there.
+pub fn os.terminal.KernelTerminal.repaint_rect(this: os.terminal.KernelTerminal, dirty: os.terminal.TerminalDirty, blink: bool) -> Option<os.terminal.chip_layout.Rect> needs { hw.Hw } {
+    if dirty.full {
+        return .Some(os.terminal.chip_layout.Rect.new(0, 0, this.screen_w, this.screen_h))
+    }
+    if this.editor.is_some() {
+        return dirty.editor
+    }
+    let areas: Vec<os.terminal.chip_layout.Rect> = Vec.new()
+    if dirty.lines_from is .Some(first) {
+        let (y, h) = this.history_band(first)
+        areas.push(os.terminal.chip_layout.Rect.new(0, y, this.screen_w, h))
+    }
+    if dirty.header {
+        areas.push(os.terminal.chip_layout.Rect.new(0, 0, this.screen_w, os.terminal.dashboard.header_height(this.metrics)))
+    }
+    for part in rs.somes([dirty.chips, dirty.menu]) {
+        areas.push(part)
+    }
+    if dirty.input {
+        let (y, h) = this.input_band()
+        areas.push(os.terminal.chip_layout.Rect.new(0, y, this.screen_w, h))
+    } else if blink {
+        if this.caret_rect() is .Some(caret) {
+            areas.push(caret)
+        }
+    }
+    let all: Option<os.terminal.chip_layout.Rect> = .None
+    for area in areas {
+        if area.w > 0 && area.h > 0 {
+            all = os.terminal.merge(all, area)
+        }
+    }
+    all
+}
+
+priv fn os.terminal.KernelTerminal.draw_input_row(this: os.terminal.KernelTerminal, display: os.drivers.display.KernelDisplay, cursor_visible: bool) needs { hw.Hw } {
+    if this.session && os.services.console.progress() is .Some((done, total, kind, started)) {
+        this.draw_progress(display, done, total, kind, started)
+        return
+    }
+    let y = this.input_baseline()
+    let left = this.left_x()
+    let hint_color = os.terminal.theme.subtext()
+    if this.chat_session() && os.services.console.session_busy() {
+        this.write_at(display, left, y, os.utils.i18n.tr(common.i18n.Msg.ChatStopHint), hint_color)
+        return
+    }
+    let prompt = this.prompt_text()
+    this.write_at(display, left, y, prompt, os.terminal.theme.teal())
+    let (input_x, start, end) = this.input_view()
+    let after_prompt = left + this.width_of(prompt)
+    if this.session && !this.custom_session() && !this.session_tail.is_empty() {
+        this.write_at(display, after_prompt, y, this.session_tail, os.terminal.theme.style_color(this.session_tail_style))
+    }
+    if this.pager.is_some() {
+        this.write_at(display, input_x, y, os.utils.i18n.tr(common.i18n.Msg.PagerHint), hint_color)
+        return
+    }
+    if this.idle_hint() is .Some(hint) {
+        this.write_at(display, after_prompt, y, hint, hint_color)
+        return
+    }
+    this.write_at(display, input_x, y, this.input[start..end].clone(), os.terminal.theme.white())
+    if cursor_visible {
+        this.write_at(display, input_x + this.width_of(this.input[start..this.cursor].clone()), y, "_", os.terminal.theme.teal())
+    }
+}
+
+/// Clears the strip of the input line, has it drawn and shows it.
+priv fn os.terminal.KernelTerminal.with_input_band(this: os.terminal.KernelTerminal, display: os.drivers.display.KernelDisplay, draw: () -> ()) needs { hw.Hw } {
+    let (y, h) = this.input_band()
+    display.fill_background_rect(0, y, this.screen_w, h)
+    draw()
+    display.flush_rect(0, y, this.screen_w, h)
+}
+
+pub fn os.terminal.KernelTerminal.redraw_input_row(this: os.terminal.KernelTerminal, display: os.drivers.display.KernelDisplay, cursor_visible: bool) needs { hw.Hw } {
+    this.with_input_band(display, { => this.draw_input_row(display, cursor_visible) })
+}
+
+pub fn os.terminal.KernelTerminal.redraw_history_from(this: os.terminal.KernelTerminal, display: os.drivers.display.KernelDisplay, first: u64) needs { hw.Hw } {
+    let (y, h) = this.history_band(first)
+    if h == 0 {
+        return
+    }
+    display.fill_background_rect(0, y, this.screen_w, h)
+    this.draw_history(display, first)
+    display.flush_rect(0, y, this.screen_w, h)
+}
+
+priv fn elapsed_text(seconds: u64) -> str needs { hw.Hw } {
+    common.format.format_uptime_into(seconds, common.format.UptimeUnits {
+        days: os.utils.i18n.tr(common.i18n.Msg.UptimeDays),
+        hours: os.utils.i18n.tr(common.i18n.Msg.UptimeHours),
+        minutes: os.utils.i18n.tr(common.i18n.Msg.UptimeMinutes),
+        seconds: os.utils.i18n.tr(common.i18n.Msg.UptimeSeconds),
+    })
+}
+
+priv fn progress_label(kind: u64) -> common.i18n.Msg {
+    if kind == common.progress.THINK {
+        common.i18n.Msg.ChatThinking
+    } else if kind == common.progress.LOAD {
+        common.i18n.Msg.ProgressLoad
+    } else if kind == common.progress.COPY {
+        common.i18n.Msg.ProgressCopy
+    } else if kind == common.progress.PREPARE {
+        common.i18n.Msg.ProgressPrepare
+    } else if kind == common.progress.UNLOAD {
+        common.i18n.Msg.ProgressUnload
+    } else {
+        common.i18n.Msg.GgufScanProgress
+    }
+}
+
+priv fn os.terminal.KernelTerminal.draw_progress(this: os.terminal.KernelTerminal, display: os.drivers.display.KernelDisplay, done: u64, total: u64, kind: u64, started: u64) needs { hw.Hw } {
+    let label = os.utils.i18n.tr(progress_label(kind))
+    let color = os.terminal.theme.teal()
+    let x = this.left_x()
+    let y = this.input_baseline()
+    let elapsed = os.utils.timer.uptime_ms().saturating_sub(started)
+    let waiting = kind == common.progress.COPY || kind == common.progress.PREPARE
+    // Without a total there is only time to show.
+    if kind == common.progress.THINK || total == 0 {
+        this.write_at(display, x, y, "${label}${std.text.repeat(".", elapsed / 300 % 3 + 1)}", color)
+        if started == 0 {
+            return
+        }
+        let time = elapsed_text(elapsed / 1000)
+        let time_x = x + this.width_of("${label}...  ")
+        this.write_at(display, time_x, y, time, color)
+        if os.services.console.session_busy() {
+            let hint = if waiting { common.i18n.Msg.CopyWaitHint } else { common.i18n.Msg.ChatStopHint }
+            this.write_at(display, time_x + this.width_of("${time}  "), y, os.utils.i18n.tr(hint), os.terminal.theme.subtext())
+        }
+        return
+    }
+    let percent = std.num.min(done.saturating_mul(100) / total, 100)
+    let text = "${label} ${os.utils.math.format_size(total)}: ${percent}%"
+    if started > 0 {
+        text.push(" ${os.utils.i18n.tr(common.i18n.Msg.ProgressIn)} ${elapsed_text(elapsed / 1000)}")
+    }
+    this.write_at(display, x, y, text, color)
+    if this.custom_session() {
+        let hint = if waiting { common.i18n.Msg.CopyWaitHint } else { common.i18n.Msg.ChatCancelLoad }
+        this.write_at(display, x + this.width_of("${text}  "), y, os.utils.i18n.tr(hint), os.terminal.theme.subtext())
+    }
+}
+
+/// Progress of a command that keeps the console busy.
+pub fn os.terminal.KernelTerminal.paint_scan_progress(this: os.terminal.KernelTerminal, display: os.drivers.display.KernelDisplay, done: u64, total: u64, started: u64) needs { hw.Hw } {
+    this.with_input_band(display, { => this.draw_progress(display, done, total, common.progress.SCAN, started) })
+}
+
+pub fn os.terminal.KernelTerminal.paint_header(this: os.terminal.KernelTerminal, display: os.drivers.display.KernelDisplay) needs { hw.Hw } {
+    let home = this.mode == os.terminal.ConsoleMode.Recovery && !this.session
+    os.terminal.dashboard.paint_header(display, this.metrics, this.screen_w, this.hover, this.layout, home, ram_text())
+}
+
+/// The use of memory for the header, when it is switched on.
+priv fn ram_text() -> Option<str> needs { hw.Hw } {
+    if !os.services.console.ram_visible() {
+        return .None
+    }
+    let (used, total) = os.sysinfo.ram_usage()
+    .Some("${os.utils.i18n.tr(common.i18n.Msg.RamLabel)}: ${compact_size(used)} / ${compact_size(total)}")
+}
+
+priv fn compact_size(bytes: u64) -> str needs { hw.Hw } {
+    rs.join(rs.str_split(os.utils.math.format_size(bytes), " "), "")
+}
+
+pub fn os.terminal.KernelTerminal.poll_ram(mut this: os.terminal.KernelTerminal) needs { hw.Hw } {
+    let visible = os.services.console.ram_visible()
+    if visible != this.ram_visible {
+        this.ram_visible = visible
+        this.dirty.header = true
+    }
+    let events = os.sysinfo.memory_events()
+    if !visible || events == this.ram_events {
+        return
+    }
+    this.ram_events = events
+    let text = ram_text()
+    if text != this.ram_text_cache {
+        this.ram_text_cache = text
+        this.dirty.header = true
+    }
+}
+
+pub fn os.terminal.KernelTerminal.redraw_header(this: os.terminal.KernelTerminal, display: os.drivers.display.KernelDisplay) needs { hw.Hw } {
+    this.paint_header(display)
+    display.flush_rect(0, 0, this.screen_w, os.terminal.dashboard.header_height(this.metrics))
+}
+
+pub fn os.terminal.KernelTerminal.redraw_chips(this: os.terminal.KernelTerminal, display: os.drivers.display.KernelDisplay, area: os.terminal.chip_layout.Rect) needs { hw.Hw } {
+    if this.dashboard_visible() {
+        os.terminal.dashboard.paint_chips_region(display, this.metrics, this.layout, this.menu, this.hover, area)
+    }
+}
+
+pub fn os.terminal.KernelTerminal.redraw_menu(this: os.terminal.KernelTerminal, display: os.drivers.display.KernelDisplay, area: os.terminal.chip_layout.Rect) needs { hw.Hw } {
+    if this.dashboard_visible() && this.menu is .Some(menu) {
+        os.terminal.dashboard.paint_menu_rows(display, this.metrics, this.screen_w, this.layout, menu, area)
+        display.flush_rect(area.x, area.y, area.w, area.h)
+    }
+}
+
+pub fn os.terminal.KernelTerminal.redraw_caret(this: os.terminal.KernelTerminal, display: os.drivers.display.KernelDisplay, cursor_visible: bool) needs { hw.Hw } {
+    let .Some(caret) = this.caret_rect() else {
+        return
+    }
+    display.fill_background_rect(caret.x, caret.y, caret.w, caret.h)
+    let y = this.input_baseline()
+    if cursor_visible {
+        this.write_at(display, caret.x, y, "_", os.terminal.theme.teal())
+    } else if rs.first(rs.str_chars(this.input[this.cursor..])) is .Some(ch) {
+        this.write_at(display, caret.x, y, std.text.from_scalar(ch), os.terminal.theme.white())
+    }
+    display.flush_rect(caret.x, caret.y, caret.w, caret.h)
+}
+
+/// Draws everything below the header into the copy in memory.
+pub fn os.terminal.KernelTerminal.render(mut this: os.terminal.KernelTerminal, display: os.drivers.display.KernelDisplay, cursor_visible: bool, host: os.terminal.Host) needs { hw.Hw } {
+    this.ensure_layout()
+    if this.editor.is_some() {
+        this.paint_editor(display, cursor_visible)
+        return
+    }
+    if this.dashboard_visible() {
+        os.terminal.dashboard.paint(display, this.metrics, this.screen_w, this.screen_h, host, this.layout, this.menu, this.hover)
+    } else {
+        this.draw_history(display, 0)
+    }
+    this.draw_input_row(display, cursor_visible)
+}

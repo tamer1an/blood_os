@@ -1,0 +1,39 @@
+namespace os.install.boot_entry
+
+priv fn part(number: u32) -> os.fs.partition.PartitionInfo {
+    let signature: [u8; 16] = [7u8; 16]
+    os.fs.partition.PartitionInfo { number, start_lba: 2048, sectors: 131072, kind: os.fs.partition.PartitionKind.Esp, fs: os.fs.detect.FsKind.Fat, is_gpt: true, signature }
+}
+
+test "an entry is recognised by its name and its partition" {
+    let data = option_data(part(1))
+    assert is_mind_os(data) && matches_partition(data, part(1))
+    assert !matches_partition(data, part(2))
+    let other = data.clone()
+    other[6] = 0x4E
+    assert !is_mind_os(other)
+}
+
+test "cut and damaged entries are nobody's" {
+    let data = option_data(part(1))
+    for n in 0..data.len() {
+        let _ = is_mind_os(data[..n])
+        assert n >= 6 + 16 + 42 || !matches_partition(data[..n], part(1))
+    }
+    for i in 0..data.len() {
+        for v in [0u8, 1, 0x7F, 0xFF] {
+            let bad = data.clone()
+            bad[i] = v
+            let _ = is_mind_os(bad)
+            let _ = matches_partition(bad, part(1))
+        }
+    }
+}
+
+test "the boot order keeps other systems" {
+    let order: [u8] = [1u8, 0, 5, 0, 2, 0]
+    assert reorder(order, 5, true) == [5u8, 0, 1, 0, 2, 0]
+    assert reorder(order, 5, false) == [1u8, 0, 2, 0]
+    assert reorder([], 3, true) == [3u8, 0]
+    assert reorder([1u8, 0, 9], 3, true) == [3u8, 0, 1, 0]
+}

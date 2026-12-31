@@ -1,0 +1,204 @@
+namespace os.pointer
+
+priv const CURSOR_WIDTH: i32 = 12
+
+priv const CURSOR_SHADOW: i32 = 1
+
+priv const LOG_WINDOW_MS: u64 = 1000
+
+priv const REFERENCE_HEIGHT: i32 = 800
+
+priv const SPEED_PERCENT: i32 = 100
+
+priv const CURSOR_ROWS: [u16; 16] = [
+    0b1000_0000_0000u16, 0b1100_0000_0000, 0b1110_0000_0000, 0b1111_0000_0000,
+    0b1111_1000_0000, 0b1111_1100_0000, 0b1111_1110_0000, 0b1111_1111_0000,
+    0b1111_1111_1000, 0b1111_1111_1100, 0b1111_1111_1110, 0b1111_1110_0000,
+    0b1111_0000_0000, 0b1110_0000_0000, 0b1101_1000_0000, 0b0000_1100_0000,
+]
+
+priv const CURSOR_FILL: common.palette.Rgb = common.palette.rgb(248, 248, 252)
+
+priv const CURSOR_SHADOW_COLOR: common.palette.Rgb = common.palette.rgb(24, 24, 32)
+
+pub struct MouseLog {
+    pub dx: i32
+    pub dy: i32
+    pub wheel: i32
+    pub reports: u32
+    pub saturated: u32
+}
+
+pub struct Pointer {
+    pub x: i32
+    pub y: i32
+    pub width: i32
+    pub height: i32
+    pub scale_num: i32
+    pub scale_den: i32
+    pub rest_x: i32
+    pub rest_y: i32
+    pub buttons: u8
+    pub log_dx: i32
+    pub log_dy: i32
+    pub log_wheel: i32
+    pub log_reports: u32
+    pub log_saturated: u32
+    pub log_started: u64
+    pub wheel: i32
+}
+
+pub fn Pointer.new(width: i32, height: i32) -> Pointer needs { hw.Hw } {
+    Pointer {
+        x: width / 2,
+        y: height / 2,
+        width,
+        height,
+        scale_num: std.num.max(height, 1) * SPEED_PERCENT,
+        scale_den: REFERENCE_HEIGHT * 100,
+        rest_x: 0,
+        rest_y: 0,
+        buttons: 0,
+        log_dx: 0,
+        log_dy: 0,
+        log_wheel: 0,
+        log_reports: 0,
+        log_saturated: 0,
+        log_started: os.utils.timer.uptime_ms(),
+        wheel: 0,
+    }
+}
+
+pub fn Pointer.apply(mut this: Pointer, dx: i32, dy: i32, wheel: i32) {
+    this.log_dx = this.log_dx.saturating_add(dx)
+    this.log_dy = this.log_dy.saturating_add(dy)
+    this.log_wheel = this.log_wheel.saturating_add(wheel)
+    this.wheel = this.wheel.saturating_add(wheel)
+    let step_x = this.rescale(dx, true)
+    let step_y = this.rescale(dy, false)
+    this.x = std.num.clamp((this.x.saturating_add(step_x)), 0, std.num.max((this.width - 1), 0))
+    this.y = std.num.clamp((this.y.saturating_add(step_y)), 0, std.num.max((this.height - 1), 0))
+}
+
+/// Speed is the same share of the screen at every resolution; what a step rounds away is kept.
+pub fn Pointer.rescale(mut this: Pointer, delta: i32, horizontal: bool) -> i32 {
+    if this.scale_num == this.scale_den {
+        return delta
+    }
+    let rest = if horizontal { this.rest_x } else { this.rest_y }
+    let total = delta.saturating_mul(this.scale_num).saturating_add(rest)
+    let step = total / this.scale_den
+    if horizontal {
+        this.rest_x = total % this.scale_den
+    } else {
+        this.rest_y = total % this.scale_den
+    }
+    step
+}
+
+pub fn Pointer.note(mut this: Pointer, reports: u32, saturated: u32) {
+    this.log_reports = this.log_reports.saturating_add(reports)
+    this.log_saturated = this.log_saturated.saturating_add(saturated)
+}
+
+pub fn Pointer.set_buttons(mut this: Pointer, buttons: u8) {
+    this.buttons = buttons
+}
+
+pub fn Pointer.take_wheel(mut this: Pointer) -> i32 {
+    std.mem.take(mut this.wheel)
+}
+
+pub fn Pointer.x(this: Pointer) -> i32 {
+    this.x
+}
+
+pub fn Pointer.y(this: Pointer) -> i32 {
+    this.y
+}
+
+pub fn Pointer.buttons(this: Pointer) -> u8 {
+    this.buttons
+}
+
+pub fn Pointer.take_log(mut this: Pointer, now: u64) -> Option<MouseLog> {
+    if now.wrapping_sub(this.log_started) < LOG_WINDOW_MS {
+        return .None
+    }
+    this.log_started = now
+    let log = MouseLog {
+        dx: this.log_dx,
+        dy: this.log_dy,
+        wheel: this.log_wheel,
+        reports: this.log_reports,
+        saturated: this.log_saturated,
+    }
+    this.log_dx = 0
+    this.log_dy = 0
+    this.log_wheel = 0
+    this.log_reports = 0
+    this.log_saturated = 0
+    if log.dx == 0 && log.dy == 0 {
+        .None
+    } else {
+        .Some(log)
+    }
+}
+
+
+/// The arrow, and what the screen showed under it.
+pub struct Cursor {
+    pub under: Option<os.drivers.display.Saved>
+}
+
+pub fn Cursor.new() -> Cursor {
+    Cursor { under: .None }
+}
+
+/// Takes the arrow away; returns the place that changed.
+pub fn Cursor.restore(mut this: Cursor, display: os.drivers.display.KernelDisplay) -> Option<(i32, i32, i32, i32)> needs { hw.Hw } {
+    let saved = this.under.take()?
+    display.restore_rect(saved)
+    .Some((saved.x.to_i32(), saved.y.to_i32(), saved.w.to_i32(), saved.h.to_i32()))
+}
+
+pub fn Cursor.intersects(this: Cursor, x: i32, y: i32, w: i32, h: i32) -> bool {
+    let .Some(s) = this.under else {
+        return false
+    }
+    let (cx, cy, cw, ch) = (s.x.to_i32(), s.y.to_i32(), s.w.to_i32(), s.h.to_i32())
+    x < cx + cw && cx < x + w && y < cy + ch && cy < y + h
+}
+
+pub fn Cursor.draw(mut this: Cursor, display: os.drivers.display.KernelDisplay, x: i32, y: i32) needs { hw.Hw } {
+    let (w, h) = (CURSOR_WIDTH + CURSOR_SHADOW, CURSOR_ROWS.len().to_i32() + CURSOR_SHADOW)
+    let left = std.num.clamp(x, 0, std.num.max(display.width() - w, 0))
+    let top = std.num.clamp(y, 0, std.num.max(display.height() - h, 0))
+    this.under = display.save_rect(left, top, w, h)
+    for (shift, color) in [(CURSOR_SHADOW, CURSOR_SHADOW_COLOR), (0, CURSOR_FILL)] {
+        for row in 0..CURSOR_ROWS.len() {
+            for col in 0..CURSOR_WIDTH {
+                if CURSOR_ROWS[row] >> (CURSOR_WIDTH - 1 - col).to_u16() & 1 != 0 {
+                    display.fill_rect(left + col + shift, top + row.to_i32() + shift, 1, 1, color)
+                }
+            }
+        }
+    }
+    display.flush_rect(left, top, w, h)
+}
+
+test "the pointer stays on the screen and keeps fractions of a step" {
+    provide { hw.Hw } {
+        let p = Pointer.new(1920, 1200)
+        p.apply(100_000, -100_000, 0)
+        assert p.x() == 1919 && p.y() == 0
+        let p = Pointer.new(1920, 1200)
+        for _ in 0..4 {
+            p.apply(1, 0, 1)
+        }
+        assert p.x() == 960 + 6
+        assert p.take_wheel() == 4 && p.take_wheel() == 0
+        p.apply(std.i32.MAX, std.i32.MIN, std.i32.MAX)
+        assert p.x() == 1919 && p.y() == 0
+    }
+}

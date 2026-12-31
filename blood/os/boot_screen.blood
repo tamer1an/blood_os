@@ -1,0 +1,117 @@
+/// What the screen shows while the kernel starts: a turning ring, a progress bar and either the
+/// list of stages or the log.
+namespace os.boot_screen
+
+pub const BG: common.palette.Rgb = common.palette.rgb(17, 17, 27)
+
+pub const ACCENT: common.palette.Rgb = common.palette.rgb(137, 220, 235)
+
+pub const WHITE: common.palette.Rgb = common.palette.rgb(245, 247, 255)
+
+pub const DIM: common.palette.Rgb = common.palette.rgb(108, 112, 134)
+
+pub const FOOTER_DIM: common.palette.Rgb = common.palette.rgb(74, 77, 96)
+
+pub const DEEP: common.palette.Rgb = common.palette.rgb(34, 48, 74)
+
+pub const TRACK: common.palette.Rgb = common.palette.rgb(49, 50, 68)
+
+pub const HEAD: common.palette.Rgb = common.palette.rgb(255, 255, 255)
+
+pub const GLOW_NEAR: common.palette.Rgb = common.palette.rgb(62, 106, 120)
+
+pub const TITLE_LEFT: str = "Mind"
+
+pub const TITLE_RIGHT: str = "OS"
+
+pub const HINT: str = "Hold SHIFT now for verbose diagnostics | F11 for recovery"
+
+pub const FOOTER: str = "Mind OS ${os.utils.buildinfo.VERSION} | GPL-3.0-only | (C) 2026 Andrii Diakun"
+
+pub const FINAL_LABEL: str = "System starting"
+
+pub const STAGES: [str; 4] = ["Initializing hardware", "Mapping memory", "Scanning devices", "Mounting filesystem"]
+
+pub const STAGE_RATIO: [i32; 4] = [40i32, 60, 80, 100]
+
+pub struct BootScreen {
+    pub ui: os.ui.Metrics
+    pub screen_w: i32
+    pub screen_h: i32
+    pub verbose: bool
+    pub painted: bool
+    pub last_ratio: i32
+    pub log_revision: u32
+    pub layout: os.boot_screen.layout.Layout
+}
+
+pub fn BootScreen.new(ui: os.ui.Metrics, screen_w: i32, screen_h: i32, verbose: bool) -> BootScreen needs { hw.Hw } {
+    let layout = os.boot_screen.layout.Layout.compute(ui, screen_w, screen_h, verbose)
+    BootScreen {
+        ui,
+        screen_w,
+        screen_h,
+        verbose,
+        painted: false,
+        last_ratio: -1,
+        log_revision: std.u32.MAX,
+        layout,
+    }
+}
+
+pub fn BootScreen.set_verbose(mut this: BootScreen, verbose: bool) {
+    if this.verbose == verbose {
+        return
+    }
+    this.verbose = verbose
+    this.painted = false
+}
+
+pub fn BootScreen.draw(mut this: BootScreen, display: os.drivers.display.KernelDisplay, ratio: i32, frame_angle: u8) needs { hw.Hw } {
+    let ratio = std.num.clamp(ratio, 0, 100)
+    let full = !this.painted
+    let progressed: bool = false
+    if full {
+        this.layout = os.boot_screen.layout.Layout.compute(this.ui, this.screen_w, this.screen_h, this.verbose)
+        display.fill_rect(0, 0, display.width(), display.height(), BG)
+        os.boot_screen.widgets.paint_frame(display, this.ui, this.layout, ratio)
+        this.painted = true
+        this.last_ratio = ratio
+    } else if ratio != this.last_ratio {
+        os.boot_screen.widgets.paint_progress(display, this.ui, this.layout, ratio)
+        this.last_ratio = ratio
+        progressed = true
+    }
+    let log_painted: bool = false
+    if this.verbose {
+        let revision = os.utils.bootlog.revision()
+        if full || revision != this.log_revision {
+            os.boot_screen.widgets.paint_log(display, this.layout)
+            this.log_revision = revision
+            log_painted = true
+        }
+    }
+    os.boot_screen.ring.paint(display, this.ui, this.layout, frame_angle)
+    if full {
+        display.flush_all()
+    } else {
+        let clear = this.layout.ring_clear
+        display.flush_rect(clear.x, clear.y, clear.w, clear.h)
+        if progressed {
+            let bar = this.layout.bar_clear
+            display.flush_rect(bar.x, bar.y, bar.w, bar.h)
+            if this.layout.show_checklist {
+                let list = this.layout.checklist_clear
+                display.flush_rect(list.x, list.y, list.w, list.h)
+            }
+        }
+        if log_painted {
+            if this.layout.log is .Some(log) {
+                let area = os.boot_screen.layout.Area.new(log.x - 8, log.y - log.row_h, log.w + 16, (log.rows.to_i32() + 1) * log.row_h + 8)
+                display.flush_rect(area.x, area.y, area.w, area.h)
+            }
+        }
+    }
+}
+
+

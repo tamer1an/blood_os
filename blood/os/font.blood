@@ -37,6 +37,9 @@ pub struct Glyph {
 
 /// Glyphs in ascending order of their character code.
 pub struct Font {
+    /// Height of a capital letter above the baseline, and how far "g" goes below it (negative).
+    pub ascent: i32
+    pub descent: i32
     pub glyphs: Vec<Glyph>
     pub runs: Vec<Run>
 }
@@ -112,11 +115,13 @@ priv fn Font.add(mut this: Font, data: [u8], from: u64, to: u64, code: u32) {
 
 /// Unpacks a whole font. Data that ends early gives a font with fewer glyphs.
 pub fn Font.parse(data: [u8]) -> Font {
-    let font = Font { glyphs: Vec.new(), runs: Vec.new() }
+    let font = Font { ascent: 0, descent: 0, glyphs: Vec.new(), runs: Vec.new() }
     // Bytes 2 to 8 are the widths of bit fields; no font needs more than 8 bits for one.
     if data.len() <= HEADER_BYTES || rs.any(data[2..9], { bits => bits > MAX_FIELD_BITS }) {
         return font
     }
+    font.ascent = data[13].to_i8().to_i32()
+    font.descent = data[14].to_i8().to_i32()
     let at = HEADER_BYTES
     while at + 2 <= data.len() && data[at + 1] >= 2 {
         let end = std.num.min(at + data[at + 1].to_u64(), data.len())
@@ -162,6 +167,14 @@ pub fn load() needs { hw.Hw } {
 
 pub fn width(face: Face, text: str) -> i32 needs { hw.Hw } {
     FONTS.at(face.index()).with({ mut f => f.width(text) })
+}
+
+pub fn extent(face: Face) -> (i32, i32) needs { hw.Hw } {
+    FONTS.at(face.index()).with({ mut f => (f.ascent, f.descent) })
+}
+
+pub fn char_width(face: Face, ch: u32) -> i32 needs { hw.Hw } {
+    FONTS.at(face.index()).with({ mut f => if f.find(ch) is .Some(i) { f.glyphs[i].advance } else { 0 } })
 }
 
 /// Draws `text` with its baseline at `y` and returns where the next character would start.

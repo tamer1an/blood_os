@@ -1,0 +1,236 @@
+/// Copies the running kernel onto another FAT partition and enters it in the firmware's boot menu.
+namespace os.install
+
+priv const FALLBACK_IMAGE: str = "\\EFI\\BOOT\\BOOTX64.EFI"
+
+/// Far above what the kernel has, far below what the heap has.
+priv const MAX_IMAGE_BYTES: u64 = 16 << 20
+
+pub enum InstallError {
+    Fs(os.fs.error.FsError)
+    NoBoot
+    ImageMissing
+    ImageTooLarge
+}
+
+priv fn error(text: str) -> os.terminal.commands.CommandOutput needs { hw.Hw } {
+    os.terminal.commands.CommandOutput.Single(text.clone(), os.terminal.theme.red())
+}
+
+priv fn fail_(move err: InstallError) -> os.terminal.commands.CommandOutput needs { hw.Hw } {
+    match err {
+        InstallError.Fs(err) => error(os.fs.error.err_text(err))
+        InstallError.NoBoot | InstallError.ImageMissing => error(os.utils.i18n.tr(common.i18n.Msg.InstallImageMissing))
+        InstallError.ImageTooLarge => error(os.utils.i18n.tr(common.i18n.Msg.InstallImageTooLarge))
+    }
+}
+
+priv fn kind_label(kind: os.fs.partition.PartitionKind) -> str needs { hw.Hw } {
+    match kind {
+        os.fs.partition.PartitionKind.Esp => os.utils.i18n.tr(common.i18n.Msg.PartEsp)
+        os.fs.partition.PartitionKind.BasicData => os.utils.i18n.tr(common.i18n.Msg.PartBasic)
+        os.fs.partition.PartitionKind.Recovery => os.utils.i18n.tr(common.i18n.Msg.PartRecovery)
+        os.fs.partition.PartitionKind.Msr => os.utils.i18n.tr(common.i18n.Msg.PartMsr)
+        os.fs.partition.PartitionKind.Fat | os.fs.partition.PartitionKind.Other => os.utils.i18n.tr(common.i18n.Msg.PartOther)
+    }
+}
+
+priv fn drive_letter(id: u8) -> u32 {
+    0x41 + (id % 26).to_u32()
+}
+
+priv fn target_line(candidate: os.install.target.Candidate) -> str needs { hw.Hw } {
+    let letter = drive_letter(candidate.drive_id)
+    "  [${std.text.from_scalar(letter)}] ${kind_label(candidate.partition.kind)} @${candidate.partition.start_lba}, ${candidate.partition.sectors / 2048} MiB"
+}
+
+priv fn whole_disk_hint(letters: str) -> os.terminal.commands.CommandOutput needs { hw.Hw } {
+    os.terminal.commands.CommandOutput.Multiple([
+        ("${os.utils.i18n.tr(common.i18n.Msg.InstallWholeDisk)} ${letters}", os.terminal.theme.red()),
+        (os.utils.i18n.tr(common.i18n.Msg.InstallWholeDiskHint), os.terminal.theme.overlay()),
+    ])
+}
+
+priv fn whole_disk_letters(ids: [u8]) -> str {
+    rs.join([std.text.from_scalar(drive_letter((x1))) for x1 in ids], ", ")
+}
+
+priv fn missing_target(vfs: os.fs.vfs.VfsManager, id: u8) -> os.terminal.commands.CommandOutput needs { hw.Hw } {
+    if os.install.target.whole_disk(vfs, id) {
+        whole_disk_hint(std.text.from_scalar(drive_letter(id)))
+    } else {
+        error(os.utils.i18n.tr(common.i18n.Msg.InstallNoPartition))
+    }
+}
+
+priv fn list(vfs: os.fs.vfs.VfsManager) -> os.terminal.commands.CommandOutput needs { hw.Hw } {
+    let targets = os.install.target.candidates(vfs)
+    let lines: Vec<(str, common.palette.Rgb)> = rs.vec_of([(os.utils.i18n.tr(common.i18n.Msg.InstallTitle), os.terminal.theme.mauve())])
+    if targets.is_empty() {
+        let whole = os.install.target.whole_disk_ids(vfs)
+        if whole.is_empty() {
+            lines.push((os.utils.i18n.tr(common.i18n.Msg.InstallNoTargets), os.terminal.theme.red()))
+        } else {
+            lines.push(("${os.utils.i18n.tr(common.i18n.Msg.InstallWholeDisk)} ${whole_disk_letters(whole)}", os.terminal.theme.red()))
+            lines.push((os.utils.i18n.tr(common.i18n.Msg.InstallWholeDiskHint), os.terminal.theme.overlay()))
+        }
+    } else {
+        for candidate in targets {
+            lines.push((target_line(candidate), os.terminal.theme.teal()))
+        }
+    }
+    lines.push((os.utils.i18n.tr(common.i18n.Msg.InstallUsage), os.terminal.theme.overlay()))
+    os.terminal.commands.CommandOutput.Multiple(lines)
+}
+
+priv fn read_image(vfs: os.fs.vfs.VfsManager, boot_info: os.uefi.BootInfo) -> Result<Vec<u8>, InstallError> needs { hw.Hw } {
+    let id: u8 = vfs.boot_drive_id().ok_or(move InstallError.NoBoot)?
+    let drives = vfs.drives()
+    let drive: os.drivers.block.BlockDevice = rs.find(drives, { drive => drive.id == id }).ok_or(move InstallError.NoBoot)?
+    let fs: os.fs.fat.FatFs = match boot_info.boot_volume {
+        .Some(volume) if volume.start_lba > 0 => {
+            os.fs.fat.FatFs.open_at(drive, volume.start_lba, volume.sectors).map_err({ move x => InstallError.Fs(move x) })?
+        }
+        _ => os.fs.fat.FatFs.open(drive).map_err({ move x => InstallError.Fs(move x) })?
+    }
+    let path = rs.join(rs.str_split(boot_info.image_path, "/"), "\\")
+    let named = fs.read_file_path_limited(drive, path, MAX_IMAGE_BYTES)
+    let found = if named.is_ok() { named } else { fs.read_file_path_limited(drive, FALLBACK_IMAGE, MAX_IMAGE_BYTES) }
+    let image = found.map_err({ move e => if e is .BufferTooSmall { InstallError.ImageTooLarge } else { InstallError.Fs(move e) } })?
+    if image.is_empty() {
+        return .Err(InstallError.ImageMissing)
+    }
+    .Ok(image)
+}
+
+priv fn dry_run(
+    candidate: os.install.target.Candidate,
+    drive: os.drivers.block.BlockDevice,
+    fs: os.fs.fat.FatFs,
+    image: [u8],
+    boot_info: os.uefi.BootInfo,
+) -> os.terminal.commands.CommandOutput needs { hw.Hw } {
+    let lines: Vec<(str, common.palette.Rgb)> = rs.vec_of([
+        (os.utils.i18n.tr(common.i18n.Msg.InstallDryRunTitle), os.terminal.theme.mauve()),
+        (target_line(candidate), os.terminal.theme.teal()),
+        ("  -> ${os.install.boot_entry.ENTRY_PATH}", os.terminal.theme.subtext()),
+        ("  ${image.len() / 1024} KiB", os.terminal.theme.subtext()),
+    ])
+    match fs.free_bytes(drive) {
+        .Ok(free) if free < image.len() => {
+            lines.push((os.utils.i18n.tr(common.i18n.Msg.ErrNoSpace), os.terminal.theme.red()))
+        }
+        .Ok(free) => lines.push(("${os.utils.i18n.tr(common.i18n.Msg.InstallFreePrefix)}${free / (1024u64 * 1024)} MiB", os.terminal.theme.subtext()))
+        .Err(err) => lines.push((os.fs.error.err_text(err).clone(), os.terminal.theme.red()))
+    }
+    if os.efi.RUNTIME.load() == 0 {
+        lines.push((os.utils.i18n.tr(common.i18n.Msg.InstallEntryFailed), os.terminal.theme.red()))
+    }
+    if boot_info.secure_boot is .Some(true) {
+        lines.push((os.utils.i18n.tr(common.i18n.Msg.InstallSecureBoot), os.terminal.theme.red()))
+    }
+    os.terminal.commands.CommandOutput.Multiple(lines)
+}
+
+priv fn install(
+    candidate: os.install.target.Candidate,
+    drive: os.drivers.block.BlockDevice,
+    mut fs: os.fs.fat.FatFs,
+    image: [u8],
+    boot_info: os.uefi.BootInfo,
+) -> os.terminal.commands.CommandOutput needs { hw.Hw } {
+    if fs.write_file_path(drive, os.install.boot_entry.ENTRY_PATH, image) is .Err(err) {
+        return error(os.fs.error.err_text(err))
+    }
+    let copy = fs.read_file_path_limited(drive, os.install.boot_entry.ENTRY_PATH, MAX_IMAGE_BYTES)
+    if !(copy is .Ok(bytes) && bytes == image) {
+        return error(os.utils.i18n.tr(common.i18n.Msg.InstallVerifyFailed))
+    }
+    let lines: Vec<(str, common.palette.Rgb)> = rs.vec_of([
+        (os.utils.i18n.tr(common.i18n.Msg.InstallDone), os.terminal.theme.green()),
+        (target_line(candidate), os.terminal.theme.teal()),
+    ])
+    match os.install.boot_entry.write(candidate.partition) {
+        .Some(index) => lines.push(("  Boot${rs.hex_upper(index, 4)}", os.terminal.theme.subtext()))
+        .None => lines.push((os.utils.i18n.tr(common.i18n.Msg.InstallEntryFailed), os.terminal.theme.red()))
+    }
+    if boot_info.secure_boot is .Some(true) {
+        lines.push((os.utils.i18n.tr(common.i18n.Msg.InstallSecureBoot), os.terminal.theme.red()))
+    }
+    os.terminal.commands.CommandOutput.Multiple(lines)
+}
+
+pub fn run(vfs: os.fs.vfs.VfsManager, boot_info: os.uefi.BootInfo, arg: Option<str>, check: bool) -> os.terminal.commands.CommandOutput needs { hw.Hw } {
+    let .Some(raw) = arg else {
+        return list(vfs)
+    }
+    let .Some(id) = common.command.parse_drive_id(raw) else {
+        return error(os.utils.i18n.tr(common.i18n.Msg.BadDriveNumber))
+    }
+    let .Some(candidate) = os.install.target.find(vfs, id) else {
+        return missing_target(vfs, id)
+    }
+    let drives = vfs.drives()
+    let .Some(drive) = rs.at(drives, candidate.drive_index) else {
+        return error(os.utils.i18n.tr(common.i18n.Msg.InstallNoPartition))
+    }
+    let drive: os.drivers.block.BlockDevice = drive
+    let fs: os.fs.fat.FatFs = match os.fs.fat.FatFs.open_at(drive, candidate.partition.start_lba, candidate.partition.sectors) {
+        .Ok(fs) => fs
+        .Err(err) => return error(os.fs.error.err_text(err))
+    }
+    let image: Vec<u8> = match read_image(vfs, boot_info) {
+        .Ok(image) => image
+        .Err(err) => return fail_(move err)
+    }
+    if check {
+        dry_run(candidate, drive, fs, image, boot_info)
+    } else {
+        install(candidate, drive, mut fs, image, boot_info)
+    }
+}
+
+pub fn uninstall(vfs: os.fs.vfs.VfsManager, boot_info: os.uefi.BootInfo, arg: Option<str>) -> os.terminal.commands.CommandOutput needs { hw.Hw } {
+    let .Some(raw) = arg else {
+        return error(os.utils.i18n.tr(common.i18n.Msg.InstallUsage))
+    }
+    let .Some(id) = common.command.parse_drive_id(raw) else {
+        return error(os.utils.i18n.tr(common.i18n.Msg.BadDriveNumber))
+    }
+    let .Some(candidate) = os.install.target.find(vfs, id) else {
+        return missing_target(vfs, id)
+    }
+    let drives = vfs.drives()
+    let .Some(drive) = rs.at(drives, candidate.drive_index) else {
+        return error(os.utils.i18n.tr(common.i18n.Msg.InstallNoPartition))
+    }
+    let drive: os.drivers.block.BlockDevice = drive
+    let fs: os.fs.fat.FatFs = match os.fs.fat.FatFs.open_at(drive, candidate.partition.start_lba, candidate.partition.sectors) {
+        .Ok(fs) => fs
+        .Err(err) => return error(os.fs.error.err_text(err))
+    }
+    let file_removed: bool = match fs.delete_file_path(drive, os.install.boot_entry.ENTRY_PATH) {
+        .Ok(()) => true
+        .Err(os.fs.error.FsError.NotFound) | .Err(os.fs.error.FsError.DirNotFound) => false
+        .Err(err) => return error(os.fs.error.err_text(err))
+    }
+    let entries_removed = os.install.boot_entry.remove(candidate.partition)
+    if !file_removed && entries_removed == 0 {
+        if os.efi.RUNTIME.load() == 0 {
+            return error(os.utils.i18n.tr(common.i18n.Msg.UninstallEntryLeft))
+        }
+        return error(os.utils.i18n.tr(common.i18n.Msg.UninstallNotFound))
+    }
+    let lines: Vec<(str, common.palette.Rgb)> = rs.vec_of([
+        (os.utils.i18n.tr(common.i18n.Msg.UninstallDone), os.terminal.theme.green()),
+        (target_line(candidate), os.terminal.theme.teal()),
+    ])
+    if entries_removed > 0 {
+        lines.push(("  Boot#### x${entries_removed}", os.terminal.theme.subtext()))
+    }
+    if os.efi.RUNTIME.load() == 0 {
+        lines.push((os.utils.i18n.tr(common.i18n.Msg.UninstallEntryLeft), os.terminal.theme.red()))
+    }
+    os.terminal.commands.CommandOutput.Multiple(lines)
+}
+

@@ -1,0 +1,188 @@
+/// The firmware's boot menu: `Boot####` entries and `BootOrder`.
+///
+/// Everything here is shared with other systems on the machine, so a variable is only written after it is
+/// certain what it held: "cannot be read" is not the same as "is not there".
+namespace os.install.boot_entry
+
+pub const DESCRIPTION: str = "Mind OS"
+
+pub const ENTRY_PATH: str = "\\EFI\\MindOS\\BOOTX64.EFI"
+
+priv const ENTRY_SCAN_LIMIT: u64 = 0x00FF
+
+priv const VARIABLE_LIMIT: u64 = 4096
+
+priv const LOAD_OPTION_ACTIVE: u32 = 1
+
+priv const PATH_MEDIA: u8 = 0x04
+
+priv const MEDIA_HARD_DRIVE: u8 = 0x01
+
+priv const MEDIA_FILE_PATH: u8 = 0x04
+
+priv const PATH_END: u8 = 0x7F
+
+priv const END_ENTIRE: u8 = 0xFF
+
+pub enum Variable {
+    Missing
+    Unreadable
+    Value(Vec<u8>)
+}
+
+priv fn read(name: str) -> Variable needs { hw.Hw } {
+    let got = os.efi.get_variable(name, os.efi.GLOBAL_VARIABLE, VARIABLE_LIMIT)
+    match got {
+        .Ok(data) => Variable.Value(data.clone())
+        .Err(status) => if status == os.efi.NOT_FOUND { Variable.Missing } else { Variable.Unreadable }
+    }
+}
+
+priv fn set(name: str, data: [u8]) -> bool needs { hw.Hw } {
+    os.efi.set_variable(name, os.efi.GLOBAL_VARIABLE, os.efi.VARIABLE_KEPT, data) == os.efi.SUCCESS
+}
+
+priv fn entry_name(index: u64) -> str {
+    "Boot${rs.hex_upper(index, 4)}"
+}
+
+/// Where the description lies: it follows the attributes and the path length, closed by a zero.
+priv fn description_span(data: [u8]) -> Option<(u64, u64)> {
+    let end: u64 = 6
+    while end + 2 <= data.len() {
+        if data[end] == 0 && data[end + 1] == 0 {
+            return .Some((6, end))
+        }
+        end += 2
+    }
+    .None
+}
+
+pub fn is_mind_os(data: [u8]) -> bool {
+    let .Some((start, end)) = description_span(data) else {
+        return false
+    }
+    let expected = os.efi.utf16z(DESCRIPTION)
+    data[start..end] == expected[..expected.len() - 2]
+}
+
+/// Whether the entry's hard drive node names this very partition.
+pub fn matches_partition(data: [u8], part: os.fs.partition.PartitionInfo) -> bool {
+    let .Some((_, end)) = description_span(data) else {
+        return false
+    }
+    let path: [u8] = data[end + 2..]
+    let offset: u64 = 0
+    while offset + 4 <= path.len() {
+        let kind = path[offset]
+        let length = std.bytes.load_u16_le(path, offset + 2).to_u64()
+        if length < 4 || offset + length > path.len() || kind == PATH_END {
+            return false
+        }
+        if kind == PATH_MEDIA && path[offset + 1] == MEDIA_HARD_DRIVE && length >= 42 {
+            return path[offset + 4..offset + 40] == hard_drive_fields(part)
+        }
+        offset += length
+    }
+    false
+}
+
+/// Number, start, size and signature of the partition, as the hard drive node holds them.
+priv fn hard_drive_fields(part: os.fs.partition.PartitionInfo) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(36)
+    out.push_bytes(rs.to_le_bytes_u32(part.number))
+    out.push_bytes(rs.to_le_bytes_u64(part.start_lba.to_u64()))
+    out.push_bytes(rs.to_le_bytes_u64(part.sectors.to_u64()))
+    out.push_bytes(part.signature)
+    out
+}
+
+priv fn push_u16(mut out: Vec<u8>, value: u64) {
+    out.push_bytes(rs.to_le_bytes_u16(value.to_u16()))
+}
+
+priv fn device_path(part: os.fs.partition.PartitionInfo) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(96)
+    out.push(PATH_MEDIA)
+    out.push(MEDIA_HARD_DRIVE)
+    push_u16(mut out, 42)
+    out.push_bytes(hard_drive_fields(part))
+    let format: u8 = if part.is_gpt { 2 } else { 1 }
+    out.push(format)
+    out.push(format)
+    let file = os.efi.utf16z(ENTRY_PATH)
+    out.push(PATH_MEDIA)
+    out.push(MEDIA_FILE_PATH)
+    push_u16(mut out, 4 + file.len())
+    out.push_bytes(file)
+    out.push_bytes([PATH_END, END_ENTIRE, 0x04, 0x00])
+    out
+}
+
+pub fn option_data(part: os.fs.partition.PartitionInfo) -> Vec<u8> {
+    let path = device_path(part)
+    let data: Vec<u8> = Vec.with_capacity(path.len() + 32)
+    data.push_bytes(rs.to_le_bytes_u32(LOAD_OPTION_ACTIVE))
+    push_u16(mut data, path.len())
+    data.push_bytes(os.efi.utf16z(DESCRIPTION))
+    data.push_bytes(path)
+    data
+}
+
+/// Our entry for the partition if there is one, else the first free number.
+priv fn find_slot(part: os.fs.partition.PartitionInfo) -> Option<u64> needs { hw.Hw } {
+    let free: Option<u64> = .None
+    for index in 0..ENTRY_SCAN_LIMIT + 1 {
+        match read(entry_name(index)) {
+            Variable.Value(data) => if is_mind_os(data) && matches_partition(data, part) {
+                return .Some(index)
+            }
+            Variable.Missing => if free.is_none() {
+                free = .Some(index)
+            }
+            Variable.Unreadable => {}
+        }
+    }
+    free
+}
+
+/// The order without `index`, and with it in front when `add` is set.
+pub fn reorder(order: [u8], index: u64, add: bool) -> Vec<u8> {
+    let own = rs.to_le_bytes_u16(index.to_u16())
+    let out: Vec<u8> = Vec.with_capacity(order.len() + 2)
+    if add {
+        out.push_bytes(own)
+    }
+    for i in 0..order.len() / 2 {
+        let entry = order[i * 2..i * 2 + 2]
+        if entry != own {
+            out.push_bytes(entry)
+        }
+    }
+    out
+}
+
+priv fn write_order(index: u64, add: bool) -> bool needs { hw.Hw } {
+    match read("BootOrder") {
+        Variable.Unreadable => false
+        Variable.Missing => !add || set("BootOrder", reorder([], index, true))
+        Variable.Value(order) => set("BootOrder", reorder(order, index, add))
+    }
+}
+
+pub fn write(part: os.fs.partition.PartitionInfo) -> Option<u64> needs { hw.Hw } {
+    let index = find_slot(part)?
+    if set(entry_name(index), option_data(part)) && write_order(index, true) { .Some(index) } else { .None }
+}
+
+pub fn remove(part: os.fs.partition.PartitionInfo) -> u64 needs { hw.Hw } {
+    let removed: u64 = 0
+    for index in 0..ENTRY_SCAN_LIMIT + 1 {
+        let entry = read(entry_name(index))
+        if entry is Variable.Value(data) && is_mind_os(data) && matches_partition(data, part) && set(entry_name(index), []) {
+            let _ = write_order(index, false)
+            removed += 1
+        }
+    }
+    removed
+}

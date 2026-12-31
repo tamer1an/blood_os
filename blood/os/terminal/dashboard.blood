@@ -1,0 +1,674 @@
+/// The start page of the recovery console: what the machine has, and buttons for common commands.
+namespace os.terminal.dashboard
+
+pub const PROMPT: str = "mind_kernel> "
+
+priv const BOOT_VALUE: str = "UEFI x86_64"
+
+priv const EVENT_ROWS: u64 = 3
+
+priv const STORAGE_ROWS: u64 = 4
+
+@derive(Copy, Eq)
+pub enum MenuKind {
+    Drives
+    Lang
+}
+
+@derive(Copy)
+pub enum MenuAction {
+    Drive(u8)
+    Lang(common.i18n.Lang)
+}
+
+pub struct MenuItem {
+    pub label: str
+    pub action: MenuAction
+    pub active: bool
+}
+
+pub struct Menu {
+    pub kind: MenuKind
+    pub chip_index: u64
+    pub items: Vec<MenuItem>
+    pub hover: Option<u64>
+}
+
+pub struct MenuRect {
+    pub x: i32
+    pub y: i32
+    pub w: i32
+    pub h: i32
+    pub row: i32
+    pub pad: i32
+}
+
+pub fn header_baseline(ui: os.ui.Metrics) -> i32 {
+    ui.scale(38)
+}
+
+pub fn separator_y(ui: os.ui.Metrics) -> i32 {
+    ui.scale(66)
+}
+
+pub fn header_height(ui: os.ui.Metrics) -> i32 {
+    separator_y(ui) + 2
+}
+
+priv fn chip_specs() -> [(str, os.terminal.chip_layout.ChipAction); 6] needs { hw.Hw } {
+    [
+        (os.utils.i18n.tr(common.i18n.Msg.ChipStart), os.terminal.chip_layout.ChipAction.Command("start")),
+        (os.utils.i18n.tr(common.i18n.Msg.ChipDrives), os.terminal.chip_layout.ChipAction.Drives.clone()),
+        (os.utils.i18n.tr(common.i18n.Msg.ChipLang), os.terminal.chip_layout.ChipAction.Lang.clone()),
+        (os.utils.i18n.tr(common.i18n.Msg.ChipLog), os.terminal.chip_layout.ChipAction.Command("log")),
+        (os.utils.i18n.tr(common.i18n.Msg.ChipHelp), os.terminal.chip_layout.ChipAction.Command("help")),
+        (os.utils.i18n.tr(common.i18n.Msg.ChipAbout), os.terminal.chip_layout.ChipAction.Command("about")),
+    ]
+}
+
+pub fn layout(ui: os.ui.Metrics, screen_w: i32, screen_h: i32) -> os.terminal.chip_layout.Layout needs { hw.Hw } {
+    let margin = std.num.max(ui.scale(3), 2)
+    let specs = chip_specs()
+    let pad = ui.scale(10)
+    let gap = ui.scale(10)
+    let height = ui.line_height() + ui.scale(12)
+    let widths: Vec<i32> = [ui.terminal_text_width((x1.0)) + pad * 2 for x1 in specs]
+    let total: i32 = rs.sum_i32(widths) + gap * (widths.len().to_i32() - 1)
+    let x = (screen_w - total) / 2
+    let y = os.ui.prompt_baseline(ui, screen_h) - ui.line_height() - ui.scale(8) - height
+    let chips: Vec<os.terminal.chip_layout.Chip> = Vec.with_capacity(specs.len())
+    for index in 0..specs.len() {
+        let (label, action) = specs[index]
+        chips.push(os.terminal.chip_layout.Chip {
+            label: label.clone(),
+            action: action.clone(),
+            text_w: widths[index] - pad * 2,
+            rect: os.terminal.chip_layout.Rect.new(x, y, widths[index], height),
+        })
+        x += widths[index] + gap
+    }
+    let home_text_w = ui.terminal_text_width(os.utils.i18n.tr(common.i18n.Msg.DashboardChip))
+    let home_h = ui.line_height() + ui.scale(10)
+    let home_w = home_text_w + ui.scale(16) * 2
+    let baseline = header_baseline(ui)
+    let home_x = (screen_w - home_w) / 2
+    let home_y = baseline - home_h / 2 - ui.line_height() / 2 + ui.scale(2)
+    os.terminal.chip_layout.Layout {
+        chips,
+        home: os.terminal.chip_layout.Rect.new(home_x, home_y, home_w, home_h),
+        home_text_w,
+        margin,
+    }
+}
+
+pub fn menu_rect(ui: os.ui.Metrics, screen_w: i32, chip: os.terminal.chip_layout.Chip, items: [MenuItem]) -> MenuRect needs { hw.Hw } {
+    let pad = ui.scale(8)
+    let row = ui.line_height() + ui.scale(8)
+    let margin = ui.scale(24)
+    let w = chip.rect.w
+    for item in items {
+        w = std.num.max(w, ui.terminal_text_width(item.label) + pad * 2 + ui.scale(10))
+    }
+    let w = std.num.max(std.num.min(w, screen_w - margin * 2), ui.scale(80))
+    let h = row * items.len().to_i32() + pad * 2
+    let x = std.num.max(std.num.min(chip.rect.x, screen_w - margin - w), margin)
+    let y = std.num.max((chip.rect.y - h - ui.scale(6)), header_height(ui) + ui.scale(8))
+    MenuRect { x, y, w, h, row, pad }
+}
+
+pub fn menu_item_at(rect: MenuRect, x: i32, y: i32, items: u64) -> Option<u64> {
+    if x < rect.x || x >= rect.x + rect.w {
+        return .None
+    }
+    let top = rect.y + rect.pad
+    let bottom = top + rect.row * items.to_i32()
+    if y < top || y >= bottom {
+        return .None
+    }
+    .Some(((y - top) / rect.row).to_u64())
+}
+
+priv fn paint_corner_frame(display: os.drivers.display.KernelDisplay, ui: os.ui.Metrics, screen_w: i32) needs { hw.Hw } {
+    if !os.terminal.theme.active().hud_frame {
+        return
+    }
+    let stroke = thin(ui)
+    let edge = std.num.max(ui.scale(16), 10)
+    let top = std.num.max(ui.scale(8), 4)
+    let side = std.num.max(ui.scale(58), 34)
+    let span = std.num.min(ui.scale(144), std.num.max((screen_w - edge * 2 - ui.scale(48)), 24))
+    let notch = std.num.min(ui.scale(18), side / 2)
+    let right = screen_w - edge
+    let (main, dim) = (os.terminal.theme.border(), os.terminal.theme.accent_dim())
+    for (x, inward) in [(edge, 1i32), (right, -1i32)] {
+        display.line(x, top, x + inward * span, top, stroke, main)
+        display.line(x, top, x, top + side, stroke, main)
+        display.line(x + inward * span, top, x + inward * (span + notch), top + notch, stroke, dim)
+    }
+    let (bar_w, bar_h) = (std.num.max(ui.scale(22), 1), std.num.max(ui.scale(2), 1))
+    let bar_y = top + ui.scale(12)
+    display.fill_rect(edge + ui.scale(12), bar_y, bar_w, bar_h, dim)
+    display.fill_rect(right - ui.scale(12) - bar_w, bar_y, bar_w, bar_h, dim)
+}
+
+pub fn paint_header(
+    display: os.drivers.display.KernelDisplay,
+    ui: os.ui.Metrics,
+    screen_w: i32,
+    hover: Option<os.terminal.chip_layout.Hover>,
+    layout: os.terminal.chip_layout.Layout,
+    home_visible: bool,
+    ram: Option<str>,
+) needs { hw.Hw } {
+    let margin = ui.scale(40)
+    let baseline = header_baseline(ui)
+    let separator = separator_y(ui)
+    display.fill_background_rect(0, 0, screen_w, separator + 2)
+    paint_corner_frame(display, ui, screen_w)
+    let clock = clock_text(os.utils.cmos.seconds_of_day())
+    text(display, ui, clock, margin, baseline, os.terminal.theme.teal())
+    let day: str = os.utils.cmos.now().map({ move now => os.utils.i18n.tr(weekday_msg(common.math.weekday(now.year.to_u32(), now.month.to_u32(), now.day.to_u32()))) }).unwrap_or("")
+    let day_x = margin + ui.terminal_text_width(clock) + ui.scale(18)
+    text(display, ui, day, day_x, baseline, os.terminal.theme.text())
+    let title: str = "Mind OS ${os.utils.buildinfo.VERSION}"
+    let title_x = screen_w - margin - ui.terminal_text_width(title)
+    text(display, ui, title, title_x, baseline, os.terminal.theme.teal())
+    if ram is .Some(ram) {
+        let ram_x = title_x - ui.scale(24) - ui.terminal_text_width(ram)
+        let day_w = ui.terminal_text_width(day)
+        if ram_x > day_x + day_w + ui.scale(16) {
+            text(display, ui, ram, ram_x, baseline, os.terminal.theme.overlay())
+        }
+    }
+    if !home_visible {
+        display.fill_rect(margin, separator, std.num.max(screen_w - margin * 2, 1), 1, os.terminal.theme.border())
+        return
+    }
+    let home = os.utils.i18n.tr(common.i18n.Msg.DashboardChip)
+    let home_x = (screen_w - layout.home_text_w) / 2
+    let home_hover = hover == .Some(os.terminal.chip_layout.Hover.Home)
+    if home_hover {
+        let (radius, home) = (std.num.clamp(ui.scale(8), 4, 10), layout.home)
+        display.fill_round(home.x, home.y, home.w, home.h, radius, os.terminal.theme.selection())
+        display.stroke_round(home.x, home.y, home.w, home.h, radius, thin(ui), os.terminal.theme.teal())
+    }
+    text(display, ui, home, home_x, baseline, if home_hover {
+        os.terminal.theme.teal()
+    } else {
+        os.terminal.theme.lavender()
+    })
+    if !home_hover {
+        display.fill_rect(home_x, baseline + ui.scale(4), std.num.max(layout.home_text_w, 1), 1, os.terminal.theme.surface2())
+    }
+    display.fill_rect(margin, separator, std.num.max(screen_w - margin * 2, 1), 1, os.terminal.theme.border())
+}
+
+pub fn paint(
+    display: os.drivers.display.KernelDisplay,
+    ui: os.ui.Metrics,
+    screen_w: i32,
+    screen_h: i32,
+    host: os.terminal.Host,
+    layout: os.terminal.chip_layout.Layout,
+    menu: Option<Menu>,
+    hover: Option<os.terminal.chip_layout.Hover>,
+) needs { hw.Hw } {
+    let row = ui.line_height() + ui.scale(4)
+    let head = ui.line_height() + ui.scale(10)
+    let gap_base = ui.scale(14)
+    let hint_baseline = rs.first(layout.chips).map({ move chip => chip.rect.y }).unwrap_or_else({ => os.ui.prompt_baseline(ui, screen_h) }) - ui.scale(18)
+    let body_bottom = hint_baseline - row
+    let available = body_bottom - os.ui.body_top(ui)
+    let margin = ui.scale(40)
+    let icon = std.num.clamp(ui.scale(22), 12, 26)
+    let label_x = margin + icon + ui.scale(14)
+    let value_x = margin + ui.scale(250)
+    let right_x = screen_w * 54 / 100
+    let value_w = std.num.max((right_x - value_x - ui.scale(24)), ui.scale(40))
+    let usb_w = std.num.max((value_x - label_x - ui.scale(24)), ui.scale(40))
+    let event_w = std.num.max((screen_w - margin - value_x), ui.scale(40))
+    let v1 = host.vfs.drives()
+    let drives: Vec<os.drivers.block.BlockDevice> = [x1.clone() for x1 in v1 if x1.is_online()]
+    let usb = os.drivers.usb.dashboard_stats()
+    let removable = [d.id for d in drives if d.is_removable()].len()
+    let recent = os.utils.events.recent(EVENT_ROWS)
+    let threads_count = host.cpu.logical_threads()
+    let threads = common.format.format_u32(threads_count).clone()
+    threads.push(os.utils.i18n.plural(threads_count, common.i18n.Msg.ThreadsOne, common.i18n.Msg.ThreadsFew, common.i18n.Msg.ThreadsMany))
+    let ram = os.utils.math.format_size(host.boot.total_bytes())
+    let system_rows: [(str, Vec<str>, Option<str>); 4] = [
+        (os.utils.i18n.tr(common.i18n.Msg.LabelCpu), wrapped(ui, host.cpu.brand_str(), value_w), .Some(threads)),
+        (os.utils.i18n.tr(common.i18n.Msg.LabelRam), wrapped(ui, ram, value_w), .None),
+        (os.utils.i18n.tr(common.i18n.Msg.LabelBoot), wrapped(ui, BOOT_VALUE, value_w), .None),
+        (os.utils.i18n.tr(common.i18n.Msg.LabelBuild), wrapped(ui, os.utils.buildinfo.short_hash(), value_w), .None),
+    ]
+    let system_row_count: u64 = rs.sum_u64([(x3.1).len() for x3 in system_rows])
+    let controllers: str = if usb.controllers.is_empty() {
+        os.utils.i18n.tr(common.i18n.Msg.UsbNoControllers).clone()
+    } else {
+        let line: str = rs.empty_str()
+        for index in 0..usb.controllers.len() {
+            let name = usb.controllers[index]
+            if index > 0 {
+                line.push(" + ")
+            }
+            line.push(name)
+        }
+        if usb.devices > 0 {
+            line.push("  |  ")
+            line.push(common.format.format_u32(usb.devices.to_u32()))
+            line.push(os.utils.i18n.plural(usb.devices.to_u32(), common.i18n.Msg.UsbDevicesOne, common.i18n.Msg.UsbDevicesFew, common.i18n.Msg.UsbDevicesMany))
+        }
+        line
+    }
+    let controller_lines = wrapped(ui, controllers, usb_w)
+    let kinds: Vec<str> = Vec.new()
+    push_kind(mut kinds, os.utils.i18n.tr(common.i18n.Msg.UsbKeyboard), usb.keyboards)
+    push_kind(mut kinds, os.utils.i18n.tr(common.i18n.Msg.UsbMouse), usb.mice)
+    push_kind(mut kinds, os.utils.i18n.tr(common.i18n.Msg.UsbStorage), removable)
+    push_kind(mut kinds, os.utils.i18n.tr(common.i18n.Msg.UsbHub), usb.hubs)
+    let kinds: str = if kinds.is_empty() {
+        os.utils.i18n.tr(common.i18n.Msg.UsbNone).clone()
+    } else {
+        rs.join(kinds, "  |  ")
+    }
+    let kind_lines = wrapped(ui, kinds, usb_w)
+    let usb_rows = controller_lines.len() + kind_lines.len()
+    let model_lines: Vec<Vec<str>> = [wrapped(ui, x5.model, value_w) for x5 in drives]
+    let event_lines: Vec<Vec<str>> = [wrapped(ui, (x6).text.resolve(), event_w) for x6 in recent]
+    let shown_drives = std.num.min(drives.len(), STORAGE_ROWS)
+    let shown_events = std.num.min(recent.len(), EVENT_ROWS)
+    while height(ui, system_row_count + usb_rows + storage_rows(model_lines, shown_drives) + event_rows(event_lines, shown_events), gap_base) > available && (shown_drives > 0 || shown_events > 0) {
+        if shown_drives > 0 {
+            shown_drives -= 1
+        } else {
+            shown_events -= 1
+        }
+    }
+    let used = height(ui, system_row_count + usb_rows + storage_rows(model_lines, shown_drives) + event_rows(event_lines, shown_events), gap_base)
+    let spare = std.num.max((available - used), 0)
+    let gap = gap_base + std.num.min((spare / 3), row)
+    let top = os.ui.body_top(ui)
+    section(display, ui, margin, label_x, top, head, icon, Icon.System, os.utils.i18n.tr(common.i18n.Msg.SectionSystem))
+    top += head
+    for (label, lines, right) in system_rows {
+        for index in 0..lines.len() {
+            let line = lines[index]
+            let baseline = top + index.to_i32() * row + ui.line_height()
+            if index == 0 {
+                text(display, ui, label, label_x, baseline, os.terminal.theme.label())
+                if right is .Some(right) {
+                    text(display, ui, right, right_x, baseline, os.terminal.theme.subtext())
+                }
+            }
+            text(display, ui, line, value_x, baseline, os.terminal.theme.text())
+        }
+        top += row * lines.len().to_i32()
+    }
+    top += gap
+    section(display, ui, margin, label_x, top, head, icon, Icon.Storage, os.utils.i18n.tr(common.i18n.Msg.SectionStorage))
+    top += head
+    let active_id: Option<u8> = host.vfs.current_drive().map({ move drive => drive.id })
+    if drives.is_empty() {
+        text(display, ui, os.utils.i18n.tr(common.i18n.Msg.StorageOffline), label_x, top + ui.line_height(), os.terminal.theme.label())
+        top += row
+    } else {
+        for index in 0..std.num.min(drives.len(), shown_drives) {
+            let drive = drives[index]
+            let lines: Vec<str> = model_lines[index].clone()
+            let active = active_id == .Some(drive.id)
+            let letter_color = if active {
+                os.terminal.theme.green()
+            } else {
+                os.terminal.theme.teal()
+            }
+            let model_color = if active {
+                os.terminal.theme.green()
+            } else {
+                os.terminal.theme.text()
+            }
+            let letter: str = rs.empty_str()
+            letter.push_scalar(('A' + drive.id % 26).to_u32())
+            letter.push_scalar(':')
+            let size_text = os.utils.math.format_size(drive.size_mb().to_u64() * 1024 * 1024)
+            for line_index in 0..lines.len() {
+                let line = lines[line_index]
+                let baseline = top + line_index.to_i32() * row + ui.line_height()
+                if line_index == 0 {
+                    text(display, ui, letter, label_x, baseline, letter_color)
+                    text(display, ui, size_text, right_x, baseline, os.terminal.theme.subtext())
+                }
+                text(display, ui, line.clone(), value_x, baseline, model_color)
+            }
+            top += row * lines.len().to_i32()
+        }
+        if drives.len() > shown_drives {
+            let baseline = top + ui.line_height()
+            let more = "+"
+            more.push(common.format.format_u32((drives.len() - shown_drives).to_u32()))
+            more.push(os.utils.i18n.tr(common.i18n.Msg.StorageMoreSuffix))
+            text(display, ui, more, label_x, baseline, os.terminal.theme.label())
+            top += row
+        }
+    }
+    top += gap
+    section(display, ui, margin, label_x, top, head, icon, Icon.Usb, os.utils.i18n.tr(common.i18n.Msg.SectionUsb))
+    top += head
+    for line in controller_lines {
+        text(display, ui, line, label_x, top + ui.line_height(), os.terminal.theme.text())
+        top += row
+    }
+    for line in kind_lines {
+        text(display, ui, line, label_x, top + ui.line_height(), os.terminal.theme.subtext())
+        top += row
+    }
+    top += gap
+    section(display, ui, margin, label_x, top, head, icon, Icon.Events, os.utils.i18n.tr(common.i18n.Msg.SectionEvents))
+    top += head
+    if recent.is_empty() {
+        text(display, ui, os.utils.i18n.tr(common.i18n.Msg.EventsEmpty), label_x, top + ui.line_height(), os.terminal.theme.label())
+    } else {
+        for index in 0..std.num.min(recent.len(), shown_events) {
+            let event = recent[index]
+            let lines: Vec<str> = event_lines[index].clone()
+            let color = if event.warn {
+                os.terminal.theme.red()
+            } else {
+                os.terminal.theme.text()
+            }
+            for line_index in 0..lines.len() {
+                let line = lines[line_index]
+                let baseline = top + line_index.to_i32() * row + ui.line_height()
+                if line_index == 0 {
+                    text(display, ui, clock_text(event.secs), label_x, baseline, os.terminal.theme.label())
+                }
+                text(display, ui, line.clone(), value_x, baseline, color)
+            }
+            top += row * lines.len().to_i32()
+        }
+    }
+    if menu.is_none() {
+        let hint = os.utils.i18n.tr(common.i18n.Msg.DashboardHint)
+        let hint_x = (screen_w - ui.terminal_text_width(hint)) / 2
+        text(display, ui, hint, hint_x, hint_baseline, os.terminal.theme.label())
+    }
+    paint_chips(display, ui, layout, menu, hover, .None)
+    if menu is .Some(menu) {
+        paint_menu(display, ui, screen_w, layout, menu)
+    }
+}
+
+pub fn paint_chips_region(
+    display: os.drivers.display.KernelDisplay,
+    ui: os.ui.Metrics,
+    layout: os.terminal.chip_layout.Layout,
+    menu: Option<Menu>,
+    hover: Option<os.terminal.chip_layout.Hover>,
+    region_: os.terminal.chip_layout.Rect,
+) needs { hw.Hw } {
+    if region_.w <= 0 || region_.h <= 0 {
+        return
+    }
+    display.fill_background_rect(region_.x, region_.y, region_.w, region_.h)
+    paint_chips(display, ui, layout, menu, hover, .Some(region_))
+    display.flush_rect(region_.x, region_.y, region_.w, region_.h)
+}
+
+priv fn paint_chips(
+    display: os.drivers.display.KernelDisplay,
+    ui: os.ui.Metrics,
+    layout: os.terminal.chip_layout.Layout,
+    menu: Option<Menu>,
+    hover: Option<os.terminal.chip_layout.Hover>,
+    clip: Option<os.terminal.chip_layout.Rect>,
+) needs { hw.Hw } {
+    let radius = std.num.clamp(ui.scale(8), 4, 10)
+    let stroke = thin(ui)
+    for index in 0..layout.chips.len() {
+        let chip = layout.chips[index]
+        if (clip.map_or(false, { move clip => !chip.rect.expand(stroke).intersects(clip) })) {
+            continue
+        }
+        let open = menu is .Some(shown) && shown.chip_index == index
+        let hovered = hover == .Some(os.terminal.chip_layout.Hover.Chip(index))
+        let r = chip.rect
+        let back = if hovered { os.terminal.theme.selection() } else { os.terminal.theme.surface() }
+        let edge = if open || hovered { os.terminal.theme.teal() } else { os.terminal.theme.border() }
+        display.fill_round(r.x, r.y, r.w, r.h, radius, back)
+        display.stroke_round(r.x, r.y, r.w, r.h, radius, stroke, edge)
+        let text_x = chip.rect.x + (chip.rect.w - chip.text_w) / 2
+        let baseline = chip.rect.y + chip.rect.h / 2 + ui.line_height() / 2 - ui.scale(2)
+        text(display, ui, chip.label, text_x, baseline, if open || hovered {
+            os.terminal.theme.teal()
+        } else {
+            os.terminal.theme.text()
+        })
+    }
+}
+
+priv fn paint_menu(
+    display: os.drivers.display.KernelDisplay,
+    ui: os.ui.Metrics,
+    screen_w: i32,
+    layout: os.terminal.chip_layout.Layout,
+    menu: Menu,
+) needs { hw.Hw } {
+    let .Some(chip) = rs.at(layout.chips, menu.chip_index) else {
+        return
+    }
+    let rect = menu_rect(ui, screen_w, chip, menu.items)
+    let radius = std.num.clamp(ui.scale(8), 4, 10)
+    let stroke = thin(ui)
+    display.fill_round(rect.x, rect.y, rect.w, rect.h, radius, os.terminal.theme.surface())
+    display.stroke_round(rect.x, rect.y, rect.w, rect.h, radius, stroke, os.terminal.theme.border())
+    for index in 0..menu.items.len() {
+        paint_menu_item(display, ui, rect, menu, index)
+    }
+}
+
+pub fn menu_row_rect(ui: os.ui.Metrics, rect: MenuRect, index: u64) -> os.terminal.chip_layout.Rect {
+    let inset = thin(ui)
+    let row_top = rect.y + rect.pad + index.to_i32() * rect.row
+    os.terminal.chip_layout.Rect.new(rect.x + inset, row_top, std.num.max((rect.w - inset * 2), 1), rect.row)
+}
+
+pub fn paint_menu_rows(
+    display: os.drivers.display.KernelDisplay,
+    ui: os.ui.Metrics,
+    screen_w: i32,
+    layout: os.terminal.chip_layout.Layout,
+    menu: Menu,
+    region_: os.terminal.chip_layout.Rect,
+) needs { hw.Hw } {
+    let .Some(chip) = rs.at(layout.chips, menu.chip_index) else {
+        return
+    }
+    let rect = menu_rect(ui, screen_w, chip, menu.items)
+    for index in 0..menu.items.len() {
+        if menu_row_rect(ui, rect, index).intersects(region_) {
+            paint_menu_item(display, ui, rect, menu, index)
+        }
+    }
+}
+
+priv fn paint_menu_item(
+    display: os.drivers.display.KernelDisplay,
+    ui: os.ui.Metrics,
+    rect: MenuRect,
+    menu: Menu,
+    index: u64,
+) needs { hw.Hw } {
+    let .Some(item) = rs.at(menu.items, index) else {
+        return
+    }
+    let row = menu_row_rect(ui, rect, index)
+    let fill = if menu.hover == .Some(index) {
+        os.terminal.theme.selection()
+    } else {
+        os.terminal.theme.surface()
+    }
+    display.fill_rect(row.x, row.y, row.w, row.h, fill)
+    let baseline = row.y + row.h / 2 + ui.line_height() / 2 - ui.scale(2)
+    let color = if item.active {
+        os.terminal.theme.green()
+    } else {
+        os.terminal.theme.text()
+    }
+    let max_px = std.num.max((rect.w - rect.pad * 3), ui.scale(20))
+    text(display, ui, fit_text(ui, item.label, max_px), rect.x + rect.pad, baseline, color)
+    if item.active {
+        let dot = std.num.clamp(ui.scale(3), 2, 4)
+        let dot_x = rect.x + rect.w - rect.pad - dot
+        let dot_y = row.y + (row.h - dot) / 2
+        display.fill_circle(dot_x, dot_y, dot, os.terminal.theme.green())
+    }
+}
+
+/// Height of the four sections with `rows` lines between them.
+priv fn height(ui: os.ui.Metrics, rows: u64, gap: i32) -> i32 {
+    let (row, head) = (ui.line_height() + ui.scale(4), ui.line_height() + ui.scale(10))
+    head * 4 + row * rows.to_i32() + gap * 3
+}
+
+priv fn rows_of(texts: [Vec<str>], shown: u64) -> u64 {
+    rs.sum_u64([texts[i].len() for i in 0..std.num.min(texts.len(), shown)])
+}
+
+/// One line says that there are no drives, or how many are not shown.
+priv fn storage_rows(models: [Vec<str>], shown: u64) -> u64 {
+    if models.is_empty() { 1 } else { rows_of(models, shown) + rs.bool_u64(models.len() > shown) }
+}
+
+priv fn event_rows(texts: [Vec<str>], shown: u64) -> u64 {
+    if texts.is_empty() { 1 } else { rows_of(texts, shown) }
+}
+
+priv fn wrapped(ui: os.ui.Metrics, text: str, max_px: i32) -> Vec<str> needs { hw.Hw } {
+    os.utils.text.wrap_px(text, max_px, { ch => ui.terminal_char_w(ch) })
+}
+
+priv fn push_kind(mut kinds: Vec<str>, name: str, count: u64) {
+    if count == 0 {
+        return
+    }
+    let entry = name.clone()
+    if count > 1 {
+        entry.push(" x")
+        entry.push(common.format.format_u32(count.to_u32()))
+    }
+    kinds.push(move entry)
+}
+
+priv fn text(
+    display: os.drivers.display.KernelDisplay,
+    ui: os.ui.Metrics,
+    value: str,
+    x: i32,
+    baseline: i32,
+    color: common.palette.Rgb,
+) needs { hw.Hw } {
+    let _ = os.font.draw(display, ui.face(), x, baseline, value, color)
+}
+
+priv fn fit_text(ui: os.ui.Metrics, value: str, max_px: i32) -> str needs { hw.Hw } {
+    if ui.terminal_text_width(value) <= max_px {
+        return value.clone()
+    }
+    let ellipsis = "..."
+    let reserve = ui.terminal_text_width(ellipsis)
+    let out: str = rs.empty_str()
+    let px = 0
+    for ch in rs.str_chars(value) {
+        px += ui.terminal_char_w(ch)
+        if px + reserve > max_px {
+            break
+        }
+        out.push_scalar(ch)
+    }
+    "${out.trim_end()}${ellipsis}"
+}
+
+priv fn clock_text(secs: u32) -> str {
+    let out: str = rs.empty_str()
+    out.push(common.format.format_u32_padded(secs / 3600))
+    out.push_scalar(':')
+    out.push(common.format.format_u32_padded(secs / 60 % 60))
+    out
+}
+
+priv fn weekday_msg(index: u8) -> common.i18n.Msg {
+    match index {
+        1 => common.i18n.Msg.WeekdayMon
+        2 => common.i18n.Msg.WeekdayTue
+        3 => common.i18n.Msg.WeekdayWed
+        4 => common.i18n.Msg.WeekdayThu
+        5 => common.i18n.Msg.WeekdayFri
+        6 => common.i18n.Msg.WeekdaySat
+        _ => common.i18n.Msg.WeekdaySun
+    }
+}
+
+@derive(Copy)
+pub enum Icon {
+    System
+    Storage
+    Usb
+    Events
+}
+
+priv fn section(
+    display: os.drivers.display.KernelDisplay,
+    ui: os.ui.Metrics,
+    margin: i32,
+    label_x: i32,
+    top: i32,
+    head: i32,
+    icon: i32,
+    kind: Icon,
+    title: str,
+) needs { hw.Hw } {
+    let icon_top = top + (head - icon) / 2
+    paint_icon(display, kind, margin, icon_top, icon)
+    text(display, ui, title, label_x, top + ui.line_height(), os.terminal.theme.teal())
+}
+
+priv fn paint_icon(display: os.drivers.display.KernelDisplay, kind: Icon, x: i32, y: i32, size: i32) needs { hw.Hw } {
+    let t = if size >= 18 { 2 } else { 1 }
+    let color = os.terminal.theme.teal()
+    match kind {
+        Icon.System => {
+            display.stroke_round(x, y, size, size, 3, t, color)
+            let inner = std.num.max(size / 3, 2)
+            let at = (size - size / 3) / 2
+            display.stroke_rect(x + at, y + at, inner, inner, std.num.min(t, inner / 2), color)
+        }
+        Icon.Storage => {
+            let bay = std.num.max(size / 3, 3)
+            for index in 0..3i32 {
+                display.stroke_round(x, y + index * bay, size, std.num.max(bay - 2, 2), 2, t, color)
+            }
+        }
+        Icon.Usb => {
+            let cx = x + size / 2
+            let branch = size / 3
+            display.line(cx, y + size, cx, y + size / 6, t, color)
+            display.line(cx, y + size / 6, cx - size / 4, y + size / 3, t, color)
+            display.line(cx, y + size / 6, cx + size / 4, y + size / 3, t, color)
+            display.line(cx, y + size / 2, cx - branch, y + size / 2 - branch / 2, t, color)
+            display.line(cx, y + size * 2 / 3, cx + branch, y + size * 2 / 3 - branch / 2, t, color)
+            display.fill_circle(cx - branch - 1, y + size / 2 - branch / 2 - 1, 3, color)
+        }
+        Icon.Events => {
+            display.stroke_round(x, y, size, size, 2, t, color)
+            display.line(x, y + size / 3, x + size - 1, y + size / 3, t, color)
+            for dx in [size / 3, size * 2 / 3] {
+                display.fill_rect(x + dx, y + size * 2 / 3, 2, 2, color)
+            }
+        }
+    }
+}
+
+/// Outlines are one pixel wide, or two on large screens.
+priv fn thin(ui: os.ui.Metrics) -> i32 {
+    if ui.large_fonts() { 2 } else { 1 }
+}

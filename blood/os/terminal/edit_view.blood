@@ -1,0 +1,291 @@
+/// The full-screen text editor of the console, for the `edit` command and for programs that ask for it.
+namespace os.terminal.edit_view
+
+pub struct EditSession {
+    pub owner: os.user.table.Owner
+    pub context: os.fs.context.FsContext
+}
+
+/// Opens the editor, or says why the file cannot be edited.
+priv fn os.terminal.KernelTerminal.show_editor(mut this: os.terminal.KernelTerminal, move path: str, content: [u8]) -> Result<(), os.terminal.editor.EditorError> needs { hw.Hw } {
+    let made = os.terminal.editor.Editor.from_bytes(move path, content)
+    match made {
+        .Ok(opened) => {
+            let editor = opened.clone()
+            let _ = editor.ensure_visible(this.editor_rows())
+            this.editor = .Some(editor)
+            this.editor_notice = .None
+            this.editor_esc_pending = false
+            this.menu = .None
+            this.mark_hover(.None)
+            this.dirty.full = true
+            .Ok(())
+        }
+        .Err(why) => {
+            let msg = if why == os.terminal.editor.EditorError.TooLarge { common.i18n.Msg.EditorTooLarge } else { common.i18n.Msg.EditorBinary }
+            this.push_line(os.utils.i18n.tr(msg), os.terminal.theme.red())
+            .Err(why)
+        }
+    }
+}
+
+pub fn os.terminal.KernelTerminal.open_editor(mut this: os.terminal.KernelTerminal, move path: str, content: [u8]) needs { hw.Hw } {
+    let _ = this.show_editor(move path, content)
+}
+
+pub fn os.terminal.KernelTerminal.start_user_edit(mut this: os.terminal.KernelTerminal, job: os.user.edit.Job) needs { hw.Hw } {
+    match this.show_editor(job.path.clone(), job.content) {
+        .Ok(()) => { this.edit_session = .Some(EditSession { owner: job.owner, context: job.context.clone() }) }
+        .Err(why) => {
+            let code = if why == os.terminal.editor.EditorError.TooLarge { os.user.abi.EFBIG } else { os.user.abi.EINVAL }
+            os.user.sched.wake_edit(job.owner, os.user.abi.errno(code))
+        }
+    }
+}
+
+pub fn os.terminal.KernelTerminal.text_editor_active(this: os.terminal.KernelTerminal) -> bool {
+    this.editor.is_some()
+}
+
+pub fn os.terminal.KernelTerminal.blink_editor(mut this: os.terminal.KernelTerminal) needs { hw.Hw } {
+    this.mark_editor(this.editor_row_rect(this.editor_row()))
+}
+
+priv fn os.terminal.KernelTerminal.editor_row(this: os.terminal.KernelTerminal) -> u64 {
+    if this.editor is .Some(editor) { editor.row() } else { 0 }
+}
+
+/// Lets the program that asked for the editor go on.
+pub fn os.terminal.KernelTerminal.finish_edit_session(mut this: os.terminal.KernelTerminal, code: u64) needs { hw.Hw } {
+    if this.edit_session.take() is .Some(session) {
+        os.user.sched.wake_edit(session.owner, code)
+    }
+}
+
+pub fn os.terminal.KernelTerminal.handle_editor_key(mut this: os.terminal.KernelTerminal, key: os.drivers.keys.Key, vfs: os.fs.vfs.VfsManager) needs { hw.Hw } {
+    if key == os.drivers.keys.Key.Save {
+        this.save_editor(vfs)
+        return
+    }
+    if key == os.drivers.keys.Key.Escape {
+        if this.editor is .Some(editor) && editor.modified() && !this.editor_esc_pending {
+            this.editor_esc_pending = true
+            this.editor_notice = .Some((os.utils.i18n.tr(common.i18n.Msg.EditorUnsaved), os.terminal.theme.lavender()))
+            this.mark_editor(this.editor_status_rect())
+            return
+        }
+        this.editor = .None
+        this.editor_notice = .None
+        this.editor_esc_pending = false
+        this.dirty.full = true
+        this.finish_edit_session(0)
+        return
+    }
+    let repeat = if key == os.drivers.keys.Key.Backspace { this.backspace_step(os.utils.timer.uptime_ms()) } else { 1 }
+    let rows = this.editor_rows()
+    let .Some(editor) = this.editor.take() else {
+        return
+    }
+    this.editor_esc_pending = false
+    this.editor_notice = .None
+    let (row, lines) = (editor.row(), editor.line_count())
+    let _ = match key {
+        os.drivers.keys.Key.Char(ch) => editor.insert_char(ch)
+        os.drivers.keys.Key.Enter => editor.newline()
+        os.drivers.keys.Key.Tab => editor.insert_spaces(4)
+        os.drivers.keys.Key.Backspace => {
+            for _ in 0..repeat {
+                let _ = editor.backspace()
+            }
+            true
+        }
+        os.drivers.keys.Key.Delete => editor.delete()
+        os.drivers.keys.Key.Left => editor.left()
+        os.drivers.keys.Key.Right => editor.right()
+        os.drivers.keys.Key.Up => editor.up()
+        os.drivers.keys.Key.Down => editor.down()
+        os.drivers.keys.Key.Home => editor.home()
+        os.drivers.keys.Key.End => editor.end()
+        os.drivers.keys.Key.Paste => editor.insert_text(this.clipboard.text())
+        os.drivers.keys.Key.Copy => {
+            let end = if row + 1 < lines { "\n" } else { "" }
+            this.clipboard.set("${editor.line(row)}${end}")
+            this.editor_notice = .Some((os.utils.i18n.tr(common.i18n.Msg.EditorCopied), os.terminal.theme.teal()))
+            true
+        }
+        _ => false
+    }
+    let scrolled = editor.ensure_visible(rows)
+    let whole = scrolled || editor.line_count() != lines
+    this.editor = .Some(editor)
+    this.mark_rows(whole, row)
+}
+
+/// Marks what a change can have touched: the whole text, or the rows the cursor left and came to.
+pub fn os.terminal.KernelTerminal.mark_rows(mut this: os.terminal.KernelTerminal, whole: bool, before: u64) needs { hw.Hw } {
+    if whole {
+        this.mark_editor(this.editor_body_rect())
+    } else {
+        this.mark_editor(this.editor_row_rect(before))
+        this.mark_editor(this.editor_row_rect(this.editor_row()))
+    }
+    this.mark_editor(this.editor_status_rect())
+}
+
+priv fn os.terminal.KernelTerminal.save_editor(mut this: os.terminal.KernelTerminal, vfs: os.fs.vfs.VfsManager) needs { hw.Hw } {
+    let .Some(editor) = this.editor.take() else {
+        return
+    }
+    let data = editor.to_bytes()
+    // A program's file is written with that program's place in the file system.
+    let context = if this.edit_session is .Some(session) { session.context.clone() } else { vfs.current_context() }
+    let saved = vfs.write_file_in(context, editor.path(), data)
+    if saved is .Err(why) {
+        this.editor_notice = .Some((os.fs.error.err_text(why), os.terminal.theme.red()))
+    } else {
+        editor.mark_saved()
+        this.editor_notice = .Some(("${os.utils.i18n.tr(common.i18n.Msg.EditorSavedPrefix)}${editor.path()}", os.terminal.theme.green()))
+    }
+    this.editor = .Some(editor)
+    this.editor_esc_pending = false
+    this.mark_editor(this.editor_status_rect())
+}
+
+pub fn os.terminal.KernelTerminal.editor_band_top(this: os.terminal.KernelTerminal) -> i32 needs { hw.Hw } {
+    let (top, _) = this.glyph_band(os.ui.body_top(this.metrics))
+    top
+}
+
+pub fn os.terminal.KernelTerminal.editor_status_top(this: os.terminal.KernelTerminal) -> i32 needs { hw.Hw } {
+    let (top, _) = this.input_band()
+    top
+}
+
+pub fn os.terminal.KernelTerminal.editor_rows(this: os.terminal.KernelTerminal) -> u64 needs { hw.Hw } {
+    std.num.max((this.editor_status_top() - this.editor_band_top()) / this.metrics.line_height(), 1).to_u64()
+}
+
+/// How many digits the line numbers take.
+priv fn number_width(editor: os.terminal.editor.Editor) -> u64 {
+    std.num.max("${editor.line_count()}".len(), 2)
+}
+
+pub fn os.terminal.KernelTerminal.editor_text_x(this: os.terminal.KernelTerminal) -> i32 needs { hw.Hw } {
+    let digits = if this.editor is .Some(editor) { number_width(editor) } else { 2 }
+    this.left_x() + (digits.to_i32() + 1) * this.metrics.terminal_char_w(0x30)
+}
+
+priv fn os.terminal.KernelTerminal.editor_body_rect(this: os.terminal.KernelTerminal) -> os.terminal.chip_layout.Rect needs { hw.Hw } {
+    let top = this.editor_band_top()
+    os.terminal.chip_layout.Rect.new(0, top, this.screen_w, std.num.max(this.editor_status_top() - top, 0))
+}
+
+priv fn os.terminal.KernelTerminal.editor_status_rect(this: os.terminal.KernelTerminal) -> os.terminal.chip_layout.Rect needs { hw.Hw } {
+    let top = this.editor_status_top()
+    os.terminal.chip_layout.Rect.new(0, top, this.screen_w, std.num.max(this.screen_h - top, 0))
+}
+
+/// The strip of a row; empty when the row is not on the screen.
+priv fn os.terminal.KernelTerminal.editor_row_rect(this: os.terminal.KernelTerminal, row: u64) -> os.terminal.chip_layout.Rect needs { hw.Hw } {
+    let line_height = this.metrics.line_height()
+    let scroll = if this.editor is .Some(editor) { editor.scroll() } else { row + 1 }
+    if row < scroll || row >= scroll + this.editor_rows() {
+        return os.terminal.chip_layout.Rect.new(0, 0, 0, 0)
+    }
+    os.terminal.chip_layout.Rect.new(0, this.editor_band_top() + (row - scroll).to_i32() * line_height, this.screen_w, line_height)
+}
+
+pub fn os.terminal.KernelTerminal.mark_editor(mut this: os.terminal.KernelTerminal, area: os.terminal.chip_layout.Rect) {
+    if area.w > 0 && area.h > 0 {
+        this.dirty.editor = os.terminal.merge(this.dirty.editor, area)
+    }
+}
+
+/// A click puts the cursor there.
+pub fn os.terminal.KernelTerminal.pointer_editor(mut this: os.terminal.KernelTerminal, x: i32, y: i32, buttons: u8) needs { hw.Hw } {
+    let left = buttons & 1 != 0
+    let pressed = left && !this.left_down
+    this.left_down = left
+    let top = this.editor_band_top()
+    if !pressed || y < top || y >= this.editor_status_top() {
+        return
+    }
+    let text_x = this.editor_text_x()
+    let rows = this.editor_rows()
+    let .Some(editor) = this.editor.take() else {
+        return
+    }
+    let before = editor.row()
+    let row = std.num.min(editor.scroll() + ((y - top) / this.metrics.line_height()).to_u64(), editor.line_count().saturating_sub(1))
+    let changed = editor.click(row, x - text_x, { ch => this.metrics.terminal_char_w(ch) })
+    let scrolled = editor.ensure_visible(rows)
+    this.editor = .Some(editor)
+    if changed {
+        this.mark_rows(scrolled, before)
+    }
+}
+
+/// Draws the rows and the status line that `area` touches.
+priv fn os.terminal.KernelTerminal.paint_editor_area(this: os.terminal.KernelTerminal, display: os.drivers.display.KernelDisplay, area: os.terminal.chip_layout.Rect, cursor_visible: bool) needs { hw.Hw } {
+    let .Some(editor) = this.editor else {
+        return
+    }
+    let scroll = editor.scroll()
+    for index in scroll..std.num.max(std.num.min(scroll + this.editor_rows(), editor.line_count()), scroll) {
+        if this.editor_row_rect(index).intersects(area) {
+            this.paint_editor_line(display, editor, index, cursor_visible)
+        }
+    }
+    if this.editor_status_rect().intersects(area) {
+        this.paint_editor_status(display, editor)
+    }
+}
+
+pub fn os.terminal.KernelTerminal.paint_editor(this: os.terminal.KernelTerminal, display: os.drivers.display.KernelDisplay, cursor_visible: bool) needs { hw.Hw } {
+    this.paint_editor_area(display, os.terminal.chip_layout.Rect.new(0, 0, this.screen_w, this.screen_h), cursor_visible)
+}
+
+pub fn os.terminal.KernelTerminal.redraw_editor(this: os.terminal.KernelTerminal, display: os.drivers.display.KernelDisplay, area: os.terminal.chip_layout.Rect, cursor_visible: bool) needs { hw.Hw } {
+    display.fill_background_rect(area.x, area.y, area.w, area.h)
+    this.paint_editor_area(display, area, cursor_visible)
+    display.flush_rect(area.x, area.y, area.w, area.h)
+}
+
+priv fn os.terminal.KernelTerminal.paint_editor_line(this: os.terminal.KernelTerminal, display: os.drivers.display.KernelDisplay, editor: os.terminal.editor.Editor, index: u64, cursor_visible: bool) needs { hw.Hw } {
+    let line = editor.line(index)
+    let active = index == editor.row()
+    let cursor = if active { editor.col() } else { 0 }
+    let baseline = this.row_baseline(index - editor.scroll())
+    let text_x = this.editor_text_x()
+    let available = std.num.max(this.screen_w - text_x - this.metrics.scale(40), 1)
+    let (start, end) = os.terminal.line_edit.visible_window(line, cursor, available, { ch => this.metrics.terminal_char_w(ch) })
+    let color = if active { os.terminal.theme.teal() } else { os.terminal.theme.overlay() }
+    let number = "${index + 1}"
+    this.write_at(display, this.left_x(), baseline, "${std.text.repeat("0", number_width(editor).saturating_sub(number.len()))}${number}", color)
+    this.write_at(display, text_x, baseline, line[start..end].clone(), os.terminal.theme.text())
+    if active && cursor_visible {
+        let (y, h) = this.glyph_band(baseline)
+        display.fill_rect(text_x + this.width_of(line[start..cursor].clone()), y, 2, h, os.terminal.theme.teal())
+    }
+}
+
+priv fn os.terminal.KernelTerminal.paint_editor_status(this: os.terminal.KernelTerminal, display: os.drivers.display.KernelDisplay, editor: os.terminal.editor.Editor) needs { hw.Hw } {
+    let column = rs.char_count(editor.line(editor.row())[..editor.col()]) + 1
+    let star = if editor.modified() { " *" } else { "" }
+    let (notice, color) = if this.editor_notice is .Some((text, color)) {
+        (text.clone(), color)
+    } else {
+        (os.utils.i18n.tr(common.i18n.Msg.EditorHint), os.terminal.theme.subtext())
+    }
+    let text = "${editor.path()}  ${editor.row() + 1}:${column}  ${os.drivers.keymap.layout().label()}  ${os.utils.math.format_size(editor.bytes())}${star}  ${notice}"
+    let room = std.num.max(this.screen_w - this.left_x() - this.metrics.scale(40), 1)
+    this.write_at(display, this.left_x(), this.input_baseline(), this.fit_px(text, room), color)
+}
+
+priv fn os.terminal.KernelTerminal.fit_px(this: os.terminal.KernelTerminal, text: str, room: i32) -> str needs { hw.Hw } {
+    let (_, end) = os.terminal.line_edit.visible_window(text, 0, room, { ch => this.metrics.terminal_char_w(ch) })
+    if end >= text.len() {
+        return text.clone()
+    }
+    "${text[..os.terminal.line_edit.floor_boundary(text, end.saturating_sub(3))]}..."
+}
