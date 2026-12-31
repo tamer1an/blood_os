@@ -44,7 +44,7 @@ pub fn bring_up(boot: os.uefi.BootInfo) -> Result<(), str> needs { hw.Hw } {
     log("CPU: SMEP ${on(protections.smep)}, SMAP ${on(protections.smap)}\n")
     log("BUILD: mind_os ${os.utils.buildinfo.stamp()}\n")
     if os.utils.cmos.now() is .Some(t) {
-        log("SESSION: ${t.year}-${t.month}-${t.day} ${t.hour}:${t.minute}:${t.second} (RTC local)\n")
+        log("SESSION: ${t.year}-${two(t.month.to_u64())}-${two(t.day.to_u64())} ${two(t.hour.to_u64())}:${two(t.minute.to_u64())}:${two(t.second.to_u64())} (RTC local)\n")
     } else {
         log("SESSION: RTC unavailable\n")
     }
@@ -62,6 +62,10 @@ pub fn bring_up(boot: os.uefi.BootInfo) -> Result<(), str> needs { hw.Hw } {
     os.sysinfo.set_cpu_brand(cpu.brand_str())
     log("MACHINE: ${cpu.brand_str()} | RAM ${boot.total_bytes() >> 20u32} MB total, ${boot.usable_bytes() >> 20u32} MB usable | ${boot.memory_map.len()} memory descriptors | GOP ${boot.fb.width}x${boot.fb.height} ${boot.fb.format.label()} | secure boot ${os.uefi.state_label(boot.secure_boot)}${if boot.setup_mode == .Some(true) { ", setup mode" } else { "" }}\n")
     .Ok(())
+}
+
+priv fn two(n: u64) -> str {
+    if n < 10 { "0${n}" } else { "${n}" }
 }
 
 priv fn on(flag: bool) -> str {

@@ -15,8 +15,7 @@ pub fn kernel_main(image: u64, systab: u64) -> u64 {
                     stop(why)
                 }
                 os.start.smoke_test()
-                os.utils.bootlog.log("mind_os: boot ok\n")
-                os.interrupts.exceptions.halt_forever()
+                os.main_loop.run(boot)
             }
         }
     }

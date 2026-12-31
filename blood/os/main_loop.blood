@@ -1,0 +1,542 @@
+/// What the kernel does once the machine is up: shows the boot screen while the drivers start, then serves
+/// the console for as long as the machine runs.
+namespace os.main_loop
+
+/// How full the ring on the boot screen is after each stage, in percent.
+priv const RATIO_INPUT: i32 = 40
+priv const RATIO_STORAGE: i32 = 60
+priv const RATIO_MOUNTED: i32 = 80
+priv const RATIO_DONE: i32 = 100
+
+priv const BOOT_ANIMATION_MS: u64 = 1500
+priv const BOOT_FINAL_STAGE_MS: u64 = 2500
+
+/// USB keyboards are asked only every so many frames of the boot screen.
+priv const HID_POLL_FRAMES: u32 = 8
+
+priv const FRAME_CYCLES: u64 = 35_000_000
+
+priv const CARET_BLINK_MS: u64 = 500
+
+/// The journal is saved again a few times after boot, when nobody is typing.
+priv const LATE_LOG_INTERVAL_MS: u64 = 30_000
+priv const LATE_LOG_REPEATS: u64 = 3
+priv const LOG_IDLE_MS: u64 = 2000
+
+priv const DIAGNOSTICS_PAGE_MS: u64 = 4000
+
+/// This many failed sessions in such a time, and the kernel gives up on them.
+priv const SESSION_FAILURE_WINDOW_MS: u64 = 10_000
+priv const SESSION_FAILURE_LIMIT: u32 = 3
+
+priv const EVENT_TEXT: common.palette.Rgb = common.palette.Rgb { r: 166, g: 173, b: 200 }
+priv const EVENT_OK: common.palette.Rgb = common.palette.Rgb { r: 166, g: 227, b: 161 }
+priv const DIAGNOSTICS_TITLE: common.palette.Rgb = common.palette.Rgb { r: 137, g: 220, b: 235 }
+
+priv fn log(text: str) needs { hw.Hw } {
+    os.utils.bootlog.log(text)
+}
+
+/// Notices a session that keeps failing.
+@derive(Copy)
+pub struct SessionGuard {
+    pub failures: u32
+    pub first_failure: u64
+}
+
+pub fn SessionGuard.new() -> SessionGuard {
+    SessionGuard { failures: 0, first_failure: 0 }
+}
+
+/// Counts a failure; true when there were too many of them.
+pub fn SessionGuard.record(mut this: SessionGuard, now: u64) -> bool {
+    if this.failures == 0 || now.saturating_sub(this.first_failure) > SESSION_FAILURE_WINDOW_MS {
+        this.failures = 1
+        this.first_failure = now
+    } else {
+        this.failures += 1
+    }
+    this.failures >= SESSION_FAILURE_LIMIT
+}
+
+/// The boot screen while the drivers start.
+priv struct Boot {
+    screen: os.boot_screen.BootScreen
+    display: os.drivers.display.KernelDisplay
+    ratio: i32
+    angle: u8
+    verbose: bool
+}
+
+priv fn Boot.step(mut this: Boot, turn: u8) needs { hw.Hw } {
+    if !this.verbose && (os.drivers.keyboard.shift_held() || os.drivers.usb.shift_held()) {
+        this.be_verbose("enabled by Shift during boot")
+    }
+    this.screen.draw(this.display, this.ratio, this.angle)
+    this.angle = this.angle.wrapping_add(turn)
+}
+
+priv fn Boot.be_verbose(mut this: Boot, why: str) needs { hw.Hw } {
+    this.verbose = true
+    this.screen.set_verbose(true)
+    log("VERBOSE: ${why}\n")
+}
+
+/// Everything the console loop keeps between rounds.
+priv struct Loop {
+    display: os.drivers.display.KernelDisplay
+    host: os.terminal.Host
+    terminal: os.terminal.KernelTerminal
+    pointer: os.pointer.Pointer
+    cursor: os.pointer.Cursor
+    drawn_at: Option<(i32, i32)>
+    auto_start: bool
+    guard: SessionGuard
+    online: Vec<u8>
+    ready_at: u64
+    last_input: u64
+    mouse_reports: u32
+    first_key: bool
+    log_saved: bool
+    late_logs: u64
+    log_deferred: bool
+    page_at: u64
+    minute: Option<u32>
+    caret: bool
+    theme: common.theme.ThemeKind
+}
+
+/// Starts the drivers and the console. Never returns.
+pub fn run(move boot: os.uefi.BootInfo) needs { hw.Hw } {
+    let display = os.drivers.display.KernelDisplay.new(boot.fb, boot.backbuffer, boot.background)
+    display.fill_background()
+    let w = boot.fb.width.to_i32()
+    let h = boot.fb.height.to_i32()
+    let ui = os.ui.Metrics.compute(w, h)
+    let keyboard = os.drivers.keyboard.present()
+    log("BOOT: journal enabled, legacy keyboard ${rs.bool_u8(keyboard)}\n")
+
+    let started = os.utils.timer.uptime_ms()
+    let stage = Boot { screen: os.boot_screen.BootScreen.new(ui, w, h, false), display, ratio: RATIO_INPUT, angle: 0, verbose: false }
+    stage.step(0)
+    let diagnostics = start_input(mut stage, w, h, keyboard)
+    stage.ratio = RATIO_STORAGE
+    stage.step(4)
+    let vfs = os.fs.vfs.VfsManager.init(boot.boot_volume, { => stage.step(4) })
+    let recovery = boot.recovery
+    if vfs.take_recovery_marker() {
+        log("BOOT: recovery requested by marker\n")
+        recovery = true
+    }
+    stage.ratio = RATIO_MOUNTED
+    log("VFS: ${vfs.drives().len()} drives detected, current: ${vfs.current_path()}\n")
+    log("MEM: kernel memory pool ${os.memory.heap_detail()}\n")
+    log("BOOT: storage ready at ${os.utils.timer.uptime_ms()} ms\n")
+    stage.step(4)
+    stage.ratio = RATIO_DONE
+    recovery = finish_animation(mut stage, started, recovery)
+
+    let terminal = os.terminal.KernelTerminal.new(ui, w, h)
+    terminal.set_mode(if recovery { os.terminal.ConsoleMode.Recovery } else { os.terminal.ConsoleMode.User })
+    let ready_at = os.utils.timer.uptime_ms()
+    log("BOOT: terminal ready at ${ready_at} ms\n")
+    display.fill_background()
+    os.drivers.keyboard.flush()
+    os.drivers.ps2_mouse.flush()
+    os.drivers.i2c_hid.flush()
+    let state = Loop {
+        display,
+        host: os.terminal.Host { cpu: os.drivers.cpu_.CpuInfo.detect(), boot, vfs },
+        terminal,
+        pointer: os.pointer.Pointer.new(w, h),
+        cursor: os.pointer.Cursor.new(),
+        drawn_at: .None,
+        auto_start: !recovery,
+        guard: SessionGuard.new(),
+        online: Vec.new(),
+        ready_at,
+        last_input: 0,
+        mouse_reports: 0,
+        first_key: false,
+        log_saved: false,
+        late_logs: 0,
+        log_deferred: false,
+        page_at: ready_at,
+        minute: .None,
+        caret: false,
+        theme: os.terminal.theme.active_kind(),
+    }
+    state.online = state.host.vfs.online_ids()
+    state.save_first_log()
+    let lines = os.utils.bootlog.freeze()
+    if stage.verbose && !lines.is_empty() {
+        state.terminal.push_line(os.utils.i18n.tr(common.i18n.Msg.BootDiagTitle), DIAGNOSTICS_TITLE)
+        state.terminal.start_log_pager(lines, diagnostics, state.host.vfs)
+    }
+    while true {
+        state.round()
+        if os.utils.timer.ticks_recent() {
+            hw.Hw.hlt()
+        } else {
+            os.utils.timer.delay_cycles(FRAME_CYCLES)
+        }
+    }
+}
+
+/// USB and I2C input devices. True when there is no keyboard, so the journal has to turn its own pages.
+priv fn start_input(mut stage: Boot, w: i32, h: i32, keyboard: bool) -> bool needs { hw.Hw } {
+    log("CLOCK: tsc ${os.utils.timer.tsc_hz() ?? 0} Hz, ticking ${rs.bool_u8(os.utils.timer.is_ticking())}, ticks ${os.utils.timer.ticks()}, uptime ${os.utils.timer.uptime_ms()} ms\n")
+    let controllers = os.drivers.pci.find_usb_controllers()
+    log("BOOT: PCI scan done at ${os.utils.timer.uptime_ms()} ms, ${controllers.len()} USB controller(s)\n")
+    let i2c = os.utils.acpi.log_i2c_hid_devices()
+    log("BOOT: ACPI scan done at ${os.utils.timer.uptime_ms()} ms\n")
+    os.drivers.usb.init(controllers, { => stage.step(4) })
+    log("BOOT: usb done at ${os.utils.timer.uptime_ms()} ms\n")
+    let _ = os.drivers.i2c_hid.init(w, h, i2c, { => stage.step(4) })
+    log("BOOT: input drivers ready at ${os.utils.timer.uptime_ms()} ms\n")
+    let usb_keyboard = os.drivers.usb.keyboard_ready()
+    let missing = !keyboard && !usb_keyboard
+    if missing && !stage.verbose {
+        stage.be_verbose("no keyboard detected, diagnostics enabled")
+    }
+    log("INPUT: legacy keyboard ${rs.bool_u8(keyboard)}, legacy mouse ${rs.bool_u8(os.drivers.ps2_mouse.enabled())}, USB keyboard ${rs.bool_u8(usb_keyboard)}, I2C pointer ${os.drivers.i2c_hid.count()}, diagnostics ${rs.bool_u8(missing)}\n")
+    missing
+}
+
+/// Keeps the full ring on the screen for a moment, in which F11 asks for the recovery console.
+priv fn finish_animation(mut stage: Boot, started: u64, wanted: bool) -> bool needs { hw.Hw } {
+    let recovery = wanted
+    let last_stage = os.utils.timer.uptime_ms()
+    let frame: u32 = 0
+    loop {
+        let pressed = os.drivers.keyboard.poll()
+        if pressed.is_none() && frame % HID_POLL_FRAMES == 0 {
+            pressed = os.drivers.usb.poll_key()
+        }
+        if pressed is .Some(key) && key == .F11 && !recovery {
+            recovery = true
+            log("BOOT: recovery requested by F11\n")
+        }
+        stage.step(2)
+        frame = frame.wrapping_add(1)
+        let now = os.utils.timer.uptime_ms()
+        if now.saturating_sub(started) >= BOOT_ANIMATION_MS && now.saturating_sub(last_stage) >= BOOT_FINAL_STAGE_MS {
+            return recovery
+        }
+        os.utils.timer.delay_cycles(FRAME_CYCLES)
+    }
+}
+
+priv fn save_log(vfs: os.fs.vfs.VfsManager) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    vfs.write_boot_log(os.utils.bootlog.snapshot())
+}
+
+priv fn log_devices() needs { hw.Hw } {
+    os.drivers.usb.log_interrupt_state()
+    os.drivers.i2c_hid.log_state()
+}
+
+priv fn Loop.save_first_log(mut this: Loop) needs { hw.Hw } {
+    log_devices()
+    let result = save_log(this.host.vfs)
+    os.utils.events.record_msg(common.i18n.Msg.BootOk)
+    for drive in this.host.vfs.drives() {
+        if drive.is_online() {
+            os.utils.events.record_event(os.utils.events.EventText.DriveModel { id: drive.id, model: drive.model.clone() })
+        }
+    }
+    match result {
+        .Ok(_) => {
+            this.log_saved = true
+            os.utils.events.record_msg(common.i18n.Msg.EventLogSaved)
+        }
+        .Err(err) => {
+            log("BOOT: log save failed: ${os.fs.error.err_text(err)}\n")
+            os.utils.events.warn("${os.utils.i18n.tr(common.i18n.Msg.EventLogFailed)} (${os.fs.error.err_text(err)})")
+        }
+    }
+    os.utils.events.record_msg(common.i18n.Msg.EventTerminalReady)
+}
+
+/// One turn of the console: devices, then programs, then the screen.
+priv fn Loop.round(mut this: Loop) needs { hw.Hw } {
+    this.power()
+    this.hotplug()
+    this.mouse()
+    this.start_session()
+    this.keys()
+    this.session()
+    this.late_log()
+    let now = os.utils.timer.uptime_ms()
+    if this.terminal.auto_pager_active() && now.saturating_sub(this.page_at) >= DIAGNOSTICS_PAGE_MS {
+        this.page_at = now
+        this.terminal.fill_pager_page(this.host.vfs)
+    }
+    this.paint()
+    this.power()
+}
+
+/// Restarts or turns off the machine when a program or a command asked for it.
+priv fn Loop.power(this: Loop) needs { hw.Hw } {
+    if os.utils.reboot.take_shutdown_requested() {
+        log("SHUTDOWN: requested from terminal\n")
+        os.utils.reboot.power_off({ => this.save_quietly() })
+    }
+    if os.utils.reboot.take_requested() {
+        if os.utils.reboot.take_recovery_requested() && this.host.vfs.write_recovery_marker() is .Err(err) {
+            log("REBOOT: recovery marker failed: ${os.fs.error.err_text(err)}\n")
+        }
+        log("REBOOT: reset requested from terminal\n")
+        os.utils.reboot.reset({ => this.save_quietly() })
+    }
+}
+
+priv fn Loop.save_quietly(this: Loop) needs { hw.Hw } {
+    let _ = save_log(this.host.vfs)
+}
+
+priv fn Loop.hotplug(mut this: Loop) needs { hw.Hw } {
+    if this.terminal.session_busy() || !os.drivers.usb.poll_hotplug() {
+        return
+    }
+    this.host.vfs.rescan_usb()
+    log("MEM: after hotplug ${os.memory.heap_detail()}\n")
+    let online = this.host.vfs.online_ids()
+    let before = std.mem.take(mut this.online)
+    for id in before {
+        if !online.contains(id) {
+            this.note_event(os.utils.events.EventText.Drive { id, suffix: common.i18n.Msg.DriveRemovedSuffix }, EVENT_TEXT)
+        }
+    }
+    for id in online {
+        if !before.contains(id) {
+            this.note_event(os.utils.events.EventText.Drive { id, suffix: common.i18n.Msg.DriveAttachedSuffix }, EVENT_OK)
+        }
+    }
+    this.online = online
+}
+
+priv fn Loop.note_event(mut this: Loop, move text: os.utils.events.EventText, color: common.palette.Rgb) needs { hw.Hw } {
+    let line = text.resolve()
+    os.utils.events.record_event(text)
+    this.terminal.close_menu()
+    if this.terminal.dashboard_visible() {
+        this.terminal.invalidate()
+    } else {
+        this.terminal.push_line(line, color)
+    }
+}
+
+priv fn Loop.mouse(mut this: Loop) needs { hw.Hw } {
+    let mouse = os.drivers.usb.poll_mouse(this.terminal.screen_w, this.terminal.screen_h)
+    mouse.absorb(os.drivers.ps2_mouse.poll())
+    mouse.absorb(os.drivers.i2c_hid.poll())
+    let now = os.utils.timer.uptime_ms()
+    if mouse.reports != this.mouse_reports {
+        this.mouse_reports = mouse.reports
+        this.last_input = now
+    }
+    this.pointer.apply(mouse.dx, mouse.dy, mouse.wheel)
+    this.pointer.note(mouse.reports, mouse.saturated)
+    this.pointer.set_buttons(mouse.buttons)
+    let wheel = this.pointer.take_wheel()
+    if wheel != 0 {
+        this.terminal.scroll_by(wheel, this.host.vfs)
+    }
+    this.terminal.pointer(this.pointer.x(), this.pointer.y(), this.pointer.buttons(), this.host, this.display)
+    if this.pointer.take_log(now) is .Some(sum) {
+        log("INPUT: mouse dx ${sum.dx} dy ${sum.dy} wheel ${sum.wheel} reports ${sum.reports} saturated ${sum.saturated}\n")
+    }
+}
+
+priv fn Loop.start_session(mut this: Loop) needs { hw.Hw } {
+    if !this.auto_start || this.terminal.session_active() || this.terminal.pager_active() {
+        return
+    }
+    this.auto_start = false
+    let started = this.terminal.start_user_session(os.user.space.Embedded.Init.bytes(), "")
+    match started {
+        .Ok(_) => log("USER: session started\n")
+        .Err(why) => {
+            log("USER: session start failed: ${why}\n")
+            this.terminal.enter_recovery()
+            this.terminal.push_line("${os.utils.i18n.tr(common.i18n.Msg.UserFailed)} ${why}", os.terminal.theme.red())
+        }
+    }
+}
+
+priv fn next_key() -> Option<os.drivers.keys.Key> needs { hw.Hw } {
+    let key = os.drivers.keyboard.poll()
+    if key.is_some() { key } else { os.drivers.usb.poll_key() }
+}
+
+priv fn Loop.keys(mut this: Loop) needs { hw.Hw } {
+    while next_key() is .Some(key) {
+        this.last_input = os.utils.timer.uptime_ms()
+        this.key(key)
+        if !this.first_key {
+            this.first_key = true
+            log("BOOT: first key at ${this.last_input} ms\n")
+            this.save_quietly()
+        }
+    }
+}
+
+priv fn Loop.key(mut this: Loop, key: os.drivers.keys.Key) needs { hw.Hw } {
+    if !this.terminal.session_active() || this.terminal.text_editor_active() || this.terminal.pager_active() {
+        this.terminal.handle_key(key, this.host, this.display)
+    } else if key == .Escape {
+        if this.terminal.chat_session() {
+            this.terminal.request_chat_cancel()
+        } else if this.terminal.session_busy() {
+            this.terminal.request_copy_cancel()
+        } else {
+            this.terminal.cancel_input()
+        }
+    } else if !this.terminal.session_busy() {
+        this.terminal.handle_session_key(key)
+    }
+}
+
+priv fn Loop.session(mut this: Loop) needs { hw.Hw } {
+    if !this.terminal.session_active() {
+        return
+    }
+    let ended = this.terminal.tick_session()
+    if os.user.edit.take() is .Some(job) {
+        this.terminal.start_user_edit(job)
+    }
+    if os.user.pager.take() is .Some(job) {
+        this.terminal.start_user_pager(job, this.host.vfs)
+    }
+    if ended.is_none() && this.terminal.watchdog_expired() {
+        log("USER: chat watchdog forced exit\n")
+        if this.terminal.close_session() {
+            ended = .Some(os.terminal.session.SessionEnd.Exit(0))
+        }
+    }
+    if ended is .Some(end) {
+        this.session_ended(end.failed())
+    }
+}
+
+priv fn Loop.session_ended(mut this: Loop, failed: bool) needs { hw.Hw } {
+    if this.terminal.mode != os.terminal.ConsoleMode.User && !this.terminal.session_executed() {
+        this.auto_start = false
+        return
+    }
+    if !failed {
+        this.guard = SessionGuard.new()
+    } else if this.guard.record(os.utils.timer.uptime_ms()) {
+        log("USER: crash loop, entering recovery\n")
+        this.auto_start = false
+        this.terminal.enter_recovery()
+        this.terminal.push_line(os.utils.i18n.tr(common.i18n.Msg.RecoveryAfterFailures), os.terminal.theme.red())
+        return
+    }
+    this.auto_start = true
+    this.terminal.push_line(os.utils.i18n.tr(common.i18n.Msg.ShellRestarting), os.terminal.theme.overlay())
+}
+
+priv fn Loop.late_log(mut this: Loop) needs { hw.Hw } {
+    let now = os.utils.timer.uptime_ms()
+    let elapsed = now.saturating_sub(this.ready_at)
+    if this.late_logs >= LATE_LOG_REPEATS || elapsed < LATE_LOG_INTERVAL_MS * (this.late_logs + 1) || os.utils.reboot.requested() {
+        return
+    }
+    if now.saturating_sub(this.last_input) < LOG_IDLE_MS {
+        if !this.log_deferred {
+            this.log_deferred = true
+            log("BOOT: late log ${this.late_logs + 1} waits for input idle\n")
+        }
+        return
+    }
+    this.log_deferred = false
+    this.late_logs = std.num.max(std.num.min(elapsed / LATE_LOG_INTERVAL_MS, LATE_LOG_REPEATS), this.late_logs + 1)
+    log("BOOT: late log ${this.late_logs} at ${now} ms\n")
+    log_devices()
+    match save_log(this.host.vfs) {
+        .Ok(_) => {
+            if !this.log_saved {
+                this.log_saved = true
+                os.utils.events.record_msg(common.i18n.Msg.EventLogSaved)
+            }
+        }
+        .Err(err) => {
+            log("BOOT: late log save failed: ${os.fs.error.err_text(err)}\n")
+            if !this.log_saved {
+                os.utils.events.warn_msg(common.i18n.Msg.EventLogFailed)
+            }
+            this.terminal.invalidate()
+        }
+    }
+}
+
+/// Paints what changed. The pointer is taken off the screen first wherever it is in the way.
+priv fn Loop.paint(mut this: Loop) needs { hw.Hw } {
+    let theme = os.terminal.theme.active_kind()
+    if theme != this.theme {
+        this.theme = theme
+        this.terminal.invalidate()
+    }
+    let caret = os.utils.timer.uptime_ms() / CARET_BLINK_MS % 2 == 0
+    let blinked = caret != this.caret
+    this.caret = caret
+    if blinked {
+        this.terminal.blink_editor()
+    }
+    this.terminal.poll_ram()
+    let dirty = this.terminal.take_dirty()
+    let minute = os.utils.cmos.seconds_of_day() / 60
+    let new_minute = this.minute != .Some(minute)
+    let position = (this.pointer.x(), this.pointer.y())
+    let moved = this.drawn_at != .Some(position)
+    let touched = this.terminal.repaint_rect(dirty, blinked).map_or(false, { move r => this.cursor.intersects(r.x, r.y, r.w, r.h) })
+    if new_minute && !dirty.full {
+        touched = touched || this.cursor.intersects(0, 0, this.terminal.screen_w, os.terminal.dashboard.header_height(this.terminal.metrics))
+    }
+    let hidden = this.terminal.progress_visible
+    let under: Option<(i32, i32, i32, i32)> = if hidden || moved || touched { this.cursor.restore(this.display) } else { .None }
+    if hidden {
+        this.drawn_at = .None
+    }
+    if dirty.full {
+        this.display.fill_background()
+        this.terminal.paint_header(this.display)
+        this.terminal.render(this.display, caret, this.host)
+        this.display.flush_all()
+    } else {
+        this.repaint(dirty, new_minute, blinked)
+    }
+    this.minute = .Some(minute)
+    if under is .Some((x, y, w, h)) && (hidden || moved) {
+        this.display.flush_rect(x, y, w, h)
+    }
+    if !hidden && (moved || touched) {
+        this.cursor.draw(this.display, position.0, position.1)
+        this.drawn_at = .Some(position)
+    }
+}
+
+priv fn Loop.repaint(this: Loop, dirty: os.terminal.TerminalDirty, new_minute: bool, blinked: bool) needs { hw.Hw } {
+    if dirty.header || new_minute {
+        this.terminal.redraw_header(this.display)
+    }
+    if dirty.chips is .Some(area) {
+        this.terminal.redraw_chips(this.display, area)
+    }
+    if dirty.menu is .Some(area) {
+        this.terminal.redraw_menu(this.display, area)
+    }
+    if dirty.editor is .Some(area) {
+        this.terminal.redraw_editor(this.display, area, this.caret)
+    }
+    if dirty.lines_from is .Some(from) {
+        this.terminal.redraw_history_from(this.display, from)
+    }
+    if dirty.input {
+        this.terminal.redraw_input_row(this.display, this.caret)
+    } else if blinked {
+        this.terminal.redraw_caret(this.display, this.caret)
+    }
+}

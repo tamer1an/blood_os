@@ -1,0 +1,16 @@
+namespace os.main_loop
+
+test "three failures in ten seconds are a crash loop" {
+    let guard = SessionGuard.new()
+    assert !guard.record(1000)
+    assert !guard.record(2000)
+    assert guard.record(3000)
+}
+
+test "failures far apart are not" {
+    let guard = SessionGuard.new()
+    assert !guard.record(0)
+    assert !guard.record(9000)
+    assert !guard.record(20_000)
+    assert !guard.record(21_000)
+}
