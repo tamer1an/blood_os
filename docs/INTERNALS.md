@@ -249,10 +249,11 @@ GGUF files are rejected before weight loading.
 - Inputs are rounded to 8 bits per block of 32 for Q4_0, Q5_0, Q8_0, Q4_K, Q5_K and Q6_K, on every CPU.
   `chat` holds its inner half twice, for SSE2 and for AVX2 with FMA/F16C, and picks one when it starts
   ([ADR 0004](adr/0004-one-int8-path.md)).
-- Ring 3 maps the model file read-only with `mmap_file`/`map_fill` (2 MiB pages above 2 MiB) and
-  borrows tensor bytes directly. Before weights are mapped, GGUF metadata, architecture config and
-  tokenizer are read through the streaming file source, so unsupported models fail without loading
-  their tensors.
+- Ring 3 reserves the model mapping with `mmap_file`, fills it from the file in chunks with `map_fill`
+  (2 MiB pages above 2 MiB), and borrows tensor bytes directly; the full model is resident in RAM
+  before inference and there is no second weight copy or eviction path. Before weights are mapped,
+  GGUF metadata, architecture config and tokenizer are read through the streaming file source, so
+  unsupported models fail without loading their tensors.
 - A single `PreparedInput` scratch buffer is reused across projections per token and prefill uses
   strided output writes. The KV cache starts at 2048 tokens for fast loading and is fitted lower when
   free memory or the 32 GiB Ring 3 heap is short; `-c N`/`--ctx N` raises or lowers it up to the
