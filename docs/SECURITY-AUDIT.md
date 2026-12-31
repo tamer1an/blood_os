@@ -30,7 +30,8 @@ Defects found in the Rust kernel while porting it. The Blood port avoids each of
 25. The GOP mode was not checked against the framebuffer size.
 26. Damaged font data trapped; the header is validated.
 27. The installer took any unreadable `Boot####` for a free one and an unreadable `BootOrder` for an empty
-    one, so it could overwrite other systems' boot entries. Not tested against real firmware variables.
+    one, so it could overwrite other systems' boot entries. Installing, starting from the new entry and
+    uninstalling are tested with OVMF, not with a real machine's firmware.
 28. FAT32: `..` of a folder in the root pointed at the root's cluster instead of 0, and the count of free
     clusters was never updated. `fsck.vfat` rejects both; found by the tests in `blood/tools/vm_test.py`.
 29. Programs could take every free page. The kernel now keeps a sixteenth of memory (16 MiB at most).
@@ -41,6 +42,9 @@ Defects found in the Rust kernel while porting it. The Blood port avoids each of
 32. A USB device could declare endpoint 0 as a data endpoint and so share the control pipe's slot.
 33. `cp` to the same file by another path (`apps/../x`) emptied the source.
 34. The indicator of a program's progress stayed on the screen after the program had ended.
+35. FAT took the volume's size from the partition table. `mkfs.vfat` rounds volumes down, so the end of the
+    partition could be handed out as clusters past the end of the volume; on small clusters the volume was
+    refused as damaged, and the installer could not use such an EFI partition.
 
 Fuzzed without a trap: FAT32, exFAT, NTFS, partition tables, USB, HID, ACPI and AML data (unit tests), and
 30000 system calls with bad arguments (`torture` in `blood/tools/vm_test.py`).

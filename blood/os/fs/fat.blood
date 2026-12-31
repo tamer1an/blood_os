@@ -178,14 +178,10 @@ pub fn FatFs.open_partition(drive: os.drivers.block.BlockDevice, part_start_lba:
     } else {
         0
     }
-    if part_total == 0 {
-        let total16 = std.bytes.load_u16_le(boot_sector, 19).to_u32()
-        part_total = if total16 != 0 {
-            total16
-        } else {
-            std.bytes.load_u32_le(boot_sector, 32)
-        }
-    }
+    // The volume may be smaller than its partition; past its end there are no clusters.
+    let total16 = std.bytes.load_u16_le(boot_sector, 19).to_u32()
+    let declared: u32 = if total16 != 0 { total16 } else { std.bytes.load_u32_le(boot_sector, 32) }
+    part_total = if part_total == 0 { declared } else { std.num.min(declared, part_total) }
     if (part_total == 0 || (try part_start_lba.checked_add(part_total)).ok().map_or(true, { move end => end > drive.sectors() })) {
         return .Err(os.fs.error.FsError.Corrupt)
     }

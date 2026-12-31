@@ -1,7 +1,10 @@
 """Use the kernel as a person would, on every kind of disk, keyboard and mouse QEMU has."""
+import struct
 import subprocess
 import sys
 import time
+import uuid
+import zlib
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
@@ -41,6 +44,44 @@ def disk(name: str, megabytes: int = 64, boot: bool = True, kind: str = "fat") -
         for name in PROGRAMS:
             run("mcopy", "-i", path, OUT / "user" / f"{name}.elf", f"::/APPS/{name.upper()}.MXE")
     return path
+
+
+ESP_START = 2048
+ESP = uuid.UUID("c12a7328-f81f-11d2-ba4b-00a0c93ec93b")
+
+
+def gpt_disk(name: str, megabytes: int = 96) -> Path:
+    """A disk with a GUID partition table and one empty EFI system partition."""
+    path = OUT / "vm" / f"{name}.img"
+    path.unlink(missing_ok=True)
+    sectors = megabytes * 2048
+    last = sectors - 34
+    entry = ESP.bytes_le + uuid.uuid4().bytes_le + struct.pack("<QQQ", ESP_START, last, 0) + "EFI".encode("utf-16le").ljust(72, b"\0")
+    entries = entry.ljust(128 * 128, b"\0")
+    disk_id = uuid.uuid4().bytes_le
+
+    def header(at: int, other: int, table: int) -> bytes:
+        def fields(crc: int) -> bytes:
+            return struct.pack("<8sIIIIQQQQ16sQIII", b"EFI PART", 0x10000, 92, crc, 0, at, other, 34, last, disk_id,
+                               table, 128, 128, zlib.crc32(entries))
+        return fields(zlib.crc32(fields(0))).ljust(512, b"\0")
+
+    protective = struct.pack("<BBBBBBBBII", 0, 0, 2, 0, 0xEE, 0xFF, 0xFF, 0xFF, 1, sectors - 1)
+    with open(path, "wb") as file:
+        file.truncate(sectors * 512)
+        file.write(protective.rjust(462, b"\0").ljust(510, b"\0") + b"\x55\xaa" + header(1, sectors - 1, 2) + entries)
+        file.seek((sectors - 33) * 512)
+        file.write(entries + header(sectors - 1, 1, sectors - 33))
+    run("mkfs.vfat", "-F", "32", "-n", "ESP", "--offset", ESP_START, path, (last - ESP_START + 1) // 2)
+    return path
+
+
+def recovery(m: Machine):
+    m.wait("BOOT: input drivers ready")
+    time.sleep(0.5)
+    m.key("f11")
+    m.wait("BOOT: terminal ready")
+    time.sleep(1)
 
 
 def drive(path: Path, ident: str) -> list[str]:
@@ -231,6 +272,89 @@ def test_real_model():
     answer = run(OUT / "mindlm", "chat", model, "-n", "24", question)
     expected = [line.split(":")[1].strip() for line in answer.splitlines() if line.startswith("ids")][0]
     assert f"ids: {expected}\n" in log, (expected, log)
+
+
+def test_install():
+    """Installs to a second disk, starts from that disk alone, and uninstalls."""
+    source, target = disk("source"), gpt_disk("target")
+    with Machine(OUT, "install", [*drive(source, "d0"), "-device", "nvme,serial=A,drive=d0", "-device", "ich9-ahci,id=ahci0",
+                                  *drive(target, "d1"), "-device", "ide-hd,drive=d1,bus=ahci0.0"]) as m:
+        recovery(m)
+        command(m, "install", 1.5)
+        m.shot("list")
+        command(m, "install a check", 2)
+        m.shot("check")
+        command(m, "install b", 2)
+        m.shot("wrong")
+        command(m, "install a", 6)
+        m.shot("installed")
+        healthy(m)
+        command(m, "shutdown", 0)
+        m.process.wait(20)
+    image = f"{target}@@{ESP_START * 512}"
+    assert "MindOS" in run("mdir", "-b", "-/", "-i", image)
+    installed = [*drive(target, "d1"), "-device", "nvme,serial=B,drive=d1"]
+    with Machine(OUT, "installed", installed, variables=OUT / "vm" / "install" / "vars.fd") as m:
+        recovery(m)
+        m.shot("started")
+        command(m, "uninstall a", 3)
+        m.shot("uninstalled")
+        healthy(m)
+        command(m, "shutdown", 0)
+        m.process.wait(20)
+    assert "BOOTX64" not in run("mdir", "-b", "-/", "-i", image)
+
+
+def test_editor():
+    """Writes a file in the editor, changes it, and leaves without saving."""
+    path = disk("editor")
+    with Machine(OUT, "editor", [*drive(path, "d0"), "-device", "nvme,serial=A,drive=d0"]) as m:
+        m.wait("USER: prompt")
+        time.sleep(0.5)
+        command(m, "write new.txt")
+        command(m, "edit new.txt", 1)
+        m.type("first line\nthird line")
+        m.key("up")
+        m.key("end")
+        m.type("\nsecond line!")
+        m.key("backspace")
+        time.sleep(0.3)
+        m.shot("typed")
+        m.key("ctrl", "s")
+        time.sleep(1)
+        m.key("esc")
+        time.sleep(0.5)
+        command(m, "edit note.txt", 1)
+        m.type("not kept ")
+        m.key("esc")
+        time.sleep(0.3)
+        m.shot("unsaved")
+        m.key("esc")
+        time.sleep(0.5)
+        command(m, "cat new.txt", 1)
+        m.shot("shell")
+        healthy(m)
+        command(m, "shutdown", 0)
+        m.process.wait(20)
+    assert run("mtype", "-i", path, "::/new.txt").splitlines() == ["first line", "second line", "third line"]
+    assert run("mtype", "-i", path, "::/note.txt") == "line one\nline two\n"
+
+
+def test_mouse():
+    """Buttons and menus of the recovery console."""
+    path = disk("mouse")
+    with Machine(OUT, "mouse", [*drive(path, "d0"), "-device", "nvme,serial=A,drive=d0"]) as m:
+        recovery(m)
+        for name, x in (("drives", 545), ("lang", 619)):
+            m.click(x, 730)
+            m.shot(name)
+        m.click(743, 730)
+        m.shot("help")
+        m.key("q")
+        time.sleep(0.3)
+        m.click(639, 33)
+        m.shot("home")
+        healthy(m)
 
 
 def test_usb_input():

@@ -1,0 +1,87 @@
+/// The pager over a file on a FAT volume, with a font that has nine pixels for every character.
+namespace os.units.fat
+
+priv fn text_file(content: [u8]) -> (os.fs.vfs.OpenFile, os.fs.vfs.VfsManager) needs { hw.Hw } {
+    let disk = image()
+    let fs = rs.unwrap_ok(os.fs.fat.FatFs.open_at(disk, 0, TOTAL_SECTORS))
+    rs.unwrap_ok(fs.write_file(disk, 0, "PAGES.TXT", content))
+    let found = rs.unwrap(rs.unwrap_ok(fs.locate_file(disk, 0, "PAGES.TXT")))
+    let entry = os.fs.entry.FsEntry.new("PAGES.TXT", "PAGES.TXT", false, content.len(), os.fs.entry.file_node(found.file.first_cluster))
+    let reader = rs.unwrap_ok(os.fs.fat.fs.open(mut fs, disk, entry))
+    (os.fs.vfs.OpenFile { reader, drive: disk }, os.fs.vfs.VfsManager { state: os.fs.vfs.STATE.share() })
+}
+
+priv fn metrics() -> os.ui.Metrics needs { hw.Hw } {
+    let glyphs = [os.font.Glyph { code: code.to_u32(), advance: 9, first: 0, count: 0 } for code in 32..0x500]
+    os.font.FONTS.at(os.font.Face.Small.index()).set(os.font.Font { ascent: 9, descent: -2, glyphs, runs: Vec.new() })
+    os.ui.Metrics.compute(1280, 800)
+}
+
+/// A pager whose lines hold `columns` characters.
+priv fn pager_over(move handle: os.fs.vfs.OpenFile, columns: i32) -> os.terminal.pager.Pager needs { hw.Hw } {
+    os.terminal.pager.Pager.file(move handle, metrics(), 9 * columns)
+}
+
+priv fn texts(page: [os.terminal.pager.PageLine]) -> Vec<str> {
+    [line.text.clone() for line in page]
+}
+
+test "pages keep every line from the start" {
+    provide { hw.Hw } {
+        let (handle, vfs) = text_file(b"a\x0ab\x0ac\x0ad\x0a")
+        let pager = pager_over(handle, 16)
+        for expected in [["a", "b"], ["c", "d"]] {
+            let page: Vec<os.terminal.pager.PageLine> = Vec.new()
+            assert (pager.next_page(vfs, mut page, 2) is .Running)
+            assert texts(page) == rs.vec_of([expected[0].clone(), expected[1].clone()])
+            assert !rs.any(page, { line => line.continuation })
+        }
+        let page: Vec<os.terminal.pager.PageLine> = Vec.new()
+        assert (pager.next_page(vfs, mut page, 2) is .Eof) && page.is_empty()
+    }
+}
+
+test "long lines wrap and say that they go on" {
+    provide { hw.Hw } {
+        let (handle, vfs) = text_file(b"abcdefgh\x0a")
+        let pager = pager_over(handle, 4)
+        let page: Vec<os.terminal.pager.PageLine> = Vec.new()
+        assert (pager.next_page(vfs, mut page, 2) is .Running)
+        assert page[0].text == "abcd" && !page[0].continuation
+        assert page[1].text == "efgh" && page[1].continuation
+    }
+}
+
+test "tabs and letters split between two reads" {
+    provide { hw.Hw } {
+        // The pager reads 4096 bytes at a time; a letter of two bytes lies across that border.
+        let content = Vec.filled(4095, '\n')
+        rs.extend(mut content, rs.bytes_of("Привіт\nx\ty\n"))
+        let (handle, vfs) = text_file(content)
+        let pager = pager_over(handle, 40)
+        let page: Vec<os.terminal.pager.PageLine> = Vec.new()
+        assert (pager.next_page(vfs, mut page, 5000) is .Eof)
+        assert page.len() == 4097
+        assert page[4095].text == "Привіт" && page[4096].text == "x    y"
+    }
+}
+
+test "binary files are not shown" {
+    provide { hw.Hw } {
+        let (handle, vfs) = text_file([0x00, 0x01, 0x02])
+        let pager = pager_over(handle, 16)
+        let page: Vec<os.terminal.pager.PageLine> = Vec.new()
+        assert (pager.next_page(vfs, mut page, 10) is .Binary)
+        assert pager.size() == 3 && pager.all_text().is_none()
+    }
+}
+
+test "a text pager pages and copies everything" {
+    provide { hw.Hw } {
+        let pager = os.terminal.pager.Pager.text(rs.vec_of(["one", "two", "three"]), metrics(), 640)
+        let page: Vec<os.terminal.pager.PageLine> = Vec.new()
+        assert (pager.next_page(os.fs.vfs.VfsManager { state: os.fs.vfs.STATE.share() }, mut page, 2) is .Running)
+        assert texts(page) == rs.vec_of(["one", "two"])
+        assert pager.all_text() == .Some("one\ntwo\nthree\n")
+    }
+}

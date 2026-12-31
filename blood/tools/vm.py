@@ -19,13 +19,16 @@ KVM = Path("/dev/kvm").exists()
 
 
 class Machine:
-    def __init__(self, out: Path, name: str, args: list[str], memory: str = "256M", cpu: str = "max"):
+    def __init__(self, out: Path, name: str, args: list[str], memory: str = "256M", cpu: str = "max",
+                 variables: Path = OVMF / "OVMF_VARS_4M.fd"):
         self.dir = out / "vm" / name
         shutil.rmtree(self.dir, ignore_errors=True)
         self.dir.mkdir(parents=True)
         self.log = self.dir / "serial.log"
         self.log.write_bytes(b"")
-        shutil.copy2(OVMF / "OVMF_VARS_4M.fd", self.dir / "vars.fd")
+        shutil.copy2(variables, self.dir / "vars.fd")
+        # The console puts the pointer in the middle.
+        self.pointer = (640, 400)
         qmp = self.dir / "qmp"
         command = [
             "qemu-system-x86_64", "-m", memory, "-cpu", cpu, "-smp", "4", "-display", "none", "-net", "none",
@@ -96,6 +99,19 @@ class Machine:
         self.call("input-send-event", events=[
             {"type": "rel", "data": {"axis": "x", "value": dx}}, {"type": "rel", "data": {"axis": "y", "value": dy}}])
         time.sleep(0.03)
+
+    def go(self, x: int, y: int):
+        """Moves the pointer to a place on a 1280x800 screen, in steps a PS/2 mouse can report."""
+        while self.pointer != (x, y):
+            step = [max(-40, min(40, to - at)) for to, at in zip((x, y), self.pointer)]
+            self.move(*step)
+            self.pointer = (self.pointer[0] + step[0], self.pointer[1] + step[1])
+
+    def click(self, x: int, y: int):
+        self.go(x, y)
+        time.sleep(0.1)
+        self.button()
+        time.sleep(0.5)
 
     def button(self, name: str = "left"):
         for down in (True, False):

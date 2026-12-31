@@ -63,6 +63,20 @@ priv fn set_fat16(mut disk: os.drivers.block.BlockDevice, cluster: u32, value: u
     disk.put((FAT_LBA).to_u64() * 512, fat)
 }
 
+/// `mkfs.vfat` rounds a volume down, so it is often smaller than its partition.
+test "a volume ends where it says, not where the partition does" {
+    provide { hw.Hw } {
+        let disk = image()
+        let boot = boot_sector()
+        rs.copy(mut boot[19..21], rs.to_le_bytes_u16(103u16))
+        disk.put(0, boot)
+        let fs = rs.unwrap_ok(os.fs.fat.FatFs.open_at(disk, 0, TOTAL_SECTORS))
+        assert fs.free_bytes(disk) is .Ok(free) && free == 100 * SECTOR
+        let small = rs.unwrap_ok(os.fs.fat.FatFs.open_at(disk, 0, 53))
+        assert small.free_bytes(disk) is .Ok(free) && free == 50 * SECTOR
+    }
+}
+
 test "rejects cyclic directory chain" {
     provide { hw.Hw } {
         let disk = image()
