@@ -1,0 +1,105 @@
+namespace lm.model.architecture
+
+@derive(Copy, Eq, Show)
+pub enum Architecture {
+    Qwen2
+    Qwen3
+    Llama
+    Gemma3
+    Phi3
+}
+
+@derive(Copy, Eq, Show)
+pub enum Activation {
+    Silu
+    GeluTanh
+}
+
+pub const Architecture.ALL: [Architecture; 5] = [
+    Architecture.Qwen2, Architecture.Qwen3, Architecture.Llama, Architecture.Gemma3,
+    Architecture.Phi3,
+]
+pub fn Architecture.from_name(name: str) -> Option<Architecture> {
+    rs.find(Architecture.ALL, { architecture => architecture.name() == name })
+}
+
+pub fn Architecture.name(this: Architecture) -> str {
+    match this {
+        Architecture.Qwen2 => "qwen2"
+        Architecture.Qwen3 => "qwen3"
+        Architecture.Llama => "llama"
+        Architecture.Gemma3 => "gemma3"
+        Architecture.Phi3 => "phi3"
+    }
+}
+
+pub fn Architecture.key(this: Architecture, suffix: str) -> str {
+    "${this.name()}.${suffix}"
+}
+
+pub fn Architecture.rope_layout(this: Architecture) -> lm.model.rope.RopeLayout {
+    match this {
+        Architecture.Qwen2 | Architecture.Qwen3 => lm.model.rope.RopeLayout.Half
+        Architecture.Llama => lm.model.rope.RopeLayout.Pairs
+        Architecture.Gemma3 | Architecture.Phi3 => lm.model.rope.RopeLayout.Half
+    }
+}
+
+pub fn Architecture.activation(this: Architecture) -> Activation {
+    match this {
+        Architecture.Qwen2 | Architecture.Qwen3 | Architecture.Llama | Architecture.Phi3 => Activation.Silu
+        Architecture.Gemma3 => Activation.GeluTanh
+    }
+}
+
+pub fn Architecture.embedding_scale(this: Architecture, hidden: u64) -> f32 {
+    match this {
+        Architecture.Qwen2 | Architecture.Qwen3 | Architecture.Llama | Architecture.Phi3 => 1.0
+        Architecture.Gemma3 => std.f32.sqrt(hidden.to_f32())
+    }
+}
+
+pub fn Architecture.qk_norm(this: Architecture) -> bool {
+    (this is Architecture.Gemma3 | Architecture.Qwen3)
+}
+
+pub fn Architecture.post_norms(this: Architecture) -> bool {
+    (this is Architecture.Gemma3)
+}
+
+pub fn Architecture.default_rms_epsilon(this: Architecture) -> Option<f32> {
+    match this {
+        Architecture.Gemma3 | Architecture.Qwen3 => .Some(1e-6)
+        Architecture.Qwen2 | Architecture.Llama | Architecture.Phi3 => .None
+    }
+}
+
+pub fn Architecture.default_rope_theta(this: Architecture) -> Option<f32> {
+    match this {
+        Architecture.Gemma3 | Architecture.Qwen3 => .Some(1000000.0)
+        Architecture.Qwen2 | Architecture.Llama | Architecture.Phi3 => .None
+    }
+}
+
+pub fn Architecture.default_rope_theta_swa(this: Architecture) -> Option<f32> {
+    match this {
+        Architecture.Gemma3 => .Some(10000.0)
+        Architecture.Qwen2 | Architecture.Qwen3 | Architecture.Llama | Architecture.Phi3 => .None
+    }
+}
+
+pub fn Architecture.default_rope_scaling(this: Architecture) -> Option<lm.model.scaling.RopeScaling> {
+    match this {
+        Architecture.Gemma3 => .Some(lm.model.scaling.RopeScaling.Linear { factor: 8.0 })
+        Architecture.Qwen2 | Architecture.Qwen3 | Architecture.Llama | Architecture.Phi3 => .None
+    }
+}
+
+pub fn Architecture.default_sliding_pattern(this: Architecture) -> u64 {
+    match this {
+        Architecture.Gemma3 => 6
+        Architecture.Qwen2 | Architecture.Qwen3 | Architecture.Llama | Architecture.Phi3 => 0
+    }
+}
+
+

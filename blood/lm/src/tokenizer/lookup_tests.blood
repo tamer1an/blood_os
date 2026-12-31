@@ -1,0 +1,11 @@
+namespace lm.tokenizer.lookup
+
+test "finds tokens and prefers the lowest id" {
+    let tokens: Vec<str> = ["beta", "alpha", "alpha"]
+    let sorted = sorted_ids(tokens)
+    assert find(tokens, sorted, "alpha") == .Some(1)
+    assert find(tokens, sorted, "beta") == .Some(0)
+    assert find(tokens, sorted, "gamma") == .None
+    assert find(tokens, sorted, "") == .None
+}
+

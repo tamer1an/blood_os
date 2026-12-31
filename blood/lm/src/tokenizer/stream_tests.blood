@@ -1,0 +1,52 @@
+namespace lm.tokenizer.stream
+
+test "passes complete text through" {
+    let pending = b"hello".to_vec()
+    assert drain_bytes(mut pending) == "hello"
+    assert pending.is_empty()
+}
+
+test "waits for the rest of a two byte character" {
+    let pending: Vec<u8> = [0xD0]
+    assert drain_bytes(mut pending) == ""
+    assert pending == [0xD0]
+    pending.push(0xBF)
+    assert drain_bytes(mut pending) == "п"
+    assert pending.is_empty()
+}
+
+test "keeps only the incomplete tail" {
+    let bytes = rs.bytes_of("при")
+    let last = rs.unwrap(rs.last(bytes))
+    let pending = bytes[..bytes.len() - 1].to_vec()
+    assert drain_bytes(mut pending) == "пр"
+    assert pending.len() == 1
+    pending.push(last)
+    assert drain_bytes(mut pending) == "и"
+    assert pending.is_empty()
+}
+
+test "waits for the rest of a four byte character" {
+    let bytes = rs.bytes_of("😀")
+    for index in 0..std.num.min(bytes.len(), bytes.len() - 1) {
+        let pending = bytes[..index + 1].to_vec()
+        assert drain_bytes(mut pending) == ""
+        assert pending == bytes[..index + 1]
+    }
+    let pending = bytes.clone()
+    assert drain_bytes(mut pending) == "😀"
+    assert pending.is_empty()
+}
+
+test "replaces invalid bytes without stopping" {
+    let pending: Vec<u8> = ['a', 0xFF, 'b']
+    assert drain_bytes(mut pending) == "a�b"
+    assert pending.is_empty()
+}
+
+test "finish flushes an incomplete tail" {
+    let pending: Vec<u8> = [0xD0]
+    assert take_lossy(mut pending) == "�"
+    assert pending.is_empty()
+}
+

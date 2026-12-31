@@ -1,0 +1,288 @@
+namespace lm.model.fixtures
+
+priv const MAGIC: u32 = 0x4655_4747
+
+priv fn push_string(mut out: Vec<u8>, text: str) {
+    out.push_bytes(rs.to_le_bytes_u64(text.len()))
+    out.push_bytes(text)
+}
+
+priv fn meta_string(mut out: Vec<u8>, key: str, value: str) {
+    push_string(mut out, key)
+    out.push_bytes(rs.to_le_bytes_u32(8u32))
+    push_string(mut out, value)
+}
+
+priv fn meta_u32(mut out: Vec<u8>, key: str, value: u32) {
+    push_string(mut out, key)
+    out.push_bytes(rs.to_le_bytes_u32(4u32))
+    out.push_bytes(rs.to_le_bytes_u32(value))
+}
+
+priv fn meta_f32(mut out: Vec<u8>, key: str, value: f32) {
+    push_string(mut out, key)
+    out.push_bytes(rs.to_le_bytes_u32(6u32))
+    out.push_bytes(rs.to_le_bytes_f32(value))
+}
+
+priv fn values(seed: u64, count: u64, ones: bool) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(count * 4)
+    for index in 0..count {
+        let value: f32 = if ones {
+            1.0
+        } else {
+            (((seed + index) * 37 % 17).to_f32() - 8.0) * 0.01
+        }
+        out.push_bytes(rs.to_le_bytes_f32(value))
+    }
+    out
+}
+
+@derive(Copy)
+pub enum TestRope {
+    None
+    Factors
+    Llama3
+    Linear
+    BadFactorsShape
+}
+
+pub fn model_bytes() -> Vec<u8> {
+    model_bytes_with("qwen2", true, TestRope.None)
+}
+
+pub fn model_bytes_with(architecture: str, with_biases: bool, rope: TestRope) -> Vec<u8> {
+    let entries: Vec<(str, Vec<u64>, bool)> = [
+        ("token_embd.weight", [4, 8], false),
+        ("output_norm.weight", [4], true),
+        ("blk.0.attn_norm.weight", [4], true),
+        ("blk.0.ffn_norm.weight", [4], true),
+        ("blk.0.attn_q.weight", [4, 4], false),
+        ("blk.0.attn_q.bias", [4], false),
+        ("blk.0.attn_k.weight", [4, 2], false),
+        ("blk.0.attn_k.bias", [2], false),
+        ("blk.0.attn_v.weight", [4, 2], false),
+        ("blk.0.attn_v.bias", [2], false),
+        ("blk.0.attn_output.weight", [4, 4], false),
+        ("blk.0.ffn_gate.weight", [4, 8], false),
+        ("blk.0.ffn_up.weight", [4, 8], false),
+        ("blk.0.ffn_down.weight", [8, 4], false),
+    ]
+    if !with_biases {
+        entries.retain({ p1 =>
+            let (name, _, _) = p1
+            !name.ends_with(".bias")
+        })
+    }
+    match rope {
+        TestRope.Factors => entries.push(("rope_freqs.weight", [1], true))
+        TestRope.BadFactorsShape => entries.push(("rope_freqs.weight", [2], true))
+        TestRope.None | TestRope.Llama3 | TestRope.Linear => {}
+    }
+    if architecture == "qwen3" {
+        entries.push(("blk.0.attn_q_norm.weight", [2], true))
+        entries.push(("blk.0.attn_k_norm.weight", [2], true))
+    }
+    let data: Vec<u8> = Vec.new()
+    let infos: Vec<(str, Vec<u64>, u64)> = Vec.new()
+    for seed in 0..entries.len() {
+        let (name, dims, ones) = entries[seed]
+        let count = rs.product_u64(dims)
+        let offset = data.len()
+        data.push_bytes(values(seed, count, ones))
+        infos.push((name.clone(), dims.clone(), offset))
+    }
+    let metadata: Vec<u8> = Vec.new()
+    meta_string(mut metadata, "general.architecture", architecture)
+    meta_u32(mut metadata, "${architecture}.block_count", 1)
+    meta_u32(mut metadata, "${architecture}.embedding_length", 4)
+    meta_u32(mut metadata, "${architecture}.feed_forward_length", 8)
+    meta_u32(mut metadata, "${architecture}.attention.head_count", 2)
+    meta_u32(mut metadata, "${architecture}.attention.head_count_kv", 1)
+    meta_f32(mut metadata, "${architecture}.attention.layer_norm_rms_epsilon", 1e-6)
+    meta_f32(mut metadata, "${architecture}.rope.freq_base", 10000.0)
+    if architecture == "llama" {
+        meta_u32(mut metadata, "llama.rope.dimension_count", 2)
+    }
+    match rope {
+        TestRope.Llama3 => {
+            meta_string(mut metadata, "${architecture}.rope.scaling.type", "llama3")
+            meta_f32(mut metadata, "${architecture}.rope.scaling.factor", 32.0)
+            meta_f32(mut metadata, "${architecture}.rope.scaling.low_freq_factor", 1.0)
+            meta_f32(mut metadata, "${architecture}.rope.scaling.high_freq_factor", 4.0)
+            meta_u32(mut metadata, "${architecture}.rope.scaling.original_context_length", 8192)
+        }
+        TestRope.Linear => {
+            meta_string(mut metadata, "${architecture}.rope.scaling.type", "linear")
+            meta_f32(mut metadata, "${architecture}.rope.scaling.factor", 8.0)
+        }
+        TestRope.None | TestRope.Factors | TestRope.BadFactorsShape => {}
+    }
+    let metadata_count = 8u64 + rs.bool_u64(architecture == "llama")
+    match rope {
+        TestRope.Llama3 => { metadata_count += 5 }
+        TestRope.Linear => { metadata_count += 2 }
+        TestRope.None | TestRope.Factors | TestRope.BadFactorsShape => {}
+    }
+    let out: Vec<u8> = Vec.new()
+    out.push_bytes(rs.to_le_bytes_u32(MAGIC))
+    out.push_bytes(rs.to_le_bytes_u32(3u32))
+    out.push_bytes(rs.to_le_bytes_u64(infos.len()))
+    out.push_bytes(rs.to_le_bytes_u64(metadata_count))
+    out.push_bytes(metadata)
+    for (name, dims, offset) in infos {
+        push_string(mut out, name)
+        out.push_bytes(rs.to_le_bytes_u32(dims.len().to_u32()))
+        for dim in dims {
+            out.push_bytes(rs.to_le_bytes_u64(dim))
+        }
+        out.push_bytes(rs.to_le_bytes_u32(0u32))
+        out.push_bytes(rs.to_le_bytes_u64(offset))
+    }
+    while out.len() % 32 != 0 {
+        out.push(0)
+    }
+    out.push_bytes(data)
+    out
+}
+
+pub fn load(bytes: [u8], capacity: u64) -> lm.model.Model {
+    let gguf = rs.unwrap_ok(lm.gguf.Gguf.open(bytes.to_vec()))
+    rs.unwrap_ok(lm.model.Model.load(gguf, capacity))
+}
+
+pub fn phi3_bytes() -> Vec<u8> {
+    phi3_bytes_with(8, 16)
+}
+
+pub fn phi3_bytes_with(qkv_rows: u64, up_rows: u64) -> Vec<u8> {
+    let hidden: u64 = 4u64
+    let q_dim: u64 = 4u64
+    let feed_forward: u64 = 8u64
+    let vocab: u64 = 8u64
+    let layers: u64 = 2u64
+    let entries: Vec<(str, Vec<u64>, bool)> = [("token_embd.weight", [hidden, vocab], false), ("output_norm.weight", [hidden], true)]
+    for layer_ in 0..layers {
+        let prefix: str = "blk.${layer_}."
+        rs.extend(mut entries, [
+            ("${prefix}attn_norm.weight", [hidden], true),
+            ("${prefix}ffn_norm.weight", [hidden], true),
+            ("${prefix}attn_qkv.weight", [hidden, qkv_rows], false),
+            ("${prefix}attn_output.weight", [q_dim, hidden], false),
+            ("${prefix}ffn_up.weight", [hidden, up_rows], false),
+            ("${prefix}ffn_down.weight", [feed_forward, hidden], false),
+        ])
+    }
+    let data: Vec<u8> = Vec.new()
+    let infos: Vec<(str, Vec<u64>, u64)> = Vec.new()
+    for seed in 0..entries.len() {
+        let (name, dims, ones) = entries[seed]
+        let count = rs.product_u64(dims)
+        let offset = data.len()
+        data.push_bytes(values(seed, count, ones))
+        infos.push((name.clone(), [d for d in dims], offset))
+    }
+    let metadata: Vec<u8> = Vec.new()
+    meta_string(mut metadata, "general.architecture", "phi3")
+    meta_u32(mut metadata, "phi3.block_count", layers.to_u32())
+    meta_u32(mut metadata, "phi3.embedding_length", hidden.to_u32())
+    meta_u32(mut metadata, "phi3.feed_forward_length", feed_forward.to_u32())
+    meta_u32(mut metadata, "phi3.attention.head_count", 2)
+    meta_u32(mut metadata, "phi3.attention.head_count_kv", 1)
+    meta_f32(mut metadata, "phi3.attention.layer_norm_rms_epsilon", 1e-5)
+    meta_f32(mut metadata, "phi3.rope.freq_base", 250000.0)
+    meta_u32(mut metadata, "phi3.rope.dimension_count", 2)
+    meta_u32(mut metadata, "phi3.context_length", 16)
+    let out: Vec<u8> = Vec.new()
+    out.push_bytes(rs.to_le_bytes_u32(MAGIC))
+    out.push_bytes(rs.to_le_bytes_u32(3u32))
+    out.push_bytes(rs.to_le_bytes_u64(infos.len()))
+    out.push_bytes(rs.to_le_bytes_u64(10u64))
+    out.push_bytes(metadata)
+    for (name, dims, offset) in infos {
+        push_string(mut out, name)
+        out.push_bytes(rs.to_le_bytes_u32(dims.len().to_u32()))
+        for dim in dims {
+            out.push_bytes(rs.to_le_bytes_u64(dim))
+        }
+        out.push_bytes(rs.to_le_bytes_u32(0u32))
+        out.push_bytes(rs.to_le_bytes_u64(offset))
+    }
+    while out.len() % 32 != 0 {
+        out.push(0)
+    }
+    out.push_bytes(data)
+    out
+}
+
+pub fn gemma3_bytes(layers: u64, sliding_window: u32, sliding_pattern: Option<u32>) -> Vec<u8> {
+    let hidden: u64 = 4u64
+    let q_dim: u64 = 8u64
+    let kv_dim: u64 = 4u64
+    let feed_forward: u64 = 8u64
+    let vocab: u64 = 8u64
+    let entries: Vec<(str, Vec<u64>, bool)> = [("token_embd.weight", [hidden, vocab], false), ("output_norm.weight", [hidden], true)]
+    for layer_ in 0..layers {
+        let prefix: str = "blk.${layer_}."
+        rs.extend(mut entries, [
+            ("${prefix}attn_norm.weight", [hidden], true),
+            ("${prefix}ffn_norm.weight", [hidden], true),
+            ("${prefix}post_attention_norm.weight", [hidden], true),
+            ("${prefix}post_ffw_norm.weight", [hidden], true),
+            ("${prefix}attn_q_norm.weight", [4], true),
+            ("${prefix}attn_k_norm.weight", [4], true),
+            ("${prefix}attn_q.weight", [hidden, q_dim], false),
+            ("${prefix}attn_k.weight", [hidden, kv_dim], false),
+            ("${prefix}attn_v.weight", [hidden, kv_dim], false),
+            ("${prefix}attn_output.weight", [q_dim, hidden], false),
+            ("${prefix}ffn_gate.weight", [hidden, feed_forward], false),
+            ("${prefix}ffn_up.weight", [hidden, feed_forward], false),
+            ("${prefix}ffn_down.weight", [feed_forward, hidden], false),
+        ])
+    }
+    let data: Vec<u8> = Vec.new()
+    let infos: Vec<(str, Vec<u64>, u64)> = Vec.new()
+    for seed in 0..entries.len() {
+        let (name, dims, ones) = entries[seed]
+        let count = rs.product_u64(dims)
+        let offset = data.len()
+        data.push_bytes(values(seed, count, ones))
+        infos.push((name.clone(), [d for d in dims], offset))
+    }
+    let metadata: Vec<u8> = Vec.new()
+    meta_string(mut metadata, "general.architecture", "gemma3")
+    meta_u32(mut metadata, "gemma3.block_count", layers.to_u32())
+    meta_u32(mut metadata, "gemma3.embedding_length", hidden.to_u32())
+    meta_u32(mut metadata, "gemma3.feed_forward_length", feed_forward.to_u32())
+    meta_u32(mut metadata, "gemma3.attention.head_count", 2)
+    meta_u32(mut metadata, "gemma3.attention.head_count_kv", 1)
+    meta_u32(mut metadata, "gemma3.attention.key_length", 4)
+    meta_u32(mut metadata, "gemma3.attention.value_length", 4)
+    meta_u32(mut metadata, "gemma3.attention.sliding_window", sliding_window)
+    let metadata_count: u64 = 9u64
+    if sliding_pattern is .Some(pattern) {
+        meta_u32(mut metadata, "gemma3.attention.sliding_window_pattern", pattern)
+        metadata_count += 1
+    }
+    let out: Vec<u8> = Vec.new()
+    out.push_bytes(rs.to_le_bytes_u32(MAGIC))
+    out.push_bytes(rs.to_le_bytes_u32(3u32))
+    out.push_bytes(rs.to_le_bytes_u64(infos.len()))
+    out.push_bytes(rs.to_le_bytes_u64(metadata_count))
+    out.push_bytes(metadata)
+    for (name, dims, offset) in infos {
+        push_string(mut out, name)
+        out.push_bytes(rs.to_le_bytes_u32(dims.len().to_u32()))
+        for dim in dims {
+            out.push_bytes(rs.to_le_bytes_u64(dim))
+        }
+        out.push_bytes(rs.to_le_bytes_u32(0u32))
+        out.push_bytes(rs.to_le_bytes_u64(offset))
+    }
+    while out.len() % 32 != 0 {
+        out.push(0)
+    }
+    out.push_bytes(data)
+    out
+}
+

@@ -1,0 +1,309 @@
+namespace lm.gguf.types
+
+@derive(Copy, Eq, Show)
+pub enum MetaType {
+    U8
+    I8
+    U16
+    I16
+    U32
+    I32
+    F32
+    Bool
+    Str
+    Array
+    U64
+    I64
+    F64
+}
+
+pub fn MetaType.from_id(id: u32) -> Option<MetaType> {
+    .Some(match id {
+        0 => MetaType.U8
+        1 => MetaType.I8
+        2 => MetaType.U16
+        3 => MetaType.I16
+        4 => MetaType.U32
+        5 => MetaType.I32
+        6 => MetaType.F32
+        7 => MetaType.Bool
+        8 => MetaType.Str
+        9 => MetaType.Array
+        10 => MetaType.U64
+        11 => MetaType.I64
+        12 => MetaType.F64
+        _ => return .None
+    })
+}
+
+pub fn MetaType.id(this: MetaType) -> u32 {
+    match this {
+        MetaType.U8 => 0
+        MetaType.I8 => 1
+        MetaType.U16 => 2
+        MetaType.I16 => 3
+        MetaType.U32 => 4
+        MetaType.I32 => 5
+        MetaType.F32 => 6
+        MetaType.Bool => 7
+        MetaType.Str => 8
+        MetaType.Array => 9
+        MetaType.U64 => 10
+        MetaType.I64 => 11
+        MetaType.F64 => 12
+    }
+}
+
+pub fn MetaType.name(this: MetaType) -> str {
+    match this {
+        MetaType.U8 => "u8"
+        MetaType.I8 => "i8"
+        MetaType.U16 => "u16"
+        MetaType.I16 => "i16"
+        MetaType.U32 => "u32"
+        MetaType.I32 => "i32"
+        MetaType.F32 => "f32"
+        MetaType.Bool => "bool"
+        MetaType.Str => "string"
+        MetaType.Array => "array"
+        MetaType.U64 => "u64"
+        MetaType.I64 => "i64"
+        MetaType.F64 => "f64"
+    }
+}
+
+pub fn MetaType.fixed_size(this: MetaType) -> Option<u64> {
+    .Some(match this {
+        MetaType.U8 | MetaType.I8 | MetaType.Bool => 1
+        MetaType.U16 | MetaType.I16 => 2
+        MetaType.U32 | MetaType.I32 | MetaType.F32 => 4
+        MetaType.U64 | MetaType.I64 | MetaType.F64 => 8
+        MetaType.Str | MetaType.Array => return .None
+    })
+}
+
+
+@derive(Copy, Eq, Show)
+pub struct BlockLayout {
+    pub elements: u64
+    pub bytes: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum TensorType {
+    F32
+    F16
+    Q4_0
+    Q4_1
+    Q5_0
+    Q5_1
+    Q8_0
+    Q8_1
+    Q2K
+    Q3K
+    Q4K
+    Q5K
+    Q6K
+    Q8K
+    Iq2Xxs
+    Iq2Xs
+    Iq3Xxs
+    Iq1S
+    Iq4Nl
+    Iq3S
+    Iq2S
+    Iq4Xs
+    I8
+    I16
+    I32
+    I64
+    F64
+    Iq1M
+    Bf16
+    Tq1_0
+    Tq2_0
+    Mxfp4
+}
+
+pub fn TensorType.from_id(id: u32) -> Option<TensorType> {
+    .Some(match id {
+        0 => TensorType.F32
+        1 => TensorType.F16
+        2 => TensorType.Q4_0
+        3 => TensorType.Q4_1
+        6 => TensorType.Q5_0
+        7 => TensorType.Q5_1
+        8 => TensorType.Q8_0
+        9 => TensorType.Q8_1
+        10 => TensorType.Q2K
+        11 => TensorType.Q3K
+        12 => TensorType.Q4K
+        13 => TensorType.Q5K
+        14 => TensorType.Q6K
+        15 => TensorType.Q8K
+        16 => TensorType.Iq2Xxs
+        17 => TensorType.Iq2Xs
+        18 => TensorType.Iq3Xxs
+        19 => TensorType.Iq1S
+        20 => TensorType.Iq4Nl
+        21 => TensorType.Iq3S
+        22 => TensorType.Iq2S
+        23 => TensorType.Iq4Xs
+        24 => TensorType.I8
+        25 => TensorType.I16
+        26 => TensorType.I32
+        27 => TensorType.I64
+        28 => TensorType.F64
+        29 => TensorType.Iq1M
+        30 => TensorType.Bf16
+        34 => TensorType.Tq1_0
+        35 => TensorType.Tq2_0
+        39 => TensorType.Mxfp4
+        _ => return .None
+    })
+}
+
+pub fn TensorType.id(this: TensorType) -> u32 {
+    match this {
+        TensorType.F32 => 0
+        TensorType.F16 => 1
+        TensorType.Q4_0 => 2
+        TensorType.Q4_1 => 3
+        TensorType.Q5_0 => 6
+        TensorType.Q5_1 => 7
+        TensorType.Q8_0 => 8
+        TensorType.Q8_1 => 9
+        TensorType.Q2K => 10
+        TensorType.Q3K => 11
+        TensorType.Q4K => 12
+        TensorType.Q5K => 13
+        TensorType.Q6K => 14
+        TensorType.Q8K => 15
+        TensorType.Iq2Xxs => 16
+        TensorType.Iq2Xs => 17
+        TensorType.Iq3Xxs => 18
+        TensorType.Iq1S => 19
+        TensorType.Iq4Nl => 20
+        TensorType.Iq3S => 21
+        TensorType.Iq2S => 22
+        TensorType.Iq4Xs => 23
+        TensorType.I8 => 24
+        TensorType.I16 => 25
+        TensorType.I32 => 26
+        TensorType.I64 => 27
+        TensorType.F64 => 28
+        TensorType.Iq1M => 29
+        TensorType.Bf16 => 30
+        TensorType.Tq1_0 => 34
+        TensorType.Tq2_0 => 35
+        TensorType.Mxfp4 => 39
+    }
+}
+
+pub fn TensorType.name(this: TensorType) -> str {
+    match this {
+        TensorType.F32 => "F32"
+        TensorType.F16 => "F16"
+        TensorType.Q4_0 => "Q4_0"
+        TensorType.Q4_1 => "Q4_1"
+        TensorType.Q5_0 => "Q5_0"
+        TensorType.Q5_1 => "Q5_1"
+        TensorType.Q8_0 => "Q8_0"
+        TensorType.Q8_1 => "Q8_1"
+        TensorType.Q2K => "Q2_K"
+        TensorType.Q3K => "Q3_K"
+        TensorType.Q4K => "Q4_K"
+        TensorType.Q5K => "Q5_K"
+        TensorType.Q6K => "Q6_K"
+        TensorType.Q8K => "Q8_K"
+        TensorType.Iq2Xxs => "IQ2_XXS"
+        TensorType.Iq2Xs => "IQ2_XS"
+        TensorType.Iq3Xxs => "IQ3_XXS"
+        TensorType.Iq1S => "IQ1_S"
+        TensorType.Iq4Nl => "IQ4_NL"
+        TensorType.Iq3S => "IQ3_S"
+        TensorType.Iq2S => "IQ2_S"
+        TensorType.Iq4Xs => "IQ4_XS"
+        TensorType.I8 => "I8"
+        TensorType.I16 => "I16"
+        TensorType.I32 => "I32"
+        TensorType.I64 => "I64"
+        TensorType.F64 => "F64"
+        TensorType.Iq1M => "IQ1_M"
+        TensorType.Bf16 => "BF16"
+        TensorType.Tq1_0 => "TQ1_0"
+        TensorType.Tq2_0 => "TQ2_0"
+        TensorType.Mxfp4 => "MXFP4"
+    }
+}
+
+pub fn TensorType.layout(this: TensorType) -> BlockLayout {
+    match this {
+        TensorType.F32 | TensorType.I32 => BlockLayout { elements: 1, bytes: 4 }
+        TensorType.F16 | TensorType.I16 | TensorType.Bf16 => BlockLayout { elements: 1, bytes: 2 }
+        TensorType.I8 => BlockLayout { elements: 1, bytes: 1 }
+        TensorType.I64 | TensorType.F64 => BlockLayout { elements: 1, bytes: 8 }
+        TensorType.Q4_0 | TensorType.Iq4Nl => BlockLayout { elements: 32, bytes: 18 }
+        TensorType.Q4_1 => BlockLayout { elements: 32, bytes: 20 }
+        TensorType.Q5_0 => BlockLayout { elements: 32, bytes: 22 }
+        TensorType.Q5_1 => BlockLayout { elements: 32, bytes: 24 }
+        TensorType.Q8_0 => BlockLayout { elements: 32, bytes: 34 }
+        TensorType.Q8_1 => BlockLayout { elements: 32, bytes: 36 }
+        TensorType.Mxfp4 => BlockLayout { elements: 32, bytes: 17 }
+        TensorType.Q2K => BlockLayout { elements: 256, bytes: 84 }
+        TensorType.Q3K | TensorType.Iq3S => BlockLayout { elements: 256, bytes: 110 }
+        TensorType.Q4K => BlockLayout { elements: 256, bytes: 144 }
+        TensorType.Q5K => BlockLayout { elements: 256, bytes: 176 }
+        TensorType.Q6K => BlockLayout { elements: 256, bytes: 210 }
+        TensorType.Q8K => BlockLayout { elements: 256, bytes: 292 }
+        TensorType.Iq2Xxs => BlockLayout { elements: 256, bytes: 66 }
+        TensorType.Iq2Xs => BlockLayout { elements: 256, bytes: 74 }
+        TensorType.Iq3Xxs => BlockLayout { elements: 256, bytes: 98 }
+        TensorType.Iq1S => BlockLayout { elements: 256, bytes: 50 }
+        TensorType.Iq2S => BlockLayout { elements: 256, bytes: 82 }
+        TensorType.Iq4Xs => BlockLayout { elements: 256, bytes: 136 }
+        TensorType.Iq1M => BlockLayout { elements: 256, bytes: 56 }
+        TensorType.Tq1_0 => BlockLayout { elements: 256, bytes: 54 }
+        TensorType.Tq2_0 => BlockLayout { elements: 256, bytes: 66 }
+    }
+}
+
+pub fn TensorType.is_quantized(this: TensorType) -> bool {
+    this.layout().elements > 1
+}
+
+
+pub fn file_type_name(id: u64) -> Option<str> {
+    .Some(match id {
+        0 => "F32"
+        1 => "F16"
+        2 => "Q4_0"
+        3 => "Q4_1"
+        7 => "Q8_0"
+        8 => "Q5_0"
+        9 => "Q5_1"
+        10 => "Q2_K"
+        11 => "Q3_K_S"
+        12 => "Q3_K_M"
+        13 => "Q3_K_L"
+        14 => "Q4_K_S"
+        15 => "Q4_K_M"
+        16 => "Q5_K_S"
+        17 => "Q5_K_M"
+        18 => "Q6_K"
+        19 => "IQ2_XXS"
+        20 => "IQ2_XS"
+        21 => "Q2_K_S"
+        22 => "IQ3_XS"
+        23 => "IQ3_XXS"
+        24 => "IQ1_S"
+        25 => "IQ4_NL"
+        26 => "IQ3_S"
+        27 => "IQ2_S"
+        28 => "IQ4_XS"
+        29 => "IQ1_M"
+        30 => "BF16"
+        _ => return .None
+    })
+}
+

@@ -1,0 +1,365 @@
+namespace lm.tokenizer.pre
+
+priv const CONTRACTIONS: [str; 7] = ["'s", "'t", "'re", "'ve", "'m", "'ll", "'d"]
+
+@derive(Copy, Eq, Show)
+pub enum PreTokenizer {
+    Qwen2
+    Llama3
+    Dbrx
+    Tekken
+    SmolLm
+}
+
+pub fn PreTokenizer.from_name(name: str) -> Option<PreTokenizer> {
+    match name {
+        "qwen2" | "deepseek-r1-qwen" => .Some(PreTokenizer.Qwen2)
+        "llama-bpe" => .Some(PreTokenizer.Llama3)
+        "dbrx" => .Some(PreTokenizer.Dbrx)
+        "tekken" => .Some(PreTokenizer.Tekken)
+        "smollm" => .Some(PreTokenizer.SmolLm)
+        _ => .None
+    }
+}
+
+pub fn PreTokenizer.normalizes_nfc(this: PreTokenizer) -> bool {
+    (this is PreTokenizer.Qwen2 | PreTokenizer.Llama3)
+}
+
+pub fn PreTokenizer.strips_special_whitespace(this: PreTokenizer) -> bool {
+    this == PreTokenizer.Dbrx
+}
+
+pub fn PreTokenizer.digit_limit(this: PreTokenizer) -> u64 {
+    match this {
+        PreTokenizer.Qwen2 | PreTokenizer.Tekken | PreTokenizer.SmolLm => 1
+        PreTokenizer.Llama3 | PreTokenizer.Dbrx => 3
+    }
+}
+
+
+pub fn split(chars: [u32], kind: PreTokenizer) -> Vec<(u64, u64)> {
+    if kind == PreTokenizer.Tekken {
+        return split_tekken(chars)
+    }
+    if kind == PreTokenizer.SmolLm {
+        return split_smol_lm(chars)
+    }
+    let pieces: Vec<(u64, u64)> = Vec.new()
+    let position: u64 = 0u64
+    while position < chars.len() {
+        let end = next_piece(chars, position, kind)
+        pieces.push((position, end))
+        position = end
+    }
+    pieces
+}
+
+priv fn split_smol_lm(chars: [u32]) -> Vec<(u64, u64)> {
+    let pieces: Vec<(u64, u64)> = Vec.new()
+    let position: u64 = 0u64
+    while position < chars.len() {
+        if lm.tokenizer.unicode.is_number(chars[position]) {
+            pieces.push((position, position + 1))
+            position += 1
+            continue
+        }
+        let start = position
+        while position < chars.len() && !lm.tokenizer.unicode.is_number(chars[position]) {
+            position += 1
+        }
+        let inner = start
+        while inner < position {
+            let end = next_gpt2_piece(chars, inner, position)
+            pieces.push((inner, end))
+            inner = end
+        }
+    }
+    pieces
+}
+
+priv fn next_gpt2_piece(chars: [u32], start: u64, end: u64) -> u64 {
+    if smol_lm_contraction(chars, start, end) is .Some(found) {
+        return found
+    }
+    let space = chars[start] == ' '
+    let word_start: u64 = if space {
+        start + 1
+    } else {
+        start
+    }
+    if word_start < end && lm.tokenizer.unicode.is_letter(chars[word_start]) {
+        let position = word_start
+        while position < end && lm.tokenizer.unicode.is_letter(chars[position]) {
+            position += 1
+        }
+        return position
+    }
+    if word_start < end && is_symbol(chars[word_start]) {
+        let position = word_start
+        while position < end && is_symbol(chars[position]) {
+            position += 1
+        }
+        return position
+    }
+    if lm.tokenizer.unicode.is_whitespace(chars[start]) {
+        let position = start
+        while position < end && lm.tokenizer.unicode.is_whitespace(chars[position]) {
+            position += 1
+        }
+        if position < end && position - start >= 2 {
+            return position - 1
+        }
+        return position
+    }
+    start + 1
+}
+
+priv fn smol_lm_contraction(chars: [u32], start: u64, end: u64) -> Option<u64> {
+    if chars[start] != '\'' {
+        return .None
+    }
+    for candidate in CONTRACTIONS {
+        let v1 = rs.str_chars(candidate)
+        let length = v1.len()
+        if start + length > end {
+            continue
+        }
+        let v2 = rs.str_chars(candidate)
+        if rs.all_true([chars[start + (i1)] == v2[i1] for i1 in 0..v2.len()]) {
+            return .Some(start + length)
+        }
+    }
+    .None
+}
+
+priv fn split_tekken(chars: [u32]) -> Vec<(u64, u64)> {
+    let pieces: Vec<(u64, u64)> = Vec.new()
+    let position: u64 = 0u64
+    while position < chars.len() {
+        let end = next_tekken_piece(chars, position)
+        pieces.push((position, end))
+        position = end
+    }
+    pieces
+}
+
+priv fn next_tekken_piece(chars: [u32], start: u64) -> u64 {
+    if tekken_word_end(chars, start) is .Some(end) {
+        return end
+    }
+    let code = chars[start]
+    if lm.tokenizer.unicode.is_number(code) {
+        return start + 1
+    }
+    if tekken_symbol_run(chars, start) is .Some(end) {
+        return end
+    }
+    if lm.tokenizer.unicode.is_whitespace(code) {
+        return whitespace_run(chars, start)
+    }
+    start + 1
+}
+
+priv fn tekken_prefix(ch: u32) -> bool {
+    let code = ch
+    !(ch is '\r' | '\n') && !lm.tokenizer.unicode.is_letter(code) && !lm.tokenizer.unicode.is_number(code)
+}
+
+priv fn tekken_word_end(chars: [u32], start: u64) -> Option<u64> {
+    if start >= chars.len() {
+        return .None
+    }
+    if tekken_prefix(chars[start]) {
+        if tekken_word_at(chars, start + 1) is .Some(end) {
+            return .Some(end)
+        }
+    }
+    tekken_word_at(chars, start)
+}
+
+priv fn tekken_word_at(chars: [u32], start: u64) -> Option<u64> {
+    if start >= chars.len() {
+        return .None
+    }
+    if tekken_word_branch_lower(chars, start) is .Some(end) {
+        return .Some(end)
+    }
+    tekken_word_branch_upper(chars, start)
+}
+
+priv fn tekken_word_branch_lower(chars: [u32], start: u64) -> Option<u64> {
+    let upper_end = start
+    while upper_end < chars.len() && lm.tokenizer.unicode.is_upper_word(chars[upper_end]) {
+        upper_end += 1
+    }
+    if upper_end < chars.len() && lm.tokenizer.unicode.is_lower_word(chars[upper_end]) {
+        let end = upper_end + 1
+        while end < chars.len() && lm.tokenizer.unicode.is_lower_word(chars[end]) {
+            end += 1
+        }
+        return .Some(end)
+    }
+    let position = upper_end
+    while position > start {
+        position -= 1
+        if lm.tokenizer.unicode.is_lower_word(chars[position]) {
+            let end = position + 1
+            while end < chars.len() && lm.tokenizer.unicode.is_lower_word(chars[end]) {
+                end += 1
+            }
+            return .Some(end)
+        }
+    }
+    .None
+}
+
+priv fn tekken_word_branch_upper(chars: [u32], start: u64) -> Option<u64> {
+    if start >= chars.len() || !lm.tokenizer.unicode.is_upper_word(chars[start]) {
+        return .None
+    }
+    let end = start + 1
+    while end < chars.len() && lm.tokenizer.unicode.is_upper_word(chars[end]) {
+        end += 1
+    }
+    while end < chars.len() && lm.tokenizer.unicode.is_lower_word(chars[end]) {
+        end += 1
+    }
+    .Some(end)
+}
+
+priv fn tekken_symbol(ch: u32) -> bool {
+    let code = ch
+    !lm.tokenizer.unicode.is_whitespace(code) && !lm.tokenizer.unicode.is_letter(code) && !lm.tokenizer.unicode.is_number(code)
+}
+
+priv fn tekken_symbol_run(chars: [u32], start: u64) -> Option<u64> {
+    let position = start
+    if chars[position] == ' ' {
+        position += 1
+    }
+    let end = position
+    while end < chars.len() && tekken_symbol(chars[end]) {
+        end += 1
+    }
+    if end == position {
+        return .None
+    }
+    while end < chars.len() && (chars[end] is '\r' | '\n' | '/') {
+        end += 1
+    }
+    .Some(end)
+}
+
+priv fn next_piece(chars: [u32], start: u64, kind: PreTokenizer) -> u64 {
+    if contraction(chars, start) is .Some(end) {
+        return end
+    }
+    let code = chars[start]
+    if lm.tokenizer.unicode.is_letter(code) {
+        return letter_run(chars, start)
+    }
+    let prefix_allowed = !(chars[start] is '\r' | '\n') && !lm.tokenizer.unicode.is_number(code)
+    if prefix_allowed && start + 1 < chars.len() && lm.tokenizer.unicode.is_letter(chars[start + 1]) {
+        return letter_run(chars, start + 1)
+    }
+    if lm.tokenizer.unicode.is_number(code) {
+        return number_run(chars, start, kind.digit_limit())
+    }
+    if symbol_run(chars, start) is .Some(end) {
+        return end
+    }
+    if lm.tokenizer.unicode.is_whitespace(code) {
+        return whitespace_run(chars, start)
+    }
+    start + 1
+}
+
+priv fn number_run(chars: [u32], start: u64, limit: u64) -> u64 {
+    let end = start
+    while end < chars.len() && end - start < limit && lm.tokenizer.unicode.is_number(chars[end]) {
+        end += 1
+    }
+    end
+}
+
+priv fn contraction(chars: [u32], start: u64) -> Option<u64> {
+    if chars[start] != '\'' {
+        return .None
+    }
+    for candidate in CONTRACTIONS {
+        let v1 = rs.str_chars(candidate)
+        let length = v1.len()
+        if start + length > chars.len() {
+            continue
+        }
+        let v2 = rs.str_chars(candidate)
+        let matched = rs.all_true([fold(chars[start + (i1)]) == v2[i1] for i1 in 0..v2.len()])
+        if matched {
+            return .Some(start + length)
+        }
+    }
+    .None
+}
+
+priv fn fold(ch: u32) -> u32 {
+    if rs.char_is_ascii_uppercase(ch) {
+        rs.char_to_ascii_lowercase(ch)
+    } else {
+        ch
+    }
+}
+
+priv fn letter_run(chars: [u32], start: u64) -> u64 {
+    let end = start
+    while end < chars.len() && lm.tokenizer.unicode.is_letter(chars[end]) {
+        end += 1
+    }
+    end
+}
+
+priv fn is_symbol(ch: u32) -> bool {
+    let code = ch
+    !lm.tokenizer.unicode.is_whitespace(code) && !lm.tokenizer.unicode.is_letter(code) && !lm.tokenizer.unicode.is_number(code)
+}
+
+priv fn symbol_run(chars: [u32], start: u64) -> Option<u64> {
+    let position = start
+    if chars[position] == ' ' {
+        position += 1
+    }
+    let end = position
+    while end < chars.len() && is_symbol(chars[end]) {
+        end += 1
+    }
+    if end == position {
+        return .None
+    }
+    while end < chars.len() && (chars[end] is '\r' | '\n') {
+        end += 1
+    }
+    .Some(end)
+}
+
+priv fn whitespace_end(chars: [u32], start: u64) -> u64 {
+    let end = start
+    while end < chars.len() && lm.tokenizer.unicode.is_whitespace(chars[end]) {
+        end += 1
+    }
+    end
+}
+
+priv fn whitespace_run(chars: [u32], start: u64) -> u64 {
+    let end = whitespace_end(chars, start)
+    if (chars[end - 1] is '\r' | '\n') {
+        return end
+    }
+    if end == chars.len() {
+        return end
+    }
+    if end - start >= 2 {
+        return end - 1
+    }
+    end
+}
+

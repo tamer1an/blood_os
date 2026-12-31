@@ -1,0 +1,33 @@
+namespace lm.tokenizer.unicode
+
+test "classifies categories" {
+    assert is_letter('a')
+    assert is_letter(0x42F)
+    assert is_letter(0x4F60)
+    assert !is_letter('1')
+    assert !is_letter(' ')
+    assert is_number('7')
+    assert is_number(0x663)
+    assert !is_number('a')
+    assert is_whitespace(' ')
+    assert is_whitespace('\n')
+    assert is_whitespace(0x3000)
+    assert !is_whitespace('.')
+}
+
+test "classifies case and mark classes" {
+    assert is_upper_word('A')
+    assert !is_upper_word('a')
+    assert !is_lower_word('A')
+    assert is_lower_word('a')
+    assert is_upper_word(0x416)
+    assert !is_lower_word(0x416)
+    assert is_lower_word(0x436)
+    assert is_upper_word(0x4E2D)
+    assert is_lower_word(0x4E2D)
+    assert is_upper_word(0x0301)
+    assert is_lower_word(0x0301)
+    assert !is_upper_word('1')
+    assert !is_lower_word(' ')
+}
+

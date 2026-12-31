@@ -1,0 +1,28 @@
+namespace lm.tokenizer.bytes
+
+test "maps printable bytes to themselves" {
+    let chars = byte_chars()
+    assert chars[33u8.to_u64()] == '!'
+    assert chars[126u8.to_u64()] == '~'
+    assert chars[97u8.to_u64()] == 'a'
+}
+
+test "maps control bytes into gpt2 range" {
+    let chars = byte_chars()
+    assert chars[32u8.to_u64()] == 0x0120
+    assert chars[10u8.to_u64()] == 0x010A
+    assert chars[9u8.to_u64()] == 0x0109
+    assert chars[13u8.to_u64()] == 0x010D
+    assert chars[0x00] == 0x0100
+}
+
+test "assigns unique codes" {
+    let chars = byte_chars()
+    let seen: [bool; 512] = [false; 512]
+    for code in chars {
+        assert code < 512
+        assert !seen[code.to_u64()]
+        seen[code.to_u64()] = true
+    }
+}
+

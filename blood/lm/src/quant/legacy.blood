@@ -1,0 +1,47 @@
+namespace lm.quant.legacy
+
+pub fn q4_0(src: [u8], mut out: [f32]) {
+    for i1 in 0..std.num.min(src.len() / 18, out.len() / 32) {
+        let block = src[i1 * 18..(i1 + 1) * 18]
+        let scale = lm.quant.half.read_f16(block[0..2])
+        let quants: [u8] = block[2..18]
+        for index in 0..quants.len() {
+            let byte = quants[index]
+            let low = (byte & 0x0F).to_i32() - 8
+            let high = (byte >> 4).to_i32() - 8
+            out[i1 * 32 + index] = scale * low.to_f32()
+            out[i1 * 32 + index + 16] = scale * high.to_f32()
+        }
+    }
+}
+
+pub fn q5_0(src: [u8], mut out: [f32]) {
+    for i1 in 0..std.num.min(src.len() / 22, out.len() / 32) {
+        let block = src[i1 * 22..(i1 + 1) * 22]
+        let scale = lm.quant.half.read_f16(block[0..2])
+        let high_bits = std.bytes.load_u32_le(block, 2)
+        let quants: [u8] = block[6..22]
+        for index in 0..16 {
+            let byte = quants[index]
+            let high0 = (high_bits >> index.to_u32() & 1).to_u8() << 4
+            let high1 = (high_bits >> (index + 16).to_u32() & 1).to_u8() << 4
+            let low = (byte & 0x0F | high0).to_i32() - 16
+            let high = (byte >> 4 | high1).to_i32() - 16
+            out[i1 * 32 + index] = scale * low.to_f32()
+            out[i1 * 32 + index + 16] = scale * high.to_f32()
+        }
+    }
+}
+
+pub fn q8_0(src: [u8], mut out: [f32]) {
+    for i1 in 0..std.num.min(src.len() / 34, out.len() / 32) {
+        let block = src[i1 * 34..(i1 + 1) * 34]
+        let scale = lm.quant.half.read_f16(block[0..2])
+        let v1 = block[2..34]
+        for index in 0..v1.len() {
+            let raw = v1[index]
+            out[i1 * 32 + index] = scale * raw.to_i8().to_f32()
+        }
+    }
+}
+

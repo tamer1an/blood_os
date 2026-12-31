@@ -1,0 +1,151 @@
+namespace lm.model.layer_
+
+pub struct Matrix {
+    pub name: str
+    pub start_row: u64
+    pub rows: u64
+}
+
+pub fn Matrix.full(weights: lm.tensor.Weights, name: str, rows: u64, columns: u64) -> Result<Matrix, lm.model.error.ModelError> {
+    let _ = weight(weights, name, rows, columns)?
+    .Ok(Matrix { name: name.clone(), start_row: 0, rows })
+}
+
+pub fn Matrix.range(weights: lm.tensor.Weights, name: str, start_row: u64, rows: u64, total_rows: u64, columns: u64) -> Result<Matrix, lm.model.error.ModelError> {
+    let _ = weight(weights, name, total_rows, columns)?
+    if (rs.none_or((try start_row.checked_add(rows)).ok(), { move end => end > total_rows })) {
+        return .Err(lm.model.error.ModelError.Shape(name.clone()))
+    }
+    .Ok(Matrix { name: name.clone(), start_row, rows })
+}
+
+
+pub struct Layer {
+    pub attn_norm: Vec<f32>
+    pub ffn_norm: Vec<f32>
+    pub post_attention_norm: Vec<f32>
+    pub post_ffn_norm: Vec<f32>
+    pub attn_q_norm: Vec<f32>
+    pub attn_k_norm: Vec<f32>
+    pub attn_q: Matrix
+    pub attn_k: Matrix
+    pub attn_v: Matrix
+    pub attn_output: Matrix
+    pub ffn_gate: Matrix
+    pub ffn_up: Matrix
+    pub ffn_down: Matrix
+    pub attn_q_bias: Vec<f32>
+    pub attn_k_bias: Vec<f32>
+    pub attn_v_bias: Vec<f32>
+}
+
+pub fn Layer.load(image: [u8], weights: lm.tensor.Weights, index: u64, config: lm.model.config.Config) -> Result<Layer, lm.model.error.ModelError> {
+    let hidden = config.hidden
+    let head_dim = config.head_dim
+    let q_dim = config.q_dim
+    let kv_dim = config.kv_dim()
+    let feed_forward = config.feed_forward
+    let qk_norm: Option<(Vec<f32>, Vec<f32>)> = if config.qk_norm {
+        .Some((vector(image, weights, "blk.${index}.attn_q_norm.weight", head_dim)?, vector(image, weights, "blk.${index}.attn_k_norm.weight", head_dim)?))
+    } else {
+        .None
+    }
+    let post_norms: Option<(Vec<f32>, Vec<f32>)> = if config.post_norms {
+        .Some((vector(image, weights, "blk.${index}.post_attention_norm.weight", hidden)?, vector(image, weights, "blk.${index}.post_ffw_norm.weight", hidden)?))
+    } else {
+        .None
+    }
+    let qkv_name: str = "blk.${index}.attn_qkv.weight"
+    let (attn_q, attn_k, attn_v) = if weights.has(qkv_name) {
+        let total: u64 = (try q_dim.checked_add((try kv_dim.checked_mul(2)).ok().ok_or(lm.model.error.ModelError.Shape(qkv_name.clone()))?)).ok().ok_or(lm.model.error.ModelError.Shape(qkv_name.clone()))?
+        (Matrix.range(weights, qkv_name, 0, q_dim, total, hidden)?, Matrix.range(weights, qkv_name, q_dim, kv_dim, total, hidden)?, Matrix.range(weights, qkv_name, q_dim + kv_dim, kv_dim, total, hidden)?)
+    } else {
+        (Matrix.full(weights, "blk.${index}.attn_q.weight", q_dim, hidden)?, Matrix.full(weights, "blk.${index}.attn_k.weight", kv_dim, hidden)?, Matrix.full(weights, "blk.${index}.attn_v.weight", kv_dim, hidden)?)
+    }
+    let gate_name: str = "blk.${index}.ffn_gate.weight"
+    let up_name: str = "blk.${index}.ffn_up.weight"
+    let (ffn_gate, ffn_up) = if weights.has(gate_name) {
+        (Matrix.full(weights, gate_name, feed_forward, hidden)?, Matrix.full(weights, up_name, feed_forward, hidden)?)
+    } else {
+        let total: u64 = (try feed_forward.checked_mul(2)).ok().ok_or(lm.model.error.ModelError.Shape(up_name.clone()))?
+        (Matrix.range(weights, up_name, 0, feed_forward, total, hidden)?, Matrix.range(weights, up_name, feed_forward, feed_forward, total, hidden)?)
+    }
+    let (post_attention_norm, post_ffn_norm) = match post_norms {
+        .Some((attention, ffn)) => (attention, ffn)
+        .None => (Vec.new<f32>(), Vec.new<f32>())
+    }
+    let (attn_q_norm, attn_k_norm) = match qk_norm {
+        .Some((query, key)) => (query, key)
+        .None => (Vec.new<f32>(), Vec.new<f32>())
+    }
+    .Ok(Layer {
+        attn_norm: vector(image, weights, "blk.${index}.attn_norm.weight", hidden)?,
+        ffn_norm: vector(image, weights, "blk.${index}.ffn_norm.weight", hidden)?,
+        post_attention_norm,
+        post_ffn_norm,
+        attn_q_norm,
+        attn_k_norm,
+        attn_q,
+        attn_k,
+        attn_v,
+        attn_output: Matrix.full(weights, "blk.${index}.attn_output.weight", hidden, q_dim)?,
+        ffn_gate,
+        ffn_up,
+        ffn_down: Matrix.full(weights, "blk.${index}.ffn_down.weight", hidden, feed_forward)?,
+        attn_q_bias: bias(image, weights, "blk.${index}.attn_q.bias", q_dim)?,
+        attn_k_bias: bias(image, weights, "blk.${index}.attn_k.bias", kv_dim)?,
+        attn_v_bias: bias(image, weights, "blk.${index}.attn_v.bias", kv_dim)?,
+    })
+}
+
+
+pub fn weight(weights: lm.tensor.Weights, name: str, rows: u64, columns: u64) -> Result<str, lm.model.error.ModelError> {
+    let tensor: view lm.tensor.Tensor = weights.get(name).map_err({ move e => lm.model.error.ModelError.from_TensorError(move e) })?
+    let found_rows: u64 = tensor.rows().ok_or(lm.model.error.ModelError.Shape(name.clone()))?
+    if found_rows != rows || tensor.row_len() != columns {
+        return .Err(lm.model.error.ModelError.Shape(name.clone()))
+    }
+    .Ok(name.clone())
+}
+
+pub fn vector(image: [u8], weights: lm.tensor.Weights, name: str, len: u64) -> Result<Vec<f32>, lm.model.error.ModelError> {
+    let tensor: view lm.tensor.Tensor = weights.get(name).map_err({ move e => lm.model.error.ModelError.from_TensorError(move e) })?
+    if tensor.elements() != len {
+        return .Err(lm.model.error.ModelError.Shape(name.clone()))
+    }
+    let values: Vec<f32> = lm.model.zeroed_f32(len).ok_or(move lm.model.error.ModelError.Memory)?
+    tensor.dequantize(image, mut values).map_err({ move e => lm.model.error.ModelError.from_TensorError(move e) })?
+    .Ok(values)
+}
+
+priv fn bias(image: [u8], weights: lm.tensor.Weights, name: str, len: u64) -> Result<Vec<f32>, lm.model.error.ModelError> {
+    if !weights.has(name) {
+        return .Ok(Vec.new())
+    }
+    vector(image, weights, name, len)
+}
+
+pub fn add_bias(mut out: [f32], bias: [f32]) {
+    if bias.is_empty() {
+        return
+    }
+    for i1 in 0..std.num.min(out.len(), bias.len()) {
+        let offset = bias[i1]
+        out[i1] += offset
+    }
+}
+
+priv fn silu(value: f32) -> f32 {
+    value / (1.0 + std.f32.exp(-value))
+}
+
+pub fn activate(kind: lm.model.architecture.Activation, value: f32) -> f32 {
+    match kind {
+        lm.model.architecture.Activation.Silu => silu(value)
+        lm.model.architecture.Activation.GeluTanh => {
+            let inner = 0.7978846 * (value + 0.044715 * value * value * value)
+            0.5 * value * (1.0 + std.f32.tanh(inner))
+        }
+    }
+}
+

@@ -1,0 +1,114 @@
+namespace lm.model.rope
+
+@derive(Copy, Eq, Show)
+pub enum RopeLayout {
+    Pairs
+    Half
+}
+
+pub struct Rope {
+    pub frequencies: Vec<f32>
+    pub cos: Vec<f32>
+    pub sin: Vec<f32>
+    pub layout: RopeLayout
+}
+
+pub fn Rope.new(theta: f32, head_dim: u64, scaling: lm.model.scaling.RopeScaling, layout: RopeLayout) -> Option<Rope> {
+    let frequencies = scaling.frequencies(theta, head_dim, .None)?
+    Rope.with_frequencies(move frequencies, layout)
+}
+
+pub fn Rope.from_factors(theta: f32, head_dim: u64, factors: [f32], layout: RopeLayout) -> Option<Rope> {
+    let frequencies = lm.model.scaling.RopeScaling.Factors.frequencies(theta, head_dim, .Some(factors))?
+    Rope.with_frequencies(move frequencies, layout)
+}
+
+pub fn Rope.with_frequencies(move frequencies: Vec<f32>, layout: RopeLayout) -> Option<Rope> {
+    let half = frequencies.len()
+    let cos: Vec<f32> = Vec.new()
+    rs.try_reserve_exact(mut cos, half).ok()?
+    rs.resize(mut cos, half, 1.0)
+    let sin: Vec<f32> = Vec.new()
+    rs.try_reserve_exact(mut sin, half).ok()?
+    rs.resize(mut sin, half, 0.0)
+    .Some(Rope { frequencies, cos, sin, layout })
+}
+
+pub fn Rope.prepare(mut this: Rope, position: u64) {
+    let base = position.to_f32()
+    for i1 in 0..std.num.min(std.num.min(this.cos.len(), this.sin.len()), this.frequencies.len()) {
+        let frequency = this.frequencies[i1]
+        let angle = base * frequency
+        this.cos[i1] = std.f32.cos(angle)
+        this.sin[i1] = std.f32.sin(angle)
+    }
+}
+
+pub fn Rope.apply(this: Rope, mut values: [f32]) {
+    let half = this.frequencies.len()
+    match this.layout {
+        RopeLayout.Pairs => {
+            for index in 0..half {
+                let (sin, cos) = (this.sin[index], this.cos[index])
+                let low = values[index * 2]
+                let high = values[index * 2 + 1]
+                values[index * 2] = low * cos - high * sin
+                values[index * 2 + 1] = low * sin + high * cos
+            }
+        }
+        RopeLayout.Half => {
+            for index in 0..half {
+                let (sin, cos) = (this.sin[index], this.cos[index])
+                let low = values[index]
+                let high = values[index + half]
+                values[index] = low * cos - high * sin
+                values[index + half] = low * sin + high * cos
+            }
+        }
+    }
+}
+
+
+pub fn rms_norm(input: [f32], weight: [f32], epsilon: f32, mut out: [f32]) {
+    let squares: f64 = 0.0f64
+    for value in input {
+        squares += value.to_f64() * value.to_f64()
+    }
+    let mean = squares / input.len().to_f64()
+    let scale = (1.0 / std.f64.sqrt(mean + epsilon.to_f64())).to_f32()
+    for i1 in 0..std.num.min(std.num.min(out.len(), input.len()), weight.len()) {
+        let value = input[i1]
+        let gain = weight[i1]
+        out[i1] = value * scale * gain
+    }
+}
+
+pub fn rms_norm_in_place(mut values: [f32], weight: [f32], epsilon: f32) {
+    let squares: f64 = 0.0f64
+    for value in values {
+        squares += value.to_f64() * value.to_f64()
+    }
+    let mean = squares / values.len().to_f64()
+    let scale = (1.0 / std.f64.sqrt(mean + epsilon.to_f64())).to_f32()
+    for i1 in 0..std.num.min(values.len(), weight.len()) {
+        let gain = weight[i1]
+        values[i1] = values[i1] * scale * gain
+    }
+}
+
+
+/// Rotates every query and key head of one token.
+pub fn rotate_heads(mut rope: Rope, position: u64, head_dim: u64, mut query: [f32], mut key: [f32]) {
+    rope.prepare(position)
+    for head in 0..query.len() / head_dim {
+        rope.apply(mut query[head * head_dim..(head + 1) * head_dim])
+    }
+    for head in 0..key.len() / head_dim {
+        rope.apply(mut key[head * head_dim..(head + 1) * head_dim])
+    }
+}
+
+/// `rotate_heads` with Gemma's sliding-window rotation.
+pub fn rotate_local(mut local: Vec<Rope>, position: u64, head_dim: u64, mut query: [f32], mut key: [f32]) {
+    rotate_heads(mut local[0], position, head_dim, mut query, mut key)
+}

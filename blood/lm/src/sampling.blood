@@ -1,0 +1,25 @@
+namespace lm.sampling
+
+@derive(Copy, Eq, Show)
+pub struct SamplingProfile {
+    pub temperature: f32
+    pub top_p: f32
+    pub top_k: Option<u64>
+    pub seed: u64
+    pub repeat_penalty: f32
+    pub repeat_last_n: u64
+}
+
+pub fn SamplingProfile.new(temperature: f32, top_p: f32, top_k: Option<u64>, seed: u64, repeat_penalty: f32, repeat_last_n: u64) -> SamplingProfile {
+    SamplingProfile { temperature, top_p, top_k, seed, repeat_penalty, repeat_last_n }
+}
+
+pub fn SamplingProfile.bench() -> SamplingProfile {
+    SamplingProfile.new(0.0, 1.0, .None, 42, 1.0, 96)
+}
+
+pub fn SamplingProfile.sampler(this: SamplingProfile) -> Result<lm.sampler.Sampler, lm.sampler.SamplerError> {
+    lm.sampler.Sampler.new(this.temperature, this.top_k, this.seed)?.with_top_p(this.top_p)
+}
+
+

@@ -1,0 +1,34 @@
+namespace lm.tokenizer.special
+
+priv fn special(text: str, id: u32) -> SpecialToken {
+    SpecialToken { text: text.clone(), id }
+}
+
+test "matches leftmost longest without stripping" {
+    let specials: [SpecialToken; 2] = [special("<|end|>", 1), special("<|end|>more", 2)]
+    let out: Vec<u32> = Vec.new()
+    encode(specials, false, "a <|end|>more b<|end|>", mut out, { text, out =>
+        if !text.is_empty() {
+            out.push(text.len().to_u32() + 10)
+        }
+    })
+    assert out == [12u32, 2, 12, 1]
+}
+
+test "strips whitespace around specials" {
+    let specials: [SpecialToken; 1] = [special("<|end|>", 1)]
+    let out: Vec<u32> = Vec.new()
+    encode(specials, true, "a \t<|end|>\n b", mut out, { text, out => rs.extend(mut out, [text.byte(i1).to_u32() for i1 in 0..text.len()]) })
+    assert out == [97u8.to_u32(), 1, 98u8.to_u32()]
+    out.clear()
+    encode(specials, true, " <|end|> ", mut out, { text, out => rs.extend(mut out, [text.byte(i2).to_u32() for i2 in 0..text.len()]) })
+    assert out == [1u32]
+}
+
+test "rejects empty special in collection" {
+    let tokens: Vec<str> = ["", "<|end|>"]
+    let types: Vec<i32> = [lm.tokenizer.TOKEN_TYPE_CONTROL, lm.tokenizer.TOKEN_TYPE_CONTROL]
+    let flags: Vec<bool> = Vec.filled(2, false)
+    assert (collect(tokens, types, false, mut flags).err() is .Some(lm.tokenizer.TokenizerError.EmptySpecialToken))
+}
+

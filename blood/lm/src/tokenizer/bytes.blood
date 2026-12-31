@@ -1,0 +1,22 @@
+namespace lm.tokenizer.bytes
+
+pub fn byte_chars() -> [u32; 256] {
+    let chars: [u32; 256] = [0u32; 256]
+    let assigned: [bool; 256] = [false; 256]
+    for byte in 0..256u64 {
+        let printable = (byte >= 0x21 && byte <= 0x7E) || (byte >= 0xA1 && byte <= 0xAC) || (byte >= 0xAE && byte <= 0xFF)
+        if printable {
+            chars[byte] = byte.to_u32()
+            assigned[byte] = true
+        }
+    }
+    let next: u32 = 0u32
+    for byte in 0..256u64 {
+        if !assigned[byte] {
+            chars[byte] = 256 + next
+            next += 1
+        }
+    }
+    chars
+}
+

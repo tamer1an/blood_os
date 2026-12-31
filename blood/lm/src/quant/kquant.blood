@@ -1,0 +1,113 @@
+namespace lm.quant.kquant
+
+pub const Q4_K_BLOCK_BYTES: u64 = 144
+
+pub const Q5_K_BLOCK_BYTES: u64 = 176
+
+pub const Q6_K_BLOCK_BYTES: u64 = 210
+
+pub const BLOCK_ELEMENTS: u64 = 256
+
+pub fn scale_min(scales: [u8], index: u64) -> (u8, u8) {
+    if index < 4 {
+        (scales[index] & 63, scales[index + 4] & 63)
+    } else {
+        (scales[index + 4] & 0x0F | scales[index - 4] >> 6 << 4, scales[index + 4] >> 4 | scales[index] >> 6 << 4)
+    }
+}
+
+pub fn q4_k(src: [u8], mut out: [f32]) {
+    for i1 in 0..std.num.min(src.len() / Q4_K_BLOCK_BYTES, out.len() / BLOCK_ELEMENTS) {
+        let block = src[i1 * Q4_K_BLOCK_BYTES..(i1 + 1) * Q4_K_BLOCK_BYTES]
+        let scale = lm.quant.half.read_f16(block[0..2])
+        let minimum = lm.quant.half.read_f16(block[2..4])
+        let scales: [u8] = block[4..16]
+        let quants: [u8] = block[16..144]
+        for group in 0..4 {
+            let (scale0, min0) = scale_min(scales, group * 2)
+            let (scale1, min1) = scale_min(scales, group * 2 + 1)
+            let factor0 = scale * scale0.to_f32()
+            let offset0 = minimum * min0.to_f32()
+            let factor1 = scale * scale1.to_f32()
+            let offset1 = minimum * min1.to_f32()
+            let chunk: [u8] = quants[group * 32..group * 32 + 32]
+            let base = group * 64
+            for index in 0..32 {
+                out[i1 * BLOCK_ELEMENTS + base + index] = factor0 * (chunk[index] & 0x0F).to_f32() - offset0
+                out[i1 * BLOCK_ELEMENTS + base + 32 + index] = factor1 * (chunk[index] >> 4).to_f32() - offset1
+            }
+        }
+    }
+}
+
+pub fn q5_k(src: [u8], mut out: [f32]) {
+    for i1 in 0..std.num.min(src.len() / Q5_K_BLOCK_BYTES, out.len() / BLOCK_ELEMENTS) {
+        let block = src[i1 * Q5_K_BLOCK_BYTES..(i1 + 1) * Q5_K_BLOCK_BYTES]
+        let scale = lm.quant.half.read_f16(block[0..2])
+        let minimum = lm.quant.half.read_f16(block[2..4])
+        let scales: [u8] = block[4..16]
+        let qh: [u8] = block[16..48]
+        let quants: [u8] = block[48..176]
+        let is_: u64 = 0
+        let u1: u8 = 1u8
+        let u2: u8 = 2u8
+        for group in 0..4 {
+            let (scale0, min0) = scale_min(scales, is_)
+            let (scale1, min1) = scale_min(scales, is_ + 1)
+            let factor0 = scale * scale0.to_f32()
+            let offset0 = minimum * min0.to_f32()
+            let factor1 = scale * scale1.to_f32()
+            let offset1 = minimum * min1.to_f32()
+            let chunk: [u8] = quants[group * 32..group * 32 + 32]
+            let high: [u8] = qh[..32]
+            let base = group * 64
+            for index in 0..32 {
+                let high0: i32 = if high[index] & u1 != 0 {
+                    16
+                } else {
+                    0
+                }
+                let high1: i32 = if high[index] & u2 != 0 {
+                    16
+                } else {
+                    0
+                }
+                out[i1 * BLOCK_ELEMENTS + base + index] = factor0 * ((chunk[index] & 0x0F).to_f32() + high0.to_f32()) - offset0
+                out[i1 * BLOCK_ELEMENTS + base + 32 + index] = factor1 * ((chunk[index] >> 4).to_f32() + high1.to_f32()) - offset1
+            }
+            is_ += 2
+            u1 <<= 2
+            u2 <<= 2
+        }
+    }
+}
+
+pub fn q6_k(src: [u8], mut out: [f32]) {
+    for i1 in 0..std.num.min(src.len() / Q6_K_BLOCK_BYTES, out.len() / BLOCK_ELEMENTS) {
+        let block = src[i1 * Q6_K_BLOCK_BYTES..(i1 + 1) * Q6_K_BLOCK_BYTES]
+        let quants: [u8] = block[0..128]
+        let high_bits: [u8] = block[128..192]
+        let scales: [u8] = block[192..208]
+        let scale = lm.quant.half.read_f16(block[208..210])
+        for half in 0..2 {
+            let low0: [u8] = quants[half * 64..half * 64 + 32]
+            let low1: [u8] = quants[half * 64 + 32..half * 64 + 64]
+            let high: [u8] = high_bits[half * 32..half * 32 + 32]
+            let block_scales: [u8] = scales[half * 8..half * 8 + 8]
+            let base = half * 128
+            for index in 0..32 {
+                let is_ = index / 16
+                let high_byte = high[index]
+                let q1 = ((low0[index] & 0x0F | (high_byte & 0x03) << 4).to_i32() - 32).to_f32()
+                let q2 = ((low1[index] & 0x0F | (high_byte >> 2 & 0x03) << 4).to_i32() - 32).to_f32()
+                let q3 = ((low0[index] >> 4 | (high_byte >> 4 & 0x03) << 4).to_i32() - 32).to_f32()
+                let q4 = ((low1[index] >> 4 | (high_byte >> 6 & 0x03) << 4).to_i32() - 32).to_f32()
+                out[i1 * BLOCK_ELEMENTS + base + index] = scale * block_scales[is_].to_i8().to_f32() * q1
+                out[i1 * BLOCK_ELEMENTS + base + 32 + index] = scale * block_scales[is_ + 2].to_i8().to_f32() * q2
+                out[i1 * BLOCK_ELEMENTS + base + 64 + index] = scale * block_scales[is_ + 4].to_i8().to_f32() * q3
+                out[i1 * BLOCK_ELEMENTS + base + 96 + index] = scale * block_scales[is_ + 6].to_i8().to_f32() * q4
+            }
+        }
+    }
+}
+

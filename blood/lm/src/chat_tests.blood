@@ -1,0 +1,167 @@
+namespace lm.chat
+
+test "wraps a chatml user turn" {
+    assert ChatFormat.ChatMl.prompt(.None, "Hi") == "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n"
+    assert ChatFormat.ChatMl.prompt(.Some("Be brief"), "Hi") == "<|im_start|>system\nBe brief<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n"
+    assert ChatFormat.ChatMl.continuation("Next") == "<|im_start|>user\nNext<|im_end|>\n<|im_start|>assistant\n"
+}
+
+test "wraps a llama3 user turn" {
+    assert ChatFormat.Llama3.prompt(.None, "Hi") == "<|begin_of_text|><|start_header_id|>user<|end_header_id|>\n\nHi<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"
+    assert ChatFormat.Llama3.prompt(.Some("Be brief"), "Hi") == "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\nBe brief<|eot_id|><|start_header_id|>user<|end_header_id|>\n\nHi<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"
+    assert ChatFormat.Llama3.continuation("Next") == "<|start_header_id|>user<|end_header_id|>\n\nNext<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"
+    assert ChatFormat.Llama3.turn_end() == "<|eot_id|>"
+}
+
+test "formats assistant turns for restarts" {
+    assert ChatFormat.ChatMl.turn(Role.Assistant, "Hello") == "<|im_start|>assistant\nHello<|im_end|>\n"
+    assert ChatFormat.Llama3.turn(Role.Assistant, "Hello") == "<|start_header_id|>assistant<|end_header_id|>\n\nHello<|eot_id|>"
+}
+
+test "wraps a gemma3 conversation" {
+    assert ChatFormat.Gemma3.prompt(.None, "Hi") == "<bos><start_of_turn>user\nHi<end_of_turn>\n<start_of_turn>model\n"
+    assert ChatFormat.Gemma3.prompt(.Some("Be brief"), "Hi") == "<bos><start_of_turn>user\nBe brief<end_of_turn>\n<start_of_turn>user\nHi<end_of_turn>\n<start_of_turn>model\n"
+    assert ChatFormat.Gemma3.continuation("Next") == "<start_of_turn>user\nNext<end_of_turn>\n<start_of_turn>model\n"
+    assert ChatFormat.Gemma3.turn(Role.Assistant, "Hello") == "<start_of_turn>model\nHello<end_of_turn>\n"
+    assert ChatFormat.Gemma3.turn_end() == "<end_of_turn>\n"
+}
+
+test "wraps a mistral conversation" {
+    assert ChatFormat.Mistral.prompt(.None, "Hi") == "<s>[INST]Hi[/INST]"
+    assert ChatFormat.Mistral.prompt(.Some("Be brief"), "Hi") == "<s>[INST]Be brief\n\nHi[/INST]"
+    assert ChatFormat.Mistral.continuation("Next") == "[INST]Next[/INST]"
+    assert ChatFormat.Mistral.turn(Role.Assistant, "Hello") == "Hello</s>"
+    assert ChatFormat.Mistral.turn_end() == "</s>"
+    assert ChatFormat.Mistral.transcript(.Some("Rules"), [
+        (Role.User, "First"), (Role.Assistant, "One"), (Role.User, "Second"),
+        (Role.Assistant, "Two"),
+    ], "Third") == "<s>[INST]Rules\n\nFirst[/INST]One</s>[INST]Second[/INST]Two</s>[INST]Third[/INST]"
+    assert ChatFormat.ChatMl.transcript(.Some("Rules"), [(Role.User, "First"), (Role.Assistant, "One")], "Second") == "<|im_start|>system\nRules<|im_end|>\n<|im_start|>user\nFirst<|im_end|>\n<|im_start|>assistant\nOne<|im_end|>\n<|im_start|>user\nSecond<|im_end|>\n<|im_start|>assistant\n"
+}
+
+test "wraps qwen3 with thinking control" {
+    assert ChatFormat.Qwen3.prompt_with(.None, "Hi", false) == "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+    assert ChatFormat.Qwen3.prompt_with(.None, "Hi", true) == "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n"
+    assert ChatFormat.Qwen3.continuation_with("Next", false) == "<|im_start|>user\nNext<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+    assert ChatFormat.Qwen3.continuation_with("Next", true) == "<|im_start|>user\nNext<|im_end|>\n<|im_start|>assistant\n"
+    assert ChatFormat.Qwen3.prompt(.None, "Hi") == "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+}
+
+test "wraps a smollm2 conversation" {
+    assert ChatFormat.SmolLm2.prompt(.None, "Hi") == "<|im_start|>system\nYou are a helpful AI assistant named SmolLM, trained by Hugging Face<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n"
+    assert ChatFormat.SmolLm2.prompt(.Some("Be brief"), "Hi") == "<|im_start|>system\nBe brief<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n"
+    assert ChatFormat.SmolLm2.continuation("Next") == "<|im_start|>user\nNext<|im_end|>\n<|im_start|>assistant\n"
+    assert ChatFormat.SmolLm2.turn(Role.Assistant, "Hello") == "<|im_start|>assistant\nHello<|im_end|>\n"
+    assert ChatFormat.SmolLm2.transcript(.None, [(Role.User, "First"), (Role.Assistant, "One")], "Second") == "<|im_start|>system\nYou are a helpful AI assistant named SmolLM, trained by Hugging Face<|im_end|>\n<|im_start|>user\nFirst<|im_end|>\n<|im_start|>assistant\nOne<|im_end|>\n<|im_start|>user\nSecond<|im_end|>\n<|im_start|>assistant\n"
+    assert ChatFormat.SmolLm2.bos() == ""
+    assert ChatFormat.SmolLm2.turn_end() == "<|im_end|>\n"
+    assert !ChatFormat.SmolLm2.supports_thinking()
+    assert ChatFormat.SmolLm2.stop_markers()[0] == "<|im_end|>"
+}
+
+test "wraps a deepseek conversation" {
+    assert ChatFormat.DeepSeek.prompt(.None, "Hi") == "<｜begin▁of▁sentence｜><｜User｜>Hi<｜Assistant｜>"
+    assert ChatFormat.DeepSeek.prompt(.Some("Be brief"), "Hi") == "<｜begin▁of▁sentence｜>Be brief<｜User｜>Hi<｜Assistant｜>"
+    assert ChatFormat.DeepSeek.continuation("Next") == "<｜User｜>Next<｜Assistant｜>"
+    assert ChatFormat.DeepSeek.turn(Role.Assistant, "Hello") == "<｜Assistant｜>Hello<｜end▁of▁sentence｜>"
+    assert ChatFormat.DeepSeek.turn(Role.Assistant, "reasoning</think>answer") == "<｜Assistant｜>answer<｜end▁of▁sentence｜>"
+    assert ChatFormat.DeepSeek.turn(Role.User, "Question") == "<｜User｜>Question"
+    assert ChatFormat.DeepSeek.turn(Role.System, "Rules") == "Rules"
+    assert ChatFormat.DeepSeek.transcript(.Some("Rules"), [(Role.User, "First"), (Role.Assistant, "One")], "Second") == "<｜begin▁of▁sentence｜>Rules<｜User｜>First<｜Assistant｜>One<｜end▁of▁sentence｜><｜User｜>Second<｜Assistant｜>"
+    assert ChatFormat.DeepSeek.bos() == DEEPSEEK_BOS
+    assert ChatFormat.DeepSeek.turn_end() == DEEPSEEK_EOS
+    assert !ChatFormat.DeepSeek.supports_thinking()
+    assert ChatFormat.DeepSeek.stop_markers()[0] == DEEPSEEK_EOS
+}
+
+test "detects chat formats from gguf templates" {
+    let cases: [(str, lm.model.architecture.Architecture, ChatFormat); 8] = [
+        ("<|im_start|>user\n{{ content }}<|im_end|>", lm.model.architecture.Architecture.Qwen2, ChatFormat.ChatMl),
+        ("<|im_start|>user\n{{ content }}<|im_end|> enable_thinking", lm.model.architecture.Architecture.Qwen3, ChatFormat.Qwen3),
+        ("<|start_header_id|>{{ role }}<|end_header_id|>", lm.model.architecture.Architecture.Llama, ChatFormat.Llama3),
+        ("<start_of_turn>user\n{{ content }}<end_of_turn>", lm.model.architecture.Architecture.Gemma3, ChatFormat.Gemma3),
+        ("[INST] {{ content }} [/INST]", lm.model.architecture.Architecture.Llama, ChatFormat.Mistral),
+        ("<|im_start|>system<|im_sep|>{{ content }}<|im_end|>", lm.model.architecture.Architecture.Phi3, ChatFormat.Phi4),
+        ("You are a helpful AI assistant named SmolLM, trained by Hugging Face<|im_end|>", lm.model.architecture.Architecture.Llama, ChatFormat.SmolLm2),
+        ("{{ bos_token }}{% for message in messages %}{% if message['role'] == 'user' %}{{ '<｜User｜>' + message['content'] }}{% else %}{{ '<｜Assistant｜>' + message['content'] + '<｜end▁of▁sentence｜>' }}{% endif %}{% endfor %}", lm.model.architecture.Architecture.Qwen2, ChatFormat.DeepSeek),
+    ]
+    for (template, architecture, expected) in cases {
+        assert ChatFormat.from_template(template, architecture) == .Some(expected)
+    }
+    assert ChatFormat.from_template("{{ messages }}", lm.model.architecture.Architecture.Llama) == .None
+}
+
+test "wraps a phi4 conversation" {
+    assert ChatFormat.Phi4.prompt(.None, "Hi") == "<|im_start|>user<|im_sep|>Hi<|im_end|><|im_start|>assistant<|im_sep|>"
+    assert ChatFormat.Phi4.prompt(.Some("Be brief"), "Hi") == "<|im_start|>system<|im_sep|>Be brief<|im_end|><|im_start|>user<|im_sep|>Hi<|im_end|><|im_start|>assistant<|im_sep|>"
+    assert ChatFormat.Phi4.continuation("Next") == "<|im_start|>user<|im_sep|>Next<|im_end|><|im_start|>assistant<|im_sep|>"
+    assert ChatFormat.Phi4.turn(Role.Assistant, "Hello") == "<|im_start|>assistant<|im_sep|>Hello<|im_end|>"
+    assert ChatFormat.Phi4.turn_end() == "<|im_end|>"
+    assert !ChatFormat.Phi4.supports_thinking()
+}
+
+test "maps supported architectures" {
+    assert ChatFormat.for_architecture(lm.model.architecture.Architecture.Qwen2) == ChatFormat.ChatMl
+    assert ChatFormat.for_architecture(lm.model.architecture.Architecture.Qwen3) == ChatFormat.Qwen3
+    assert ChatFormat.for_architecture(lm.model.architecture.Architecture.Llama) == ChatFormat.Llama3
+    assert ChatFormat.for_architecture(lm.model.architecture.Architecture.Gemma3) == ChatFormat.Gemma3
+    assert ChatFormat.for_architecture(lm.model.architecture.Architecture.Phi3) == ChatFormat.Phi4
+    assert ChatFormat.Qwen3.supports_thinking()
+    assert !ChatFormat.ChatMl.supports_thinking()
+    assert !ChatFormat.Llama3.supports_thinking()
+    assert !ChatFormat.Gemma3.supports_thinking()
+    assert !ChatFormat.Mistral.supports_thinking()
+    assert !ChatFormat.SmolLm2.supports_thinking()
+    assert !ChatFormat.DeepSeek.supports_thinking()
+    assert ChatFormat.ChatMl.stop_markers()[0] == "<|im_end|>"
+    assert ChatFormat.Qwen3.stop_markers()[0] == "<|im_end|>"
+    assert ChatFormat.Llama3.stop_markers()[0] == "<|eot_id|>"
+    assert ChatFormat.Gemma3.stop_markers()[0] == "<end_of_turn>"
+    assert ChatFormat.SmolLm2.stop_markers()[0] == "<|im_end|>"
+    assert ChatFormat.DeepSeek.stop_markers()[0] == DEEPSEEK_EOS
+}
+
+test "sampling profiles are valid for every chat format" {
+    let formats: [ChatFormat; 8] = [
+        ChatFormat.ChatMl, ChatFormat.Qwen3, ChatFormat.Llama3, ChatFormat.Gemma3,
+        ChatFormat.Mistral, ChatFormat.Phi4, ChatFormat.SmolLm2, ChatFormat.DeepSeek,
+    ]
+    for format in formats {
+        let v2 = [false, true]
+        for thinking in v2 {
+            let profile = format.sampling_profile(thinking, .Some("0.5B"))
+            assert profile.seed == 42
+            assert profile.sampler().is_ok()
+        }
+    }
+    assert ChatFormat.Qwen3.sampling_profile(false, .None).temperature == 0.7
+    assert ChatFormat.Qwen3.sampling_profile(true, .None).temperature == 0.6
+    assert ChatFormat.ChatMl.sampling_profile(false, .Some("0.5B")).repeat_penalty == 1.05
+    assert ChatFormat.ChatMl.sampling_profile(false, .Some("7B")).repeat_penalty == 1.1
+    assert lm.sampling.SamplingProfile.bench() == lm.sampling.SamplingProfile.new(0.0, 1.0, .None, 42, 1.0, 96)
+    assert lm.sampling.SamplingProfile.bench().sampler().is_ok()
+    assert ChatFormat.Qwen3.thinking_mode() == ThinkingMode.Optional
+    assert ChatFormat.DeepSeek.thinking_mode() == ThinkingMode.Always
+    assert ChatFormat.ChatMl.thinking_mode() == ThinkingMode.None
+}
+
+test "reports unknown chat architecture with supported list" {
+    let error = "${ChatError.UnsupportedArchitecture("granite")}"
+    assert error == "chat format for architecture granite is not supported\nsupported architectures:\n  qwen2\n  qwen3\n  llama\n  gemma3\n  phi3"
+}
+
+test "formats bos prefixes for every chat format" {
+    let formats: [(ChatFormat, str); 8] = [
+        (ChatFormat.ChatMl, ""), (ChatFormat.Qwen3, ""),
+        (ChatFormat.Llama3, "<|begin_of_text|>"), (ChatFormat.Gemma3, "<bos>"),
+        (ChatFormat.Mistral, "<s>"), (ChatFormat.Phi4, ""),
+        (ChatFormat.SmolLm2, ""), (ChatFormat.DeepSeek, DEEPSEEK_BOS),
+    ]
+    for (format, bos) in formats {
+        assert format.bos() == bos
+        let prompt = format.prompt(.None, "Hi")
+        assert prompt.starts_with(bos)
+        assert prompt.len() > bos.len()
+    }
+}
+

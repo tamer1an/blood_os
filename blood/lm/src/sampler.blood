@@ -1,0 +1,189 @@
+namespace lm.sampler
+
+@derive(Copy, Eq)
+pub enum SamplerError {
+    Empty
+    Temperature(f32)
+    TopP(f32)
+    TopK(u64)
+    RepeatPenalty(f32)
+}
+
+impl std.Show for SamplerError {
+    fn show(this: SamplerError, mut f: str) {
+        match this {
+            SamplerError.Empty => f.push("logits are empty")
+            SamplerError.Temperature(value) => {
+                f.push("temperature ${value} is not a finite non-negative number")
+            }
+            SamplerError.TopP(value) => {
+                f.push("top-p ${value} is not a finite number in (0, 1]")
+            }
+            SamplerError.TopK(value) => f.push("top-k must be at least 1, got ${value}")
+            SamplerError.RepeatPenalty(value) => {
+                f.push("repeat penalty ${value} is not a finite positive number")
+            }
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Sampler {
+    pub temperature: f32
+    pub top_p: Option<f32>
+    pub top_k: Option<u64>
+    pub state: u64
+    pub repeat_penalty: f32
+    pub repeat_last: u64
+}
+
+pub fn Sampler.new(temperature: f32, top_k: Option<u64>, seed: u64) -> Result<Sampler, SamplerError> {
+    if !(temperature.is_finite() && temperature >= 0.0) {
+        return .Err(SamplerError.Temperature(temperature))
+    }
+    if (top_k is .Some(0)) {
+        return .Err(SamplerError.TopK(0))
+    }
+    .Ok(Sampler {
+        temperature,
+        top_p: .None,
+        top_k,
+        state: seed | 1,
+        repeat_penalty: 1.0,
+        repeat_last: 0,
+    })
+}
+
+pub fn Sampler.with_top_p(this0: Sampler, top_p: f32) -> Result<Sampler, SamplerError> {
+    let this: Sampler = this0
+    if !(top_p.is_finite() && top_p > 0.0 && top_p <= 1.0) {
+        return .Err(SamplerError.TopP(top_p))
+    }
+    this.top_p = .Some(top_p)
+    .Ok(this)
+}
+
+pub fn Sampler.with_repeat_penalty(this0: Sampler, penalty: f32, last: u64) -> Result<Sampler, SamplerError> {
+    let this: Sampler = this0
+    if !(penalty.is_finite() && penalty > 0.0) {
+        return .Err(SamplerError.RepeatPenalty(penalty))
+    }
+    this.repeat_penalty = penalty
+    this.repeat_last = last
+    .Ok(this)
+}
+
+pub fn Sampler.repeat_window(this: Sampler) -> u64 {
+    this.repeat_last
+}
+
+pub fn Sampler.greedy(this: Sampler) -> bool {
+    this.temperature == 0.0 || this.top_k == .Some(1)
+}
+
+pub fn Sampler.pick_with_history(mut this: Sampler, mut logits: [f32], history: [u32]) -> Result<u32, SamplerError> {
+    this.penalize(mut logits, history)
+    this.pick(logits)
+}
+
+pub fn Sampler.penalize(this: Sampler, mut logits: [f32], history: [u32]) {
+    if this.repeat_penalty == 1.0 || this.repeat_last == 0 {
+        return
+    }
+    let start = history.len().saturating_sub(this.repeat_last)
+    let recent: [u32] = history[start..]
+    for index in 0..recent.len() {
+        let id = recent[index]
+        if rs.has(recent[..index], id) {
+            continue
+        }
+        let at = id.to_u64()
+        if at >= logits.len() {
+            continue
+        }
+        if logits[at] > 0.0 {
+            logits[at] /= this.repeat_penalty
+        } else {
+            logits[at] *= this.repeat_penalty
+        }
+    }
+}
+
+pub fn Sampler.pick(mut this: Sampler, logits: [f32]) -> Result<u32, SamplerError> {
+    if logits.is_empty() {
+        return .Err(SamplerError.Empty)
+    }
+    if this.greedy() {
+        return argmax(logits).ok_or(SamplerError.Empty)
+    }
+    let candidates: Vec<(u64, f32)> = [((i1), logits[i1]) for i1 in 0..logits.len() if logits[i1].is_finite()]
+    if candidates.is_empty() {
+        return .Err(SamplerError.Empty)
+    }
+    let top_p = this.top_p.filter({ top_p => top_p < 1.0 })
+    if this.top_k.is_some() || top_p.is_some() {
+        candidates.sort_unstable_by({ left, right => rs.total_cmp(right.1, left.1) })
+    }
+    if this.top_k is .Some(k) {
+        candidates.truncate(k)
+    }
+    let scale = 1.0 / this.temperature
+    let max = rs.fold(candidates, std.f32.NEG_INFINITY, { best, p1 =>
+        let (_, value) = p1
+        best.max(value)
+    })
+    let total: f64 = 0.0f64
+    for i2 in 0..candidates.len() {
+        let weight = std.f32.exp((candidates[i2].1 - max) * scale).to_f64()
+        candidates[i2].1 = weight.to_f32()
+        total += weight
+    }
+    if top_p is .Some(top_p) {
+        let cutoff = top_p.to_f64() * total
+        let kept_total: f64 = 0.0f64
+        let keep: u64 = 0u64
+        for (_, weight) in candidates {
+            kept_total += weight.to_f64()
+            keep += 1
+            if kept_total >= cutoff {
+                break
+            }
+        }
+        candidates.truncate(std.num.max(keep, 1))
+        total = kept_total
+    }
+    let threshold = this.next_unit().to_f64() * total
+    let accumulated: f64 = 0.0f64
+    for (index, weight) in candidates {
+        accumulated += weight.to_f64()
+        if accumulated >= threshold {
+            return .Ok(index.to_u32())
+        }
+    }
+    .Ok(candidates[candidates.len() - 1].0.to_u32())
+}
+
+pub fn Sampler.next_unit(mut this: Sampler) -> f32 {
+    this.state = this.state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407)
+    (this.state >> 40).to_f32() / 16777216.0
+}
+
+
+priv fn argmax(logits: [f32]) -> Option<u32> {
+    let best: Option<(u64, f32)> = .None
+    for index in 0..logits.len() {
+        let value = logits[index]
+        if !value.is_finite() {
+            continue
+        }
+        match best {
+            .Some((_, current)) if current >= value => {}
+            _ => { best = .Some((index, value)) }
+        }
+    }
+    best.map({ move p1 =>
+        let (index, _) = p1
+        index.to_u32()
+    })
+}
+

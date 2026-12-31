@@ -1,0 +1,261 @@
+namespace lm.tensor
+
+@derive(Eq)
+pub enum TensorError {
+    Missing(str)
+    Layout(str)
+    RowOutOfRange { index: u64, rows: u64 }
+    Gguf(lm.gguf.GgufError)
+    Quant(lm.quant.QuantError)
+}
+
+impl std.Show for TensorError {
+    fn show(this: TensorError, mut f: str) {
+        match this {
+            TensorError.Missing(name) => f.push("tensor ${name} is not in the model")
+            TensorError.Layout(name) => f.push("tensor ${name} does not split into whole rows")
+            TensorError.RowOutOfRange { index, rows } => {
+                f.push("row ${index} is out of range, the tensor has ${rows} rows")
+            }
+            TensorError.Gguf(error) => f.push("${error}")
+            TensorError.Quant(error) => f.push("${error}")
+        }
+    }
+}
+
+// From the Rust `From` impl.
+pub fn TensorError.from_GgufError(move error: lm.gguf.GgufError) -> TensorError {
+    TensorError.Gguf(error)
+}
+
+
+// From the Rust `From` impl.
+pub fn TensorError.from_QuantError(move error: lm.quant.QuantError) -> TensorError {
+    TensorError.Quant(error)
+}
+
+
+pub struct Tensor {
+    pub name: str
+    pub kind: lm.gguf.types.TensorType
+    pub stored_kind: lm.gguf.types.TensorType
+    pub dims: Vec<u64>
+    /// Bytes read into memory; empty when the tensor stays in the mapped image.
+    pub data: Vec<u8>
+    /// Place in the image, for a mapped tensor.
+    pub offset: u64
+    pub len: u64
+}
+
+pub fn Tensor.load<S: lm.source.TensorSource>(gguf: lm.gguf.Gguf<S>, name: str) -> Result<Tensor, TensorError> {
+    let info: view lm.gguf.TensorInfo = gguf.tensor(name).ok_or(TensorError.Missing(name.clone()))?
+    Tensor.from_info(gguf, info)
+}
+
+pub fn Tensor.from_info<S: lm.source.TensorSource>(gguf: lm.gguf.Gguf<S>, info: lm.gguf.TensorInfo) -> Result<Tensor, TensorError> {
+    if !info.is_layout_compatible() || !(info.dims[0] % info.kind.layout().elements == 0) {
+        return .Err(TensorError.Layout(info.name.clone()))
+    }
+    let data = gguf.read_tensor_vec(info).map_err({ move e => TensorError.from_GgufError(move e) })?
+    let kind = info.kind
+    .Ok(Tensor {
+        name: info.name.clone(),
+        kind,
+        stored_kind: info.kind,
+        dims: info.dimensions().to_vec(),
+        offset: 0,
+        len: data.len(),
+        data,
+    })
+}
+
+
+/// A tensor that stays in the mapped image.
+pub fn Tensor.mapped(info: lm.gguf.TensorInfo, offset: u64) -> Result<Tensor, TensorError> {
+    if !info.is_layout_compatible() || !(info.dims[0] % info.kind.layout().elements == 0) {
+        return .Err(TensorError.Layout(info.name.clone()))
+    }
+    let len = info.byte_len().ok_or(TensorError.Layout(info.name.clone()))?
+    .Ok(Tensor {
+        name: info.name.clone(),
+        kind: info.kind,
+        stored_kind: info.kind,
+        dims: info.dimensions().to_vec(),
+        data: Vec.new(),
+        offset,
+        len,
+    })
+}
+
+pub fn Tensor.name(this: Tensor) -> str {
+    this.name.clone()
+}
+
+pub fn Tensor.kind(this: Tensor) -> lm.gguf.types.TensorType {
+    this.kind
+}
+
+pub fn Tensor.stored_kind(this: Tensor) -> lm.gguf.types.TensorType {
+    this.stored_kind
+}
+
+pub fn Tensor.dims(this: Tensor) -> [u64] {
+    this.dims
+}
+
+pub fn Tensor.row_len(this: Tensor) -> u64 {
+    this.dims[0]
+}
+
+pub fn Tensor.rows(this: Tensor) -> Option<u64> {
+    let v1 = this.dims[1..]
+    let total: u64 = 1
+    for dim in v1 {
+        total = (try total.checked_mul(dim)).ok()?
+    }
+    .Some(total)
+}
+
+pub fn Tensor.row_bytes(this: Tensor) -> u64 {
+    let layout = this.kind.layout()
+    this.row_len() / layout.elements * layout.bytes
+}
+
+pub fn Tensor.elements(this: Tensor) -> u64 {
+    this.rows().and_then({ move rows => (try this.row_len().checked_mul(rows)).ok() }).unwrap_or(0)
+}
+
+/// `image` is the mapped model file, or empty when the weights were read into memory.
+pub fn Tensor.bytes(this: Tensor, image: [u8]) -> [u8] {
+    if this.data.is_empty() {
+        image[this.offset..this.offset + this.len]
+    } else {
+        this.data
+    }
+}
+
+pub fn Tensor.row(this: Tensor, image: [u8], index: u64) -> Option<[u8]> {
+    if index >= this.rows()? {
+        return .None
+    }
+    let row_bytes = this.row_bytes()
+    let start = (try index.checked_mul(row_bytes)).ok()?
+    let end = (try start.checked_add(row_bytes)).ok()?
+    rs.sub(this.bytes(image), start, end)
+}
+
+pub fn Tensor.dot_row(this: Tensor, image: [u8], index: u64, input: [f32]) -> Result<f32, TensorError> {
+    let row: [u8] = this.row(image, index).ok_or(TensorError.RowOutOfRange { index, rows: this.rows().unwrap_or(0) })?
+    .Ok(lm.quant.dot.dot(this.kind, row, input).map_err({ move e => TensorError.from_QuantError(move e) })?)
+}
+
+pub fn Tensor.dot_rows(this: Tensor, image: [u8], input: [f32], mut out: [f32]) -> Result<(), TensorError> {
+    .Ok(lm.quant.dot.dot_rows(this.kind, this.bytes(image), this.row_bytes(), input, mut out).map_err({ move e => TensorError.from_QuantError(move e) })?)
+}
+
+pub fn Tensor.dot_rows_batch(this: Tensor, image: [u8], inputs: [f32], tokens: u64, mut out: [f32]) -> Result<(), TensorError> {
+    .Ok(lm.quant.dot.dot_rows_batch(this.kind, this.bytes(image), this.row_bytes(), inputs, tokens, mut out).map_err({ move e => TensorError.from_QuantError(move e) })?)
+}
+
+pub fn Tensor.dot_rows_prepared(this: Tensor, image: [u8], input: [f32], prepared: lm.quant.prepared.PreparedInput, mut out: [f32]) -> Result<(), TensorError> {
+    .Ok(lm.quant.dot.dot_rows_prepared(this.kind, this.bytes(image), this.row_bytes(), input, prepared, mut out).map_err({ move e => TensorError.from_QuantError(move e) })?)
+}
+
+pub fn Tensor.row_range(this: Tensor, image: [u8], start_row: u64, rows: u64) -> Result<[u8], TensorError> {
+    let row_count: u64 = this.rows().ok_or(TensorError.Layout(this.name.clone()))?
+    let .Some(end_row) = (try start_row.checked_add(rows)).ok() else {
+        return .Err(TensorError.RowOutOfRange { index: start_row, rows: row_count })
+    }
+    if end_row > row_count {
+        return .Err(TensorError.RowOutOfRange { index: start_row, rows: row_count })
+    }
+    let row_bytes = this.row_bytes()
+    let start: u64 = (try start_row.checked_mul(row_bytes)).ok().ok_or(TensorError.Layout(this.name.clone()))?
+    let end: u64 = (try end_row.checked_mul(row_bytes)).ok().ok_or(TensorError.Layout(this.name.clone()))?
+    rs.sub(this.bytes(image), start, end).ok_or(TensorError.Layout(this.name.clone()))
+}
+
+pub fn Tensor.dot_rows_prepared_range(
+    this: Tensor,
+    image: [u8],
+    input: [f32],
+    prepared: lm.quant.prepared.PreparedInput,
+    start_row: u64,
+    mut out: [f32],
+) -> Result<(), TensorError> {
+    let data: [u8] = this.row_range(image, start_row, out.len())?
+    .Ok(lm.quant.dot.dot_rows_prepared(this.kind, data, this.row_bytes(), input, prepared, mut out).map_err({ move e => TensorError.from_QuantError(move e) })?)
+}
+
+pub fn Tensor.dot_rows_batch_prepared_range(
+    this: Tensor,
+    image: [u8],
+    inputs: [f32],
+    prepared: [lm.quant.prepared.PreparedInput],
+    tokens: u64,
+    start_row: u64,
+    mut out: [f32],
+) -> Result<(), TensorError> {
+    if tokens == 0 || !(out.len() % tokens == 0) {
+        return .Err(TensorError.Layout(this.name.clone()))
+    }
+    let data: [u8] = this.row_range(image, start_row, out.len() / tokens)?
+    .Ok(lm.quant.dot.dot_rows_batch_prepared(this.kind, data, this.row_bytes(), inputs, prepared, tokens, mut out).map_err({ move e => TensorError.from_QuantError(move e) })?)
+}
+
+pub fn Tensor.dequantize(this: Tensor, image: [u8], mut out: [f32]) -> Result<(), TensorError> {
+    .Ok(lm.quant.dequantize(this.kind, this.bytes(image), mut out).map_err({ move e => TensorError.from_QuantError(move e) })?)
+}
+
+pub fn Tensor.dequantize_row(this: Tensor, image: [u8], index: u64, mut out: [f32]) -> Result<(), TensorError> {
+    let row: [u8] = this.row(image, index).ok_or(TensorError.RowOutOfRange { index, rows: this.rows().unwrap_or(0) })?
+    .Ok(lm.quant.dequantize(this.kind, row, mut out).map_err({ move e => TensorError.from_QuantError(move e) })?)
+}
+
+
+pub struct Weights {
+    pub tensors: std.BTreeMap<str, Tensor>
+}
+
+pub fn Weights.load<S: lm.source.TensorSource>(gguf: lm.gguf.Gguf<S>) -> Result<Weights, TensorError> {
+    let tensors = std.BTreeMap.new()
+    let v1 = gguf.tensors()
+    for info in v1 {
+        let tensor = Tensor.from_info(gguf, info)?
+        let _ = tensors.insert(tensor.name.clone(), move tensor)
+    }
+    .Ok(Weights { tensors })
+}
+
+
+/// Weights that stay in the mapped model file; later calls need the same image.
+pub fn Weights.from_mapped<S: lm.source.TensorSource>(gguf: lm.gguf.Gguf<S>) -> Result<Weights, TensorError> {
+    let size = gguf.source.len()
+    let tensors: std.BTreeMap<str, Tensor> = std.BTreeMap.new()
+    for info in gguf.tensors {
+        let (start, end) = gguf.tensor_range(info).ok_or(TensorError.Layout(info.name.clone()))?
+        if end > size {
+            return .Err(TensorError.Layout(info.name.clone()))
+        }
+        tensors.insert(info.name.clone(), Tensor.mapped(info, start)?)
+    }
+    .Ok(Weights { tensors })
+}
+
+pub fn Weights.get(this: Weights, name: str) -> Result<view Tensor, TensorError> {
+    this.tensors.get_view(name).ok_or(TensorError.Missing(name.clone()))
+}
+
+pub fn Weights.has(this: Weights, name: str) -> bool {
+    this.tensors.contains(name)
+}
+
+pub fn Weights.len(this: Weights) -> u64 {
+    this.tensors.len()
+}
+
+pub fn Weights.is_empty(this: Weights) -> bool {
+    this.tensors.is_empty()
+}
+
+

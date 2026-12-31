@@ -1,0 +1,61 @@
+namespace lm.model.scaling
+
+test "plain rope matches the closed form" {
+    let frequencies = rs.unwrap(RopeScaling.None.frequencies(1000000.0, 8, .None))
+    for index in 0..frequencies.len() {
+        let value = frequencies[index]
+        let expected = 1000000.0f64.pow(-2.0 * index.to_f64() / 8.0)
+        assert (value.to_f64() - expected).abs() < 1e-6
+    }
+}
+
+test "llama3 scales low frequencies and keeps high ones" {
+    let frequencies = rs.unwrap(RopeScaling.Llama3 {
+        factor: 32.0,
+        low_freq_factor: 1.0,
+        high_freq_factor: 4.0,
+        original_context: 8192,
+    }.frequencies(500000.0, 64, .None))
+    assert frequencies.len() == 32
+    let first = 500000.0f64.pow(0.0)
+    assert (frequencies[0].to_f64() - first).abs() < 1e-6
+    let last = 500000.0f64.pow(-2.0 * 31.0 / 64.0)
+    assert (frequencies[31].to_f64() - last / 32.0).abs() < 1e-6
+}
+
+test "stored factors divide the base frequency" {
+    let factors: [f32; 4] = [1.0f32, 2.0, 4.0, 8.0]
+    let frequencies = rs.unwrap(RopeScaling.Factors.frequencies(10000.0, 8, .Some(factors)))
+    let base = rs.unwrap(RopeScaling.None.frequencies(10000.0, 8, .None))
+    for i2 in 0..std.num.min(std.num.min(frequencies.len(), base.len()), factors.len()) {
+        let scaled = frequencies[i2]
+        let plain = base[i2]
+        let factor = factors[i2]
+        assert (scaled.to_f64() - plain.to_f64() / factor.to_f64()).abs() < 1e-6
+    }
+}
+
+test "linear scaling divides the base frequency" {
+    let frequencies = rs.unwrap(RopeScaling.Linear { factor: 8.0 }.frequencies(1000000.0, 8, .None))
+    let base = rs.unwrap(RopeScaling.None.frequencies(1000000.0, 8, .None))
+    for i3 in 0..std.num.min(frequencies.len(), base.len()) {
+        let scaled = frequencies[i3]
+        let plain = base[i3]
+        assert (scaled.to_f64() - plain.to_f64() / 8.0).abs() < 1e-7
+    }
+    assert RopeScaling.Linear { factor: 0.0 }.frequencies(1000000.0, 8, .None).is_none()
+    assert RopeScaling.Linear { factor: std.f32.NAN }.frequencies(1000000.0, 8, .None).is_none()
+}
+
+test "rejects bad factors and parameters" {
+    assert RopeScaling.Factors.frequencies(10000.0, 8, .None).is_none()
+    assert RopeScaling.Factors.frequencies(10000.0, 8, .Some([1.0f32, 0.0, 1.0, 1.0])).is_none()
+    assert RopeScaling.Factors.frequencies(10000.0, 8, .Some([1.0f32, std.f32.NAN, 1.0, 1.0])).is_none()
+    assert RopeScaling.Llama3 {
+        factor: 32.0,
+        low_freq_factor: 4.0,
+        high_freq_factor: 4.0,
+        original_context: 8192,
+    }.frequencies(500000.0, 64, .None).is_none()
+}
+

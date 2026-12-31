@@ -1,0 +1,62 @@
+namespace lm.quant.repack
+
+priv fn q5_0_block(scale: u16, quants: [u8; 16], high_bits: u32) -> Vec<u8> {
+    let block: Vec<u8> = Vec.filled(Q5_0_BLOCK_BYTES, 0u8)
+    rs.copy(mut block[0..2], rs.to_le_bytes_u16(scale))
+    rs.copy(mut block[2..6], rs.to_le_bytes_u32(high_bits))
+    rs.copy(mut block[6..22], quants)
+    block
+}
+
+priv fn all_five_bit_values() -> Vec<u8> {
+    let quants: [u8; 16] = [0u8; 16]
+    let high_bits: u32 = 0u32
+    for index in 0..16u32 {
+        let low = index.to_u8()
+        let high = index.to_u8() + 16
+        quants[index.to_u64()] = low & 0x0F | (high & 0x0F) << 4
+        high_bits |= (low.to_u32() >> 4 & 1) << index
+        high_bits |= (high.to_u32() >> 4 & 1) << index + 16
+    }
+    q5_0_block(0x3C00, quants, high_bits)
+}
+
+test "keeps every weight bit identical" {
+    let src = all_five_bit_values()
+    let (kind, packed) = rs.unwrap(apply(lm.gguf.types.TensorType.Q5_0, src))
+    assert kind == lm.gguf.types.TensorType.Q8_0
+    let before: [f32; 32] = [0.0f32; 32]
+    let after: [f32; 32] = [0.0f32; 32]
+    rs.unwrap_ok(lm.quant.dequantize(lm.gguf.types.TensorType.Q5_0, src, mut before))
+    rs.unwrap_ok(lm.quant.dequantize(lm.gguf.types.TensorType.Q8_0, packed, mut after))
+    assert [x.to_bits() for x in before] == [x.to_bits() for x in after]
+}
+
+test "keeps signed scales and dots" {
+    let input: Vec<f32> = [(((x1) % 17).to_f32() - 8.0) * 0.125 for x1 in 0..32]
+    let v1 = [0x3C00u16, 0xB800, 0x0B00, 0x7BFF]
+    for scale in v1 {
+        let src = q5_0_block(scale, [0xF5; 16], 0xA5C3_5A3C)
+        let (_, packed) = rs.unwrap(apply(lm.gguf.types.TensorType.Q5_0, src))
+        let raw = rs.unwrap_ok(lm.quant.dot.dot(lm.gguf.types.TensorType.Q5_0, src, input))
+        let widened = rs.unwrap_ok(lm.quant.dot.dot(lm.gguf.types.TensorType.Q8_0, packed, input))
+        assert raw.to_bits() == widened.to_bits()
+    }
+}
+
+test "keeps the scale bytes" {
+    let src = q5_0_block(0x7BFF, [0x00; 16], 0)
+    let (_, packed) = rs.unwrap(apply(lm.gguf.types.TensorType.Q5_0, src))
+    assert packed[0] == 0xFF
+    assert packed[1] == 0x7B
+}
+
+test "rejects partial blocks" {
+    assert apply(lm.gguf.types.TensorType.Q5_0, [0u8; 23]).is_none()
+}
+
+test "leaves other types alone" {
+    assert apply(lm.gguf.types.TensorType.Q8_0, [0u8; 34]).is_none()
+    assert apply(lm.gguf.types.TensorType.Q4_0, [0u8; 18]).is_none()
+}
+

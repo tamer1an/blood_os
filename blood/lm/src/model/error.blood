@@ -1,0 +1,47 @@
+namespace lm.model.error
+
+@derive(Eq)
+pub enum ModelError {
+    Config(lm.model.config.ConfigError)
+    Tensor(lm.tensor.TensorError)
+    Gguf(lm.gguf.GgufError)
+    Capacity(u64)
+    Shape(str)
+    Memory
+    Cancelled
+}
+
+impl std.Show for ModelError {
+    fn show(this: ModelError, mut f: str) {
+        match this {
+            ModelError.Config(error) => f.push("${error}")
+            ModelError.Tensor(error) => f.push("${error}")
+            ModelError.Gguf(error) => f.push("${error}")
+            ModelError.Capacity(capacity) => {
+                f.push("the context window of ${capacity} tokens is full")
+            }
+            ModelError.Shape(name) => f.push("invalid shape of ${name}")
+            ModelError.Memory => f.push("not enough memory for the model")
+            ModelError.Cancelled => f.push("the inference was cancelled")
+        }
+    }
+}
+
+// From the Rust `From` impl.
+pub fn ModelError.from_GgufError(move error: lm.gguf.GgufError) -> ModelError {
+    ModelError.Gguf(error)
+}
+
+
+// From the Rust `From` impl.
+pub fn ModelError.from_ConfigError(move error: lm.model.config.ConfigError) -> ModelError {
+    ModelError.Config(error)
+}
+
+
+// From the Rust `From` impl.
+pub fn ModelError.from_TensorError(move error: lm.tensor.TensorError) -> ModelError {
+    ModelError.Tensor(error)
+}
+
+

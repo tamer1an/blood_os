@@ -1,0 +1,45 @@
+namespace lm.source
+
+@derive(Copy, Eq, Show)
+pub enum SourceError {
+    OutOfBounds
+    Io
+}
+
+pub trait TensorSource {
+    fn len(this: Self) -> u64
+    fn read_at(this: Self, offset: u64, mut buf_: [u8]) -> Result<(), SourceError>
+    fn is_empty(this: Self) -> bool {
+        this.len() == 0
+    }
+    fn read_vec(this: Self, offset: u64, len: u64) -> Result<Vec<u8>, SourceError> {
+        let buf_: Vec<u8> = Vec.filled(len, 0u8)
+        this.read_at(offset, mut buf_)?
+        .Ok(buf_)
+    }
+}
+
+impl TensorSource for [u8] {
+    fn len(this: [u8]) -> u64 {
+        this.len()
+    }
+    fn read_at(this: [u8], offset: u64, mut buf_: [u8]) -> Result<(), SourceError> {
+        read_slice(this, offset, mut buf_)
+    }
+}
+
+impl TensorSource for Vec<u8> {
+    fn len(this: Vec<u8>) -> u64 {
+        this.len()
+    }
+    fn read_at(this: Vec<u8>, offset: u64, mut buf_: [u8]) -> Result<(), SourceError> {
+        read_slice(this, offset, mut buf_)
+    }
+}
+
+priv fn read_slice(source: [u8], start: u64, mut buf_: [u8]) -> Result<(), SourceError> {
+    let end = (try start.checked_add(buf_.len())).ok().ok_or(SourceError.OutOfBounds)?
+    let slice = rs.sub(source, start, end).ok_or(SourceError.OutOfBounds)?
+    rs.copy(mut buf_, slice)
+    .Ok(())
+}

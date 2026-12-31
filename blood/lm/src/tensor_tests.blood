@@ -1,0 +1,207 @@
+namespace lm.tensor
+
+priv const MAGIC: u32 = 0x4655_4747
+
+priv fn push_string(mut out: Vec<u8>, text: str) {
+    out.push_bytes(rs.to_le_bytes_u64(text.len()))
+    out.push_bytes(text)
+}
+
+priv fn model(dims: [u64], kind: u32, data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    out.push_bytes(rs.to_le_bytes_u32(MAGIC))
+    out.push_bytes(rs.to_le_bytes_u32(3u32))
+    out.push_bytes(rs.to_le_bytes_u64(1u64))
+    out.push_bytes(rs.to_le_bytes_u64(0u64))
+    push_string(mut out, "weight")
+    out.push_bytes(rs.to_le_bytes_u32(dims.len().to_u32()))
+    for dim in dims {
+        out.push_bytes(rs.to_le_bytes_u64(dim))
+    }
+    out.push_bytes(rs.to_le_bytes_u32(kind))
+    out.push_bytes(rs.to_le_bytes_u64(0u64))
+    while out.len() % 32 != 0 {
+        out.push(0)
+    }
+    out.push_bytes(data)
+    out
+}
+
+priv fn q4_0_data() -> Vec<u8> {
+    let data: Vec<u8> = Vec.filled(36, 0u8)
+    rs.copy(mut data[0..2], rs.to_le_bytes_u16(0x3C00u16))
+    rs.copy(mut data[18..20], rs.to_le_bytes_u16(0x3C00u16))
+    for i1 in 2..18 {
+        data[i1] = 0x00
+    }
+    for i2 in 20..36 {
+        data[i2] = 0x88
+    }
+    data
+}
+
+priv fn q5_0_data() -> Vec<u8> {
+    let data: Vec<u8> = Vec.filled(44, 0u8)
+    rs.copy(mut data[0..2], rs.to_le_bytes_u16(0x3C00u16))
+    rs.copy(mut data[22..24], rs.to_le_bytes_u16(0x3800u16))
+    rs.copy(mut data[24..28], rs.to_le_bytes_u32(std.u32.MAX))
+    for i1 in 28..44 {
+        data[i1] = 0xFF
+    }
+    data
+}
+
+test "mapped tensor borrows the source" {
+    let bytes = model([32u64, 2], 2, q4_0_data())
+    let source: [u8] = bytes
+    let gguf = rs.unwrap_ok(lm.gguf.Gguf.open(source))
+    let weights = rs.unwrap_ok(Weights.from_mapped(gguf))
+    let tensor: view Tensor = rs.unwrap_ok(weights.get("weight"))
+    assert tensor.data.is_empty()
+    assert tensor.bytes(bytes) == bytes[bytes.len() - 36..]
+}
+
+test "rejects tensor data past the end" {
+    let bytes = model([32u64, 2], 2, q4_0_data())
+    let _ = (try bytes.pop()).ok()
+    let error = rs.unwrap(lm.gguf.Gguf.open(bytes[..]).err())
+    assert (error is lm.gguf.GgufError.TensorDataOutOfRange(_))
+}
+
+test "loads rows and dots them" {
+    let bytes = model([32u64, 2], 2, q4_0_data())
+    let gguf = rs.unwrap_ok(lm.gguf.Gguf.open(bytes[..]))
+    let tensor = rs.unwrap_ok(Tensor.load(gguf, "weight"))
+    assert tensor.name() == "weight"
+    assert tensor.kind() == lm.gguf.types.TensorType.Q4_0
+    assert tensor.dims() == [32u64, 2]
+    assert tensor.row_len() == 32
+    assert tensor.rows() == .Some(2)
+    assert tensor.row_bytes() == 18
+    assert tensor.elements() == 64
+    assert tensor.bytes([]).len() == 36
+    let ones: Vec<f32> = Vec.filled(32, 1.0f32)
+    assert rs.unwrap_ok(tensor.dot_row([], 0, ones)) == -256.0
+    assert rs.unwrap_ok(tensor.dot_row([], 1, ones)) == 0.0
+    let values: Vec<f32> = Vec.filled(64, 0.0f32)
+    rs.unwrap_ok(tensor.dequantize([], mut values))
+    let v1 = values[..32]
+    assert rs.all(v1, { p2 =>
+        let value = p2
+        value == -8.0
+    })
+    let v3 = values[32..]
+    assert rs.all(v3, { p4 =>
+        let value = p4
+        value == 0.0
+    })
+    let row: Vec<f32> = Vec.filled(32, 0.0f32)
+    rs.unwrap_ok(tensor.dequantize_row([], 0, mut row))
+    assert rs.all(row, { p5 =>
+        let value = p5
+        value == -8.0
+    })
+}
+
+test "widens q5 0 to q8 0 without changing results" {
+    let raw = q5_0_data()
+    let bytes = model([32u64, 2], 6, raw)
+    let gguf = rs.unwrap_ok(lm.gguf.Gguf.open(bytes[..]))
+    let tensor = rs.unwrap_ok(Tensor.load(gguf, "weight"))
+    assert tensor.stored_kind() == lm.gguf.types.TensorType.Q5_0
+    assert tensor.kind() == lm.gguf.types.TensorType.Q5_0
+    assert tensor.row_bytes() == 22
+    assert tensor.bytes([]).len() == 44
+    let input: Vec<f32> = [(((x2) % 17).to_f32() - 8.0) * 0.125 for x2 in 0..32]
+    for row in 0..2 {
+        let start = row * 22
+        let expected = rs.unwrap_ok(lm.quant.dot.dot(lm.gguf.types.TensorType.Q5_0, raw[start..start + 22], input))
+        let actual = rs.unwrap_ok(tensor.dot_row([], row, input))
+        assert expected.to_bits() == actual.to_bits()
+    }
+    let expected: Vec<f32> = Vec.filled(64, 0.0f32)
+    let actual: Vec<f32> = Vec.filled(64, 0.0f32)
+    rs.unwrap_ok(lm.quant.dequantize(lm.gguf.types.TensorType.Q5_0, raw, mut expected))
+    rs.unwrap_ok(tensor.dequantize([], mut actual))
+    assert expected == actual
+}
+
+test "dots many tokens at once" {
+    let bytes = model([32u64, 2], 2, q4_0_data())
+    let gguf = rs.unwrap_ok(lm.gguf.Gguf.open(bytes[..]))
+    let tensor = rs.unwrap_ok(Tensor.load(gguf, "weight"))
+    let inputs: Vec<f32> = [(((x3) % 7).to_f32() - 3.0) * 0.25 for x3 in 0..3i32 * 32]
+    let batch: Vec<f32> = Vec.filled(2u64 * 3, 0.0f32)
+    rs.unwrap_ok(tensor.dot_rows_batch([], inputs, 3, mut batch))
+    for row in 0..2 {
+        for token in 0..3 {
+            let expected = rs.unwrap_ok(tensor.dot_row([], row, inputs[token * 32..(token + 1) * 32]))
+            assert batch[row * 3 + token].to_bits() == expected.to_bits()
+        }
+    }
+}
+
+test "dots a row range without copying" {
+    let bytes = model([32u64, 2], 2, q4_0_data())
+    let gguf = rs.unwrap_ok(lm.gguf.Gguf.open(bytes[..]))
+    let tensor = rs.unwrap_ok(Tensor.load(gguf, "weight"))
+    let input: Vec<f32> = Vec.filled(32, 1.0f32)
+    let prepared = lm.quant.prepared.PreparedInput.default()
+    let out: [f32; 1] = [0.0f32; 1]
+    rs.unwrap_ok(tensor.dot_rows_prepared_range([], input, prepared, 1, mut out))
+    assert out[0].to_bits() == 0.0f32.to_bits()
+    assert tensor.dot_rows_prepared_range([], input, prepared, 2, mut out).err() == .Some(TensorError.RowOutOfRange { index: 2, rows: 2 })
+    assert tensor.dot_rows_prepared_range([], input, prepared, std.u64.MAX, mut out).err() == .Some(TensorError.RowOutOfRange { index: std.u64.MAX, rows: 2 })
+    let inputs: Vec<f32> = Vec.filled(64, 1.0f32)
+    let prepared_batch: [lm.quant.prepared.PreparedInput; 2] = [lm.quant.prepared.PreparedInput.default(), lm.quant.prepared.PreparedInput.default()]
+    let batch: [f32; 2] = [0.0f32; 2]
+    rs.unwrap_ok(tensor.dot_rows_batch_prepared_range([], inputs, prepared_batch, 2, 0, mut batch))
+    assert batch[0].to_bits() == (-256.0f32).to_bits()
+    assert batch[1].to_bits() == (-256.0f32).to_bits()
+}
+
+test "rejects missing tensor" {
+    let bytes = model([32u64], 2, q4_0_data()[..18])
+    let gguf = rs.unwrap_ok(lm.gguf.Gguf.open(bytes[..]))
+    assert Tensor.load(gguf, "bias").err() == .Some(TensorError.Missing("bias"))
+}
+
+test "rejects rows that do not fill blocks" {
+    let bytes = model([16u64, 2], 2, q4_0_data()[..18])
+    let gguf = rs.unwrap_ok(lm.gguf.Gguf.open(bytes[..]))
+    assert Tensor.load(gguf, "weight").err() == .Some(TensorError.Layout("weight"))
+}
+
+test "rejects rows past the end" {
+    let bytes = model([32u64, 2], 2, q4_0_data())
+    let gguf = rs.unwrap_ok(lm.gguf.Gguf.open(bytes[..]))
+    let tensor = rs.unwrap_ok(Tensor.load(gguf, "weight"))
+    assert tensor.dot_row([], 2, [0.0f32; 32]).err() == .Some(TensorError.RowOutOfRange { index: 2, rows: 2 })
+    let tmp1 = [0.0f32; 32]
+    assert tensor.dequantize_row([], 2, mut tmp1).err() == .Some(TensorError.RowOutOfRange { index: 2, rows: 2 })
+}
+
+test "rows reports overflow without panicking" {
+    let tensor = Tensor {
+        name: "bad",
+        kind: lm.gguf.types.TensorType.F32,
+        stored_kind: lm.gguf.types.TensorType.F32,
+        dims: [1, std.u64.MAX, 2],
+        data: [], offset: 0, len: 0,
+    }
+    assert tensor.rows() == .None
+    assert tensor.elements() == 0
+}
+
+test "weights container finds tensors" {
+    let bytes = model([32u64, 2], 2, q4_0_data())
+    let gguf = rs.unwrap_ok(lm.gguf.Gguf.open(bytes[..]))
+    let weights = rs.unwrap_ok(Weights.load(gguf))
+    assert weights.len() == 1
+    assert !weights.is_empty()
+    assert weights.has("weight")
+    assert !weights.has("bias")
+    assert rs.unwrap_ok(weights.get("weight")).rows() == .Some(2)
+    assert weights.get("bias").err() == .Some(TensorError.Missing("bias"))
+}
+

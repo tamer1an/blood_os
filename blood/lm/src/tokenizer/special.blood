@@ -1,0 +1,75 @@
+namespace lm.tokenizer.special
+
+pub struct SpecialToken {
+    pub text: str
+    pub id: u32
+}
+
+pub fn collect(tokens: [str], types: [i32], include_unknown: bool, mut flags: [bool]) -> Result<Vec<SpecialToken>, lm.tokenizer.TokenizerError> {
+    let specials: Vec<SpecialToken> = Vec.new()
+    for id in 0..tokens.len() {
+        let token = tokens[id]
+        let kind = types[id]
+        let is_special = kind == lm.tokenizer.TOKEN_TYPE_CONTROL || kind == lm.tokenizer.TOKEN_TYPE_USER_DEFINED || include_unknown && kind == lm.tokenizer.TOKEN_TYPE_UNKNOWN
+        if !is_special {
+            continue
+        }
+        if token.is_empty() {
+            return .Err(lm.tokenizer.TokenizerError.EmptySpecialToken)
+        }
+        flags[id] = true
+        specials.push(SpecialToken { text: token.clone(), id: id.to_u32() })
+    }
+    specials.sort_by({ left, right => right.text.len().cmp(left.text.len()) })
+    .Ok(specials)
+}
+
+pub fn encode(
+    specials: [SpecialToken],
+    strip_whitespace: bool,
+    text: str,
+    mut out: Vec<u32>,
+    plain: (str, mut Vec<u32>) -> (),
+) {
+    let rest = text.clone()
+    loop {
+        let best: Option<(u64, u32, u64)> = .None
+        for special in specials {
+            if (try rest.find(special.text)).ok() is .Some(position) {
+                let length = special.text.len()
+                let better: bool = match best {
+                    .Some((best_position, _, best_length)) => {
+                        position < best_position || position == best_position && length > best_length
+                    }
+                    .None => true
+                }
+                if better {
+                    best = .Some((position, special.id, length))
+                }
+            }
+        }
+        match best {
+            .Some((position, id, length)) => {
+                let before = rest[..position]
+                let before: str = if strip_whitespace {
+                    before.trim_end()
+                } else {
+                    before.clone()
+                }
+                plain(before, mut out)
+                out.push(id)
+                let after = rest[position + length..]
+                rest = if strip_whitespace {
+                    after.trim_start()
+                } else {
+                    after.clone()
+                }
+            }
+            .None => {
+                plain(rest, mut out)
+                return
+            }
+        }
+    }
+}
+

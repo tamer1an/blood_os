@@ -1,0 +1,43 @@
+namespace lm.tokenizer.nfc
+
+priv fn check(text: str, expected: str) {
+    assert normalize(text) == expected
+}
+
+test "keeps ascii untouched" {
+    check("", "")
+    check("plain ascii text\n\t", "plain ascii text\n\t")
+}
+
+test "composes precomposed forms" {
+    check("é", "é")
+    check("Å", "Å")
+    check("Ω", "Ω")
+    check("café naïve", "café naïve")
+}
+
+test "honours composition exclusions" {
+    check("क़", "क़")
+    check("̈́", "̈́")
+}
+
+test "orders combining marks" {
+    check("á̧", "á̧")
+    check("á̧", "á̧")
+    check("ǻ̧", "ǻ̧")
+}
+
+test "folds hangul jamo" {
+    check("가", "가")
+    check("각", "각")
+    check("각", "각")
+    check("각가", "각가")
+}
+
+test "is idempotent" {
+    let v1 = ["á", "각", "क़", "x̧́"]
+    for text in v1 {
+        let once = normalize(text)
+        assert normalize(once) == once
+    }
+}

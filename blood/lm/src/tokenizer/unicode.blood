@@ -1,0 +1,40 @@
+namespace lm.tokenizer.unicode
+
+priv const WHITESPACE_RANGES: [(u32, u32); 10] = [
+    (0x0009, 0x000D), (0x0020, 0x0020), (0x0085, 0x0085), (0x00A0, 0x00A0), (0x1680, 0x1680),
+    (0x2000, 0x200A), (0x2028, 0x2029), (0x202F, 0x202F), (0x205F, 0x205F), (0x3000, 0x3000),
+]
+
+priv fn inside(ranges: [(u32, u32)], code: u32) -> bool {
+    rs.binary_search_by(ranges, { p1 =>
+        let (start, end) = p1
+        if code < start {
+            std.Ordering.Greater
+        } else if code > end {
+            std.Ordering.Less
+        } else {
+            std.Ordering.Equal
+        }
+    }).is_ok()
+}
+
+pub fn is_letter(code: u32) -> bool {
+    inside(lm.tokenizer.tables.LETTER_RANGES, code)
+}
+
+pub fn is_number(code: u32) -> bool {
+    inside(lm.tokenizer.tables.NUMBER_RANGES, code)
+}
+
+pub fn is_whitespace(code: u32) -> bool {
+    inside(WHITESPACE_RANGES, code)
+}
+
+pub fn is_upper_word(code: u32) -> bool {
+    inside(lm.tokenizer.tables.UPPER_WORD_RANGES, code)
+}
+
+pub fn is_lower_word(code: u32) -> bool {
+    inside(lm.tokenizer.tables.LOWER_WORD_RANGES, code)
+}
+

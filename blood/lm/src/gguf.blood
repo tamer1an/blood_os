@@ -1,0 +1,420 @@
+namespace lm.gguf
+
+pub const DEFAULT_ALIGNMENT: u64 = 32
+
+pub const MAX_DIMENSIONS: u64 = 4
+
+priv const MAGIC: u32 = 0x4655_4747
+
+priv const MAX_STRING_BYTES: u64 = 1u64 << 20
+
+priv const MAX_ARRAY_ELEMENTS: u64 = 1u64 << 20
+
+priv const MAX_TENSORS: u64 = 1u64 << 12
+
+priv const MAX_METADATA: u64 = 1u64 << 12
+
+priv const MIN_TENSOR_RECORD_BYTES: u64 = 32
+
+priv const MIN_METADATA_RECORD_BYTES: u64 = 12
+
+priv const MAX_DEPTH: u8 = 4
+
+@derive(Eq)
+pub enum GgufError {
+    Source
+    Truncated
+    Magic
+    Version(u32)
+    UnknownValueType(u32)
+    UnknownTensorType(u32)
+    TooManyTensors(u64)
+    TooManyMetadata(u64)
+    TooManyDimensions(u32)
+    TooManyElements(u64)
+    NestedTooDeep
+    StringTooLong(u64)
+    InvalidUtf8
+    NotAnArray
+    ArrayElement { expected: lm.gguf.types.MetaType, found: lm.gguf.types.MetaType }
+    BadAlignment(u64)
+    ZeroDimension(str)
+    TensorSizeOverflow(str)
+    IncompatibleTensorLayout(str)
+    TensorDataOutOfRange(str)
+    SplitModel(u64)
+}
+
+impl std.Show for GgufError {
+    fn show(this: GgufError, mut f: str) {
+        match this {
+            GgufError.Source => f.push("cannot read the model file")
+            GgufError.Truncated => f.push("unexpected end of model file")
+            GgufError.Magic => f.push("file is not a GGUF model")
+            GgufError.Version(version) => f.push("unsupported GGUF version ${version}")
+            GgufError.UnknownValueType(id) => f.push("unknown metadata type ${id}")
+            GgufError.UnknownTensorType(id) => f.push("unknown tensor type ${id}")
+            GgufError.TooManyTensors(count) => f.push("implausible tensor count ${count}")
+            GgufError.TooManyMetadata(count) => f.push("implausible metadata count ${count}")
+            GgufError.TooManyDimensions(count) => f.push("implausible tensor rank ${count}")
+            GgufError.TooManyElements(count) => f.push("implausible array length ${count}")
+            GgufError.NestedTooDeep => f.push("metadata arrays nested too deeply")
+            GgufError.StringTooLong(length) => f.push("string of ${length} bytes exceeds the limit")
+            GgufError.InvalidUtf8 => f.push("string is not valid UTF-8")
+            GgufError.NotAnArray => f.push("metadata value is not an array")
+            GgufError.ArrayElement { expected, found } => f.push("array holds ${found.name()} elements, expected ${expected.name()}")
+            GgufError.BadAlignment(alignment) => f.push("invalid alignment ${alignment}")
+            GgufError.ZeroDimension(name) => f.push("tensor ${name} has a zero dimension")
+            GgufError.TensorSizeOverflow(name) => f.push("tensor ${name} size overflows")
+            GgufError.IncompatibleTensorLayout(name) => {
+                f.push("tensor ${name} does not fill whole blocks")
+            }
+            GgufError.TensorDataOutOfRange(name) => {
+                f.push("tensor ${name} points outside the file")
+            }
+            GgufError.SplitModel(parts) => f.push("model is split into ${parts} files, single-file GGUF is required")
+        }
+    }
+}
+
+@derive(Show)
+pub struct Metadata {
+    pub key: str
+    pub value: lm.gguf.value.MetaValue
+}
+
+@derive(Show)
+pub struct TensorInfo {
+    pub name: str
+    pub dims: [u64; 4]
+    pub dimension_count: u8
+    pub kind: lm.gguf.types.TensorType
+    pub offset: u64
+}
+
+pub fn TensorInfo.dimensions(this: TensorInfo) -> [u64] {
+    this.dims[..this.dimension_count.to_u64()]
+}
+
+pub fn TensorInfo.elements(this: TensorInfo) -> Option<u64> {
+    let v1 = this.dimensions()
+    let total: u64 = 1
+    for dim in v1 {
+        if dim == 0 {
+            return .None
+        }
+        total = (try total.checked_mul(dim)).ok()?
+    }
+    .Some(total)
+}
+
+pub fn TensorInfo.byte_len(this: TensorInfo) -> Option<u64> {
+    let elements = this.elements()?
+    let layout = this.kind.layout()
+    let blocks = (try elements.checked_add(layout.elements - 1)).ok()? / layout.elements
+    (try blocks.checked_mul(layout.bytes)).ok()
+}
+
+pub fn TensorInfo.is_layout_compatible(this: TensorInfo) -> bool {
+    match this.elements() {
+        .Some(elements) => elements % this.kind.layout().elements == 0
+        .None => false
+    }
+}
+
+
+pub struct Gguf<S> {
+    pub source: S
+    pub version: u32
+    pub alignment: u64
+    pub data_offset: u64
+    pub metadata: Vec<Metadata>
+    pub tensors: Vec<TensorInfo>
+}
+
+pub fn Gguf.open<S: lm.source.TensorSource>(move source: S) -> Result<Gguf<S>, GgufError> {
+    let cursor = lm.gguf.reader.Cursor.new()
+    if cursor.read_u32(source)? != MAGIC {
+        return .Err(GgufError.Magic)
+    }
+    let version = cursor.read_u32(source)?
+    if !(version >= 1 && version <= 3) {
+        return .Err(GgufError.Version(version))
+    }
+    let tensor_count = cursor.read_u64(source)?
+    let metadata_count = cursor.read_u64(source)?
+    if tensor_count > MAX_TENSORS {
+        return .Err(GgufError.TooManyTensors(tensor_count))
+    }
+    if metadata_count > MAX_METADATA {
+        return .Err(GgufError.TooManyMetadata(metadata_count))
+    }
+    let source_len = source.len()
+    if metadata_count > source_len / MIN_METADATA_RECORD_BYTES || tensor_count > source_len / MIN_TENSOR_RECORD_BYTES {
+        return .Err(GgufError.Truncated)
+    }
+    let metadata: Vec<Metadata> = Vec.with_capacity(metadata_count)
+    for _ in 0..metadata_count {
+        let key = cursor.read_string(source, MAX_STRING_BYTES)?
+        let type_id = cursor.read_u32(source)?
+        let kind: lm.gguf.types.MetaType = lm.gguf.types.MetaType.from_id(type_id).ok_or(GgufError.UnknownValueType(type_id))?
+        let value = read_value(source, mut cursor, kind, 0)?
+        metadata.push(Metadata { key, value })
+    }
+    let tensors: Vec<TensorInfo> = Vec.with_capacity(tensor_count)
+    for _ in 0..tensor_count {
+        let name = cursor.read_string(source, MAX_STRING_BYTES)?
+        let dimension_count = cursor.read_u32(source)?
+        if dimension_count == 0 || dimension_count.to_u64() > MAX_DIMENSIONS {
+            return .Err(GgufError.TooManyDimensions(dimension_count))
+        }
+        let dims: [u64; 4] = [0u64; 4]
+        for i1 in 0..std.num.min(dims.len(), dimension_count.to_u64()) {
+            dims[i1] = cursor.read_u64(source)?
+        }
+        if rs.has(dims[..dimension_count.to_u64()], 0) {
+            return .Err(GgufError.ZeroDimension(name))
+        }
+        let type_id = cursor.read_u32(source)?
+        let kind: lm.gguf.types.TensorType = lm.gguf.types.TensorType.from_id(type_id).ok_or(GgufError.UnknownTensorType(type_id))?
+        let offset = cursor.read_u64(source)?
+        tensors.push(TensorInfo { name, dims, dimension_count: dimension_count.to_u8(), kind, offset })
+    }
+    let alignment: u64 = rs.find(metadata, { entry => entry.key == "general.alignment" }).and_then({ move entry => entry.value.as_u64() }).unwrap_or(DEFAULT_ALIGNMENT)
+    if !rs.is_power_of_two_u64(alignment) {
+        return .Err(GgufError.BadAlignment(alignment))
+    }
+    let data_offset: u64 = align_up(cursor.position(), alignment).ok_or(GgufError.BadAlignment(alignment))?
+    if data_offset > source.len() {
+        return .Err(GgufError.Truncated)
+    }
+    let gguf = Gguf<S> { source, version, alignment, data_offset, metadata, tensors }
+    gguf.validate()?
+    .Ok(gguf)
+}
+
+pub fn Gguf.validate<S: lm.source.TensorSource>(this: Gguf<S>) -> Result<(), GgufError> {
+    if this.find_u64("split.count") is .Some(parts) {
+        if parts > 1 {
+            return .Err(GgufError.SplitModel(parts))
+        }
+    }
+    let file_len = this.source.len()
+    for tensor in this.tensors {
+        let bytes: u64 = tensor.byte_len().ok_or(GgufError.TensorSizeOverflow(tensor.name.clone()))?
+        if !tensor.is_layout_compatible() {
+            return .Err(GgufError.IncompatibleTensorLayout(tensor.name.clone()))
+        }
+        let end: u64 = (try this.data_offset.checked_add(tensor.offset)).ok().and_then({ move start => (try start.checked_add(bytes)).ok() }).ok_or(GgufError.TensorDataOutOfRange(tensor.name.clone()))?
+        if end > file_len {
+            return .Err(GgufError.TensorDataOutOfRange(tensor.name.clone()))
+        }
+    }
+    .Ok(())
+}
+
+pub fn Gguf.source<S: lm.source.TensorSource>(this: Gguf<S>) -> view S {
+    this.source
+}
+
+pub fn Gguf.version<S: lm.source.TensorSource>(this: Gguf<S>) -> u32 {
+    this.version
+}
+
+pub fn Gguf.alignment<S: lm.source.TensorSource>(this: Gguf<S>) -> u64 {
+    this.alignment
+}
+
+pub fn Gguf.data_offset<S: lm.source.TensorSource>(this: Gguf<S>) -> u64 {
+    this.data_offset
+}
+
+pub fn Gguf.data_len<S: lm.source.TensorSource>(this: Gguf<S>) -> u64 {
+    this.source.len().saturating_sub(this.data_offset)
+}
+
+pub fn Gguf.metadata<S: lm.source.TensorSource>(this: Gguf<S>) -> [Metadata] {
+    this.metadata
+}
+
+pub fn Gguf.find<S: lm.source.TensorSource>(this: Gguf<S>, key: str) -> Option<view lm.gguf.value.MetaValue> from { this } {
+    for i in 0..this.metadata.len() {
+        if this.metadata[i].key == key {
+            return .Some(this.metadata[i].value)
+        }
+    }
+    .None
+}
+
+pub fn Gguf.find_str<S: lm.source.TensorSource>(this: Gguf<S>, key: str) -> Option<str> {
+    this.find(key).and_then({ move x => lm.gguf.value.MetaValue.as_str(x) })
+}
+
+pub fn Gguf.find_u64<S: lm.source.TensorSource>(this: Gguf<S>, key: str) -> Option<u64> {
+    this.find(key).and_then({ move x => lm.gguf.value.MetaValue.as_u64(x) })
+}
+
+pub fn Gguf.find_f64<S: lm.source.TensorSource>(this: Gguf<S>, key: str) -> Option<f64> {
+    this.find(key).and_then({ move x => lm.gguf.value.MetaValue.as_f64(x) })
+}
+
+pub fn Gguf.tensors<S: lm.source.TensorSource>(this: Gguf<S>) -> [TensorInfo] {
+    this.tensors
+}
+
+pub fn Gguf.tensor<S: lm.source.TensorSource>(this: Gguf<S>, name: str) -> Option<view TensorInfo> from { this } {
+    rs.find_view(this.tensors, { tensor => tensor.name == name })
+}
+
+pub fn Gguf.tensor_data_offset<S: lm.source.TensorSource>(this: Gguf<S>, tensor: TensorInfo) -> u64 {
+    this.data_offset + tensor.offset
+}
+
+pub fn Gguf.read_tensor_into<S: lm.source.TensorSource>(this: Gguf<S>, tensor: TensorInfo, mut buf_: [u8]) -> Result<(), GgufError> {
+    let bytes: u64 = tensor.byte_len().ok_or(GgufError.TensorSizeOverflow(tensor.name.clone()))?
+    if buf_.len() != bytes {
+        return .Err(GgufError.TensorDataOutOfRange(tensor.name.clone()))
+    }
+    this.source.read_at(this.tensor_data_offset(tensor), mut buf_).map_err({ move _ => GgufError.Source })
+}
+
+pub fn Gguf.read_tensor_vec<S: lm.source.TensorSource>(this: Gguf<S>, tensor: TensorInfo) -> Result<Vec<u8>, GgufError> {
+    let bytes: u64 = tensor.byte_len().ok_or(GgufError.TensorSizeOverflow(tensor.name.clone()))?
+    let buffer: Vec<u8> = Vec.filled(bytes, 0u8)
+    this.read_tensor_into(tensor, mut buffer)?
+    .Ok(buffer)
+}
+
+pub fn Gguf.string_array<S: lm.source.TensorSource>(this: Gguf<S>, value: lm.gguf.value.MetaValue) -> Result<Vec<str>, GgufError> {
+    let (elem, len, data) = array_layout(value)?
+    if elem != lm.gguf.types.MetaType.Str {
+        return .Err(GgufError.ArrayElement { expected: lm.gguf.types.MetaType.Str, found: elem })
+    }
+    let cursor = lm.gguf.reader.Cursor.new()
+    cursor.seek(this.source, data)?
+    let out: Vec<str> = Vec.with_capacity(std.num.min(len, 1024))
+    for _ in 0..len {
+        out.push(cursor.read_string(this.source, MAX_STRING_BYTES)?)
+    }
+    .Ok(out)
+}
+
+pub fn Gguf.int32_array<S: lm.source.TensorSource>(this: Gguf<S>, value: lm.gguf.value.MetaValue) -> Result<Vec<i32>, GgufError> {
+    let (elem, len, data) = array_layout(value)?
+    if elem != lm.gguf.types.MetaType.I32 {
+        return .Err(GgufError.ArrayElement { expected: lm.gguf.types.MetaType.I32, found: elem })
+    }
+    let cursor = lm.gguf.reader.Cursor.new()
+    cursor.seek(this.source, data)?
+    let out: Vec<i32> = Vec.with_capacity(std.num.min(len, 1024))
+    for _ in 0..len {
+        out.push(cursor.read_i32(this.source)?)
+    }
+    .Ok(out)
+}
+
+pub fn Gguf.f32_array<S: lm.source.TensorSource>(this: Gguf<S>, value: lm.gguf.value.MetaValue) -> Result<Vec<f32>, GgufError> {
+    let (elem, len, data) = array_layout(value)?
+    if elem != lm.gguf.types.MetaType.F32 {
+        return .Err(GgufError.ArrayElement { expected: lm.gguf.types.MetaType.F32, found: elem })
+    }
+    let cursor = lm.gguf.reader.Cursor.new()
+    cursor.seek(this.source, data)?
+    let out: Vec<f32> = Vec.with_capacity(std.num.min(len, 1024))
+    for _ in 0..len {
+        out.push(cursor.read_f32(this.source)?)
+    }
+    .Ok(out)
+}
+
+
+priv fn array_layout(value: lm.gguf.value.MetaValue) -> Result<(lm.gguf.types.MetaType, u64, u64), GgufError> {
+    match value {
+        lm.gguf.value.MetaValue.Array { elem, len, data } => .Ok((elem, len, data))
+        _ => .Err(GgufError.NotAnArray)
+    }
+}
+
+/// First byte and end of a tensor's data in the source.
+pub fn Gguf.tensor_range<S>(this: Gguf<S>, tensor: TensorInfo) -> Option<(u64, u64)> {
+    let len = tensor.byte_len()?
+    let start = (try this.data_offset.checked_add(tensor.offset)).ok()?
+    let end = (try start.checked_add(len)).ok()?
+    .Some((start, end))
+}
+
+priv fn align_up(value: u64, alignment: u64) -> Option<u64> {
+    let remainder = value % alignment
+    if remainder == 0 {
+        .Some(value)
+    } else {
+        (try value.checked_add(alignment - remainder)).ok()
+    }
+}
+
+priv fn read_value<S: lm.source.TensorSource>(source: S, mut cursor: lm.gguf.reader.Cursor, kind: lm.gguf.types.MetaType, depth: u8) -> Result<lm.gguf.value.MetaValue, GgufError> {
+    if depth > MAX_DEPTH {
+        return .Err(GgufError.NestedTooDeep)
+    }
+    .Ok(match kind {
+        lm.gguf.types.MetaType.U8 => lm.gguf.value.MetaValue.U8(cursor.read_u8(source)?)
+        lm.gguf.types.MetaType.I8 => lm.gguf.value.MetaValue.I8(cursor.read_i8(source)?)
+        lm.gguf.types.MetaType.U16 => lm.gguf.value.MetaValue.U16(cursor.read_u16(source)?)
+        lm.gguf.types.MetaType.I16 => lm.gguf.value.MetaValue.I16(cursor.read_i16(source)?)
+        lm.gguf.types.MetaType.U32 => lm.gguf.value.MetaValue.U32(cursor.read_u32(source)?)
+        lm.gguf.types.MetaType.I32 => lm.gguf.value.MetaValue.I32(cursor.read_i32(source)?)
+        lm.gguf.types.MetaType.F32 => lm.gguf.value.MetaValue.F32(cursor.read_f32(source)?)
+        lm.gguf.types.MetaType.Bool => lm.gguf.value.MetaValue.Bool(cursor.read_bool(source)?)
+        lm.gguf.types.MetaType.Str => lm.gguf.value.MetaValue.Str(cursor.read_string(source, MAX_STRING_BYTES)?)
+        lm.gguf.types.MetaType.U64 => lm.gguf.value.MetaValue.U64(cursor.read_u64(source)?)
+        lm.gguf.types.MetaType.I64 => lm.gguf.value.MetaValue.I64(cursor.read_i64(source)?)
+        lm.gguf.types.MetaType.F64 => lm.gguf.value.MetaValue.F64(cursor.read_f64(source)?)
+        lm.gguf.types.MetaType.Array => {
+            let type_id = cursor.read_u32(source)?
+            let elem: lm.gguf.types.MetaType = lm.gguf.types.MetaType.from_id(type_id).ok_or(GgufError.UnknownValueType(type_id))?
+            let len = cursor.read_u64(source)?
+            if len > MAX_ARRAY_ELEMENTS {
+                return .Err(GgufError.TooManyElements(len))
+            }
+            let data = cursor.position()
+            skip_array(source, mut cursor, elem, len, depth + 1)?
+            lm.gguf.value.MetaValue.Array { elem, len, data }
+        }
+    })
+}
+
+priv fn skip_array<S: lm.source.TensorSource>(source: S, mut cursor: lm.gguf.reader.Cursor, elem: lm.gguf.types.MetaType, len: u64, depth: u8) -> Result<(), GgufError> {
+    if depth > MAX_DEPTH {
+        return .Err(GgufError.NestedTooDeep)
+    }
+    match elem {
+        lm.gguf.types.MetaType.Str => {
+            for _ in 0..len {
+                let bytes = cursor.read_u64(source)?
+                cursor.skip(source, bytes)?
+            }
+            .Ok(())
+        }
+        lm.gguf.types.MetaType.Array => {
+            for _ in 0..len {
+                let type_id = cursor.read_u32(source)?
+                let inner: lm.gguf.types.MetaType = lm.gguf.types.MetaType.from_id(type_id).ok_or(GgufError.UnknownValueType(type_id))?
+                let inner_len = cursor.read_u64(source)?
+                if inner_len > MAX_ARRAY_ELEMENTS {
+                    return .Err(GgufError.TooManyElements(inner_len))
+                }
+                skip_array(source, mut cursor, inner, inner_len, depth + 1)?
+            }
+            .Ok(())
+        }
+        fixed => {
+            let size: u64 = match fixed.fixed_size() {
+                .Some(size) => size
+                .None => return .Err(GgufError.NestedTooDeep)
+            }
+            let bytes: u64 = (try len.checked_mul(size)).ok().ok_or(GgufError.TooManyElements(len))?
+            cursor.skip(source, bytes)
+        }
+    }
+}
+

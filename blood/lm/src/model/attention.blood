@@ -1,0 +1,189 @@
+namespace lm.model.attention
+
+@derive(Copy)
+priv struct Geometry {
+    pub heads: u64
+    pub heads_kv: u64
+    pub head_dim: u64
+    pub kv_dim: u64
+    pub capacity: u64
+    pub start: u64
+    pub len: u64
+    pub scale: f32
+    pub softcap: Option<f32>
+}
+
+pub struct Attention {
+    pub cache: lm.model.attention.kv.KvCache
+    pub scores: Vec<f32>
+    pub kv_dim: u64
+    pub heads: u64
+    pub heads_kv: u64
+    pub head_dim: u64
+    pub capacity: u64
+}
+
+pub fn Attention.new(layers: u64, heads: u64, heads_kv: u64, head_dim: u64, capacity: u64) -> Option<Attention> {
+    Attention.new_with_half(layers, heads, heads_kv, head_dim, capacity, avx2_enabled())
+}
+
+pub fn Attention.new_with_half(layers: u64, heads: u64, heads_kv: u64, head_dim: u64, capacity: u64, half: bool) -> Option<Attention> {
+    let kv_dim = (try heads_kv.checked_mul(head_dim)).ok()?
+    let scores_len = (try capacity.checked_mul(heads)).ok()?
+    let cache = lm.model.attention.kv.KvCache.new(layers, capacity, kv_dim, half)?
+    let scores = lm.model.zeroed_f32(scores_len)?
+    .Some(Attention { cache, scores, kv_dim, heads, heads_kv, head_dim, capacity })
+}
+
+pub fn Attention.store(mut this: Attention, layer_: u64, position: u64, key: [f32], value: [f32]) {
+    let kv_dim = this.kv_dim
+    this.cache.store(layer_, position, kv_dim, key, value)
+}
+
+pub fn Attention.attend(
+    mut this: Attention,
+    layer_: u64,
+    position: u64,
+    query: [f32],
+    mut out: [f32],
+    scale: f32,
+    softcap: Option<f32>,
+    window: u64,
+) {
+    let len = position + 1
+    let start: u64 = if window > 0 && window < len {
+        len - window
+    } else {
+        0
+    }
+    let geometry = Geometry {
+        heads: this.heads,
+        heads_kv: this.heads_kv,
+        head_dim: this.head_dim,
+        kv_dim: this.kv_dim,
+        capacity: this.capacity,
+        start,
+        len,
+        scale,
+        softcap,
+    }
+    if this.cache.half {
+        attend_half(query, mut out, this.cache.keys16[layer_], this.cache.values16[layer_], mut this.scores, geometry)
+    } else {
+        attend_full(query, mut out, this.cache.keys[layer_], this.cache.values[layer_], mut this.scores, geometry)
+    }
+}
+
+priv fn apply_softcap(mut values: [f32], softcap: Option<f32>) {
+    let .Some(cap) = softcap else {
+        return
+    }
+    for value in mut values {
+        value = std.f32.tanh(value / cap) * cap
+    }
+}
+
+priv fn attend_half(
+    query: [f32],
+    mut out: [f32],
+    keys: [u16],
+    values: [u16],
+    mut scores: [f32],
+    geometry: Geometry,
+) {
+    let group = geometry.heads / geometry.heads_kv
+    let head_dim = geometry.head_dim
+    let kv_dim = geometry.kv_dim
+    let capacity = geometry.capacity
+    let start = geometry.start
+    let len = geometry.len
+    let scale = geometry.scale
+    let softcap = geometry.softcap
+    for kv_head in 0..geometry.heads_kv {
+        let first_head = kv_head * group
+        let group_heads = std.num.min(group, geometry.heads - first_head)
+        for token in start..len {
+            let key_start = token * kv_dim + kv_head * head_dim
+            let key: [u16] = keys[key_start..key_start + head_dim]
+            for offset in 0..group_heads {
+                let head = first_head + offset
+                let query_head: [f32] = query[head * head_dim..head * head_dim + head_dim]
+                let score: f32 = lm.model.attention.kv.dot_half(query_head, key)
+                scores[head * capacity + token] = score * scale
+            }
+        }
+        for offset in 0..group_heads {
+            let head = first_head + offset
+            apply_softcap(mut scores[head * capacity + start..head * capacity + len], softcap)
+            lm.model.attention.softmax.softmax(mut scores[head * capacity + start..head * capacity + len])
+            rs.fill(mut out[head * head_dim..head * head_dim + head_dim], 0.0)
+        }
+        for token in start..len {
+            let value_start = token * kv_dim + kv_head * head_dim
+            let value: [u16] = values[value_start..value_start + head_dim]
+            for offset in 0..group_heads {
+                let head = first_head + offset
+                let weight = scores[head * capacity + token]
+                lm.model.attention.kv.add_scaled_half(mut out[head * head_dim..head * head_dim + head_dim], value, weight)
+            }
+        }
+    }
+}
+
+priv fn attend_full(query: [f32], mut out: [f32], keys: [f32], values: [f32], mut scores: [f32], geometry: Geometry) {
+    let group = geometry.heads / geometry.heads_kv
+    let head_dim = geometry.head_dim
+    let kv_dim = geometry.kv_dim
+    let capacity = geometry.capacity
+    let start = geometry.start
+    let len = geometry.len
+    let scale = geometry.scale
+    let softcap = geometry.softcap
+    for kv_head in 0..geometry.heads_kv {
+        let first_head = kv_head * group
+        let group_heads = std.num.min(group, geometry.heads - first_head)
+        for token in start..len {
+            let key_start = token * kv_dim + kv_head * head_dim
+            let key: [f32] = keys[key_start..key_start + head_dim]
+            for offset in 0..group_heads {
+                let head = first_head + offset
+                let query_head: [f32] = query[head * head_dim..head * head_dim + head_dim]
+                scores[head * capacity + token] = lm.model.attention.kv.dot_f32(query_head, key) * scale
+            }
+        }
+        for offset in 0..group_heads {
+            let head = first_head + offset
+            apply_softcap(mut scores[head * capacity + start..head * capacity + len], softcap)
+            lm.model.attention.softmax.softmax(mut scores[head * capacity + start..head * capacity + len])
+            rs.fill(mut out[head * head_dim..head * head_dim + head_dim], 0.0)
+        }
+        for token in start..len {
+            let value_start = token * kv_dim + kv_head * head_dim
+            let value: [f32] = values[value_start..value_start + head_dim]
+            for offset in 0..group_heads {
+                let head = first_head + offset
+                let weight = scores[head * capacity + token]
+                for i1 in 0..head_dim {
+                    let item = value[i1]
+                    out[head * head_dim + i1] += weight * item
+                }
+            }
+        }
+    }
+}
+
+pub fn cache_bytes(layers: u64, capacity: u64, kv_dim: u64) -> Option<u64> {
+    let element: u64 = if avx2_enabled() {
+        2u64
+    } else {
+        4u64
+    }
+    (try (try (try (try rs.try_u64_u(layers).ok()?.checked_mul(rs.try_u64_u(capacity).ok()?)).ok()?.checked_mul(rs.try_u64_u(kv_dim).ok()?)).ok()?.checked_mul(2)).ok()?.checked_mul(element)).ok()
+}
+
+pub fn avx2_enabled() -> bool {
+    {
+        false
+    }
+}
+

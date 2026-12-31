@@ -1,0 +1,52 @@
+namespace lm.quant.legacy
+
+priv fn f16_bytes(value: u16) -> [u8; 2] {
+    rs.to_le_bytes_u16(value)
+}
+
+test "decodes q4 0 nibbles" {
+    let block: [u8; 18] = [0u8; 18]
+    rs.copy(mut block[0..2], f16_bytes(0x3C00))
+    block[2] = 0x98
+    block[3] = 0x76
+    for i1 in 4..18 {
+        block[i1] = 0x88
+    }
+    let out: [f32; 32] = [0.0f32; 32]
+    q4_0(block, mut out)
+    assert out[0] == 0.0
+    assert out[16] == 1.0
+    assert out[1] == -2.0
+    assert out[17] == -1.0
+    assert out[2] == 0.0
+}
+
+test "decodes q5 0 high bits" {
+    let block: [u8; 22] = [0u8; 22]
+    rs.copy(mut block[0..2], f16_bytes(0x3C00))
+    block[2] = 0x01
+    block[4] = 0x01
+    block[7] = 0xFF
+    let out: [f32; 32] = [0.0f32; 32]
+    q5_0(block, mut out)
+    assert out[0] == 0.0
+    assert out[16] == 0.0
+    assert out[1] == -1.0
+    assert out[17] == -1.0
+    assert out[2] == -16.0
+    assert out[18] == -16.0
+}
+
+test "decodes q8 0 signed bytes" {
+    let block: [u8; 34] = [0u8; 34]
+    rs.copy(mut block[0..2], f16_bytes(0x3800))
+    let quants: [u8; 4] = [0u8, 0x01, 0xFF, 0x7F]
+    rs.copy(mut block[2..6], quants)
+    let out: [f32; 32] = [0.0f32; 32]
+    q8_0(block, mut out)
+    assert out[0] == 0.0
+    assert out[1] == 0.5
+    assert out[2] == -0.5
+    assert out[3] == 63.5
+}
+

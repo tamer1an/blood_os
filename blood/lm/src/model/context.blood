@@ -1,0 +1,94 @@
+namespace lm.model.context
+
+pub const DEFAULT_CONTEXT_TOKENS: u64 = 2048
+
+@derive(Copy, Eq)
+pub enum CapacityError {
+    Invalid
+    TooLarge { max: u64 }
+    NoMemory { needed: u64, available: u64 }
+    Overflow
+}
+
+impl std.Show for CapacityError {
+    fn show(this: CapacityError, mut f: str) {
+        match this {
+            CapacityError.Invalid => f.push("context must be at least 1 token")
+            CapacityError.TooLarge { max } => f.push("the model supports at most ${max} tokens")
+            CapacityError.NoMemory { needed, available } => f.push("context needs ${needed} bytes of memory, ${available} bytes available")
+            CapacityError.Overflow => f.push("context size overflows")
+        }
+    }
+}
+
+priv fn needed_bytes(capacity: u64, per_token: u64, overhead: u64) -> Result<u64, CapacityError> {
+    rs.try_u64_u(capacity).ok().and_then({ move capacity => (try capacity.checked_mul(per_token)).ok() }).and_then({ move bytes => (try bytes.checked_add(overhead)).ok() }).ok_or(CapacityError.Overflow)
+}
+
+pub fn resolve_capacity(config: lm.model.config.Config, requested: Option<u64>, available: u64) -> Result<u64, CapacityError> {
+    if requested == .Some(0) {
+        return .Err(CapacityError.Invalid)
+    }
+    let native = config.context_length
+    if requested is .Some(requested) && native is .Some(native) {
+        if requested > native {
+            return .Err(CapacityError.TooLarge { max: native })
+        }
+    }
+    let per_token: u64 = lm.model.context_per_token_bytes(config).ok_or(CapacityError.Overflow)?
+    let overhead: u64 = lm.model.context_scratch_bytes(config).ok_or(CapacityError.Overflow)?
+    if per_token == 0 {
+        return .Err(CapacityError.Overflow)
+    }
+    if requested is .Some(requested) {
+        let needed = needed_bytes(requested, per_token, overhead)?
+        if needed > available {
+            return .Err(CapacityError.NoMemory { needed, available })
+        }
+        return .Ok(requested)
+    }
+    let target: u64 = match native {
+        .Some(native) => std.num.min(native, DEFAULT_CONTEXT_TOKENS)
+        .None => DEFAULT_CONTEXT_TOKENS
+    }
+    let fit_u64: u64 = if available <= overhead {
+        0
+    } else {
+        (available - overhead) / per_token
+    }
+    let fit: u64 = rs.try_u64_u(fit_u64).unwrap_or(std.u64.MAX)
+    let capacity = std.num.min(target, fit)
+    if capacity == 0 {
+        let needed = needed_bytes(1, per_token, overhead)?
+        return .Err(CapacityError.NoMemory { needed, available })
+    }
+    let needed = needed_bytes(capacity, per_token, overhead)?
+    if needed > available {
+        return .Err(CapacityError.NoMemory { needed, available })
+    }
+    .Ok(capacity)
+}
+
+pub fn maximum_capacity(config: lm.model.config.Config, available: u64) -> Result<u64, CapacityError> {
+    let per_token: u64 = lm.model.context_per_token_bytes(config).ok_or(CapacityError.Overflow)?
+    let overhead: u64 = lm.model.context_scratch_bytes(config).ok_or(CapacityError.Overflow)?
+    if per_token == 0 {
+        return .Err(CapacityError.Overflow)
+    }
+    let fit_u64: u64 = if available <= overhead {
+        0
+    } else {
+        (available - overhead) / per_token
+    }
+    let fit: u64 = rs.try_u64_u(fit_u64).unwrap_or(std.u64.MAX)
+    let capacity: u64 = match config.context_length {
+        .Some(native) => std.num.min(native, fit)
+        .None => fit
+    }
+    if capacity == 0 {
+        let needed = needed_bytes(1, per_token, overhead)?
+        return .Err(CapacityError.NoMemory { needed, available })
+    }
+    .Ok(capacity)
+}
+

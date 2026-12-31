@@ -1,0 +1,265 @@
+namespace lm.model.batch
+
+pub const BATCH_TOKENS: u64 = 64
+
+priv struct Scratch {
+    pub x: Vec<f32>
+    pub norm: Vec<f32>
+    pub query: Vec<f32>
+    pub key: Vec<f32>
+    pub value: Vec<f32>
+    pub attn: Vec<f32>
+    pub proj: Vec<f32>
+    pub up: Vec<f32>
+    pub mixed: Vec<f32>
+    pub prepared: Vec<lm.quant.prepared.PreparedInput>
+}
+
+pub fn Scratch.new(config: lm.model.config.Config, tokens: u64) -> Option<Scratch> {
+    let hidden = config.hidden
+    let q_dim = config.q_dim
+    let kv_dim = config.kv_dim()
+    let feed_forward = config.feed_forward
+    let width = std.num.max(std.num.max(std.num.max(feed_forward, hidden), q_dim), kv_dim)
+    let token_hidden = (try tokens.checked_mul(hidden)).ok()?
+    let token_q = (try tokens.checked_mul(q_dim)).ok()?
+    let token_kv = (try tokens.checked_mul(kv_dim)).ok()?
+    let token_width = (try tokens.checked_mul(width)).ok()?
+    let token_ff = (try tokens.checked_mul(feed_forward)).ok()?
+    let prepared: Vec<lm.quant.prepared.PreparedInput> = Vec.new()
+    rs.try_reserve_exact(mut prepared, tokens).ok()?
+    for _ in 0..tokens {
+        prepared.push(lm.quant.prepared.PreparedInput.default())
+    }
+    .Some(Scratch {
+        x: lm.model.zeroed_f32(token_hidden)?,
+        norm: lm.model.zeroed_f32(token_hidden)?,
+        query: lm.model.zeroed_f32(token_q)?,
+        key: lm.model.zeroed_f32(token_kv)?,
+        value: lm.model.zeroed_f32(token_kv)?,
+        attn: lm.model.zeroed_f32(token_q)?,
+        proj: lm.model.zeroed_f32(token_width)?,
+        up: lm.model.zeroed_f32(token_ff)?,
+        mixed: lm.model.zeroed_f32(token_ff)?,
+        prepared,
+    })
+}
+
+
+pub fn run(image: [u8], net: lm.model.Net, mut st: lm.model.State, tokens: [u32]) -> Result<(), lm.model.error.ModelError> {
+    if tokens.is_empty() {
+        return .Ok(())
+    }
+    if tokens.len() > st.capacity.saturating_sub(st.position) {
+        return .Err(lm.model.error.ModelError.Capacity(st.capacity))
+    }
+    for token in tokens {
+        if token.to_u64() >= net.config.vocab {
+            return .Err(lm.model.error.ModelError.Shape("token ${token}"))
+        }
+    }
+    if lm.model.cancelled(st.abort) {
+        return .Err(lm.model.error.ModelError.Cancelled)
+    }
+    let scratch: Scratch = Scratch.new(net.config, std.num.min(tokens.len(), BATCH_TOKENS)).ok_or(move lm.model.error.ModelError.Memory)?
+    let base = st.position
+    let rest: [u32] = tokens
+    let last: u64 = 0
+    while !rest.is_empty() {
+        let take = std.num.min(rest.len(), BATCH_TOKENS)
+        let (chunk, remaining) = rs.split_at(rest, take)
+        run_chunk(image, net, mut st, chunk, base, mut scratch)?
+        base += take
+        last = take
+        rest = remaining
+    }
+    let hidden = net.config.hidden
+    let offset = (last - 1) * hidden
+    lm.model.rope.rms_norm(scratch.x[offset..offset + hidden], net.output_norm, net.config.rms_epsilon, mut st.norm)
+    if lm.quant.dot_simd.prepared_possible() {
+        st.prepared.prepare(st.norm).map_err({ move _ => lm.model.error.ModelError.Memory })?
+    }
+    st.position = base
+    .Ok(())
+}
+
+priv fn run_chunk(image: [u8], net: lm.model.Net, mut st: lm.model.State, tokens: [u32], base: u64, mut scratch: Scratch) -> Result<(), lm.model.error.ModelError> {
+    let config = net.config
+    let hidden = config.hidden
+    let head_dim = config.head_dim
+    let q_dim = config.q_dim
+    let kv_dim = config.kv_dim()
+    let feed_forward = config.feed_forward
+    let count = tokens.len()
+    let weights: view lm.tensor.Weights = net.weights
+    let abort = st.abort
+    let embedding: view lm.tensor.Tensor = weights.get(net.embedding).map_err({ move e => lm.model.error.ModelError.from_TensorError(move e) })?
+    for index in 0..tokens.len() {
+        let token = tokens[index]
+        embedding.dequantize_row(image, token.to_u64(), mut scratch.x[index * hidden..(index + 1) * hidden]).map_err({ move e => lm.model.error.ModelError.from_TensorError(move e) })?
+        if config.embedding_scale != 1.0 {
+            for i2 in index * hidden..(index + 1) * hidden {
+                scratch.x[i2] *= config.embedding_scale
+            }
+        }
+    }
+    for layer_index in 0..net.layers.len() {
+        let layer_ = net.layers[layer_index]
+        if lm.model.cancelled(abort) {
+            return .Err(lm.model.error.ModelError.Cancelled)
+        }
+        norm_rows(scratch.x, layer_.attn_norm, config.rms_epsilon, count, hidden, mut scratch.norm)
+        prepare_batch(mut scratch.prepared, scratch.norm, count, hidden)?
+        matmul_prepared(image, weights, layer_.attn_q, scratch.norm[..hidden * count], scratch.prepared[..count], count, mut scratch.proj[..q_dim * count])?
+        columns(scratch.proj[..q_dim * count], q_dim, count, layer_.attn_q_bias, mut scratch.query[..q_dim * count])
+        matmul_prepared(image, weights, layer_.attn_k, scratch.norm[..hidden * count], scratch.prepared[..count], count, mut scratch.proj[..kv_dim * count])?
+        columns(scratch.proj[..kv_dim * count], kv_dim, count, layer_.attn_k_bias, mut scratch.key[..kv_dim * count])
+        matmul_prepared(image, weights, layer_.attn_v, scratch.norm[..hidden * count], scratch.prepared[..count], count, mut scratch.proj[..kv_dim * count])?
+        columns(scratch.proj[..kv_dim * count], kv_dim, count, layer_.attn_v_bias, mut scratch.value[..kv_dim * count])
+        let sliding = config.layer_is_sliding(layer_index)
+        for index in 0..count {
+            let position = base + index
+            if !layer_.attn_q_norm.is_empty() {
+                for head in 0..config.heads {
+                    let start = head * head_dim
+                    lm.model.rope.rms_norm_in_place(mut scratch.query[index * q_dim..(index + 1) * q_dim][start..start + head_dim], layer_.attn_q_norm, config.rms_epsilon)
+                }
+            }
+            if !layer_.attn_k_norm.is_empty() {
+                for head in 0..config.heads_kv {
+                    let start = head * head_dim
+                    lm.model.rope.rms_norm_in_place(mut scratch.key[index * kv_dim..(index + 1) * kv_dim][start..start + head_dim], layer_.attn_k_norm, config.rms_epsilon)
+                }
+            }
+            if sliding && st.rope_local.len() > 0 {
+                lm.model.rope.rotate_local(mut st.rope_local, position, head_dim, mut scratch.query[index * q_dim..(index + 1) * q_dim], mut scratch.key[index * kv_dim..(index + 1) * kv_dim])
+            } else {
+                lm.model.rope.rotate_heads(mut st.rope, position, head_dim, mut scratch.query[index * q_dim..(index + 1) * q_dim], mut scratch.key[index * kv_dim..(index + 1) * kv_dim])
+            }
+            st.attention.store(layer_index, position, scratch.key[index * kv_dim..(index + 1) * kv_dim], scratch.value[index * kv_dim..(index + 1) * kv_dim])
+        }
+        let window: u64 = if sliding {
+            config.sliding_window
+        } else {
+            0
+        }
+        for index in 0..count {
+            let position = base + index
+            st.attention.attend(layer_index, position, scratch.query[index * q_dim..(index + 1) * q_dim], mut scratch.attn[index * q_dim..(index + 1) * q_dim], config.attention_scale, config.attn_logit_softcapping, window)
+        }
+        prepare_batch(mut scratch.prepared, scratch.attn, count, q_dim)?
+        matmul_prepared(image, weights, layer_.attn_output, scratch.attn[..q_dim * count], scratch.prepared[..count], count, mut scratch.proj[..hidden * count])?
+        if !layer_.post_attention_norm.is_empty() {
+            columns(scratch.proj[..hidden * count], hidden, count, [], mut scratch.norm[..hidden * count])
+            for index in 0..count {
+                let start = index * hidden
+                lm.model.rope.rms_norm_in_place(mut scratch.norm[start..start + hidden], layer_.post_attention_norm, config.rms_epsilon)
+            }
+            add_token_major(scratch.norm[..hidden * count], mut scratch.x[..hidden * count])
+        } else {
+            accumulate(scratch.proj[..hidden * count], hidden, count, mut scratch.x[..hidden * count])
+        }
+        norm_rows(scratch.x, layer_.ffn_norm, config.rms_epsilon, count, hidden, mut scratch.norm)
+        prepare_batch(mut scratch.prepared, scratch.norm, count, hidden)?
+        matmul_prepared(image, weights, layer_.ffn_gate, scratch.norm[..hidden * count], scratch.prepared[..count], count, mut scratch.proj[..feed_forward * count])?
+        matmul_prepared(image, weights, layer_.ffn_up, scratch.norm[..hidden * count], scratch.prepared[..count], count, mut scratch.up[..feed_forward * count])?
+        combine(scratch.proj[..feed_forward * count], scratch.up[..feed_forward * count], feed_forward, count, config.activation, mut scratch.mixed[..feed_forward * count])
+        prepare_batch(mut scratch.prepared, scratch.mixed, count, feed_forward)?
+        matmul_prepared(image, weights, layer_.ffn_down, scratch.mixed[..feed_forward * count], scratch.prepared[..count], count, mut scratch.proj[..hidden * count])?
+        if !layer_.post_ffn_norm.is_empty() {
+            columns(scratch.proj[..hidden * count], hidden, count, [], mut scratch.norm[..hidden * count])
+            for index in 0..count {
+                let start = index * hidden
+                lm.model.rope.rms_norm_in_place(mut scratch.norm[start..start + hidden], layer_.post_ffn_norm, config.rms_epsilon)
+            }
+            add_token_major(scratch.norm[..hidden * count], mut scratch.x[..hidden * count])
+        } else {
+            accumulate(scratch.proj[..hidden * count], hidden, count, mut scratch.x[..hidden * count])
+        }
+    }
+    .Ok(())
+}
+
+
+priv fn norm_rows(input: [f32], gain: [f32], epsilon: f32, count: u64, width: u64, mut out: [f32]) {
+    for index in 0..count {
+        let start = index * width
+        lm.model.rope.rms_norm(input[start..start + width], gain, epsilon, mut out[start..start + width])
+    }
+}
+
+priv fn prepare_batch(mut prepared: [lm.quant.prepared.PreparedInput], input: [f32], count: u64, width: u64) -> Result<(), lm.model.error.ModelError> {
+    if !lm.quant.dot_simd.prepared_possible() {
+        return .Ok(())
+    }
+    for index in 0..std.num.min(prepared.len(), count) {
+        let start = index * width
+        prepared[index].prepare(input[start..start + width]).map_err({ move _ => lm.model.error.ModelError.Memory })?
+    }
+    .Ok(())
+}
+
+priv fn matmul_prepared(
+    image: [u8],
+    weights: lm.tensor.Weights,
+    matrix: lm.model.layer_.Matrix,
+    input: [f32],
+    prepared: [lm.quant.prepared.PreparedInput],
+    count: u64,
+    mut out: [f32],
+) -> Result<(), lm.model.error.ModelError> {
+    let tensor: view lm.tensor.Tensor = weights.get(matrix.name).map_err({ move e => lm.model.error.ModelError.from_TensorError(move e) })?
+    if tensor.row_len() * count != input.len() || matrix.rows * count != out.len() {
+        return .Err(lm.model.error.ModelError.Shape(matrix.name.clone()))
+    }
+    tensor.dot_rows_batch_prepared_range(image, input, prepared, count, matrix.start_row, mut out).map_err({ move e => lm.model.error.ModelError.from_TensorError(move e) })?
+    .Ok(())
+}
+
+priv fn columns(source: [f32], rows: u64, count: u64, bias: [f32], mut out: [f32]) {
+    if bias.is_empty() {
+        for row in 0..rows {
+            for index in 0..count {
+                out[index * rows + row] = source[row * count + index]
+            }
+        }
+        return
+    }
+    for row in 0..rows {
+        let offset = bias[row]
+        for index in 0..count {
+            out[index * rows + row] = source[row * count + index] + offset
+        }
+    }
+}
+
+priv fn accumulate(source: [f32], rows: u64, count: u64, mut out: [f32]) {
+    for row in 0..rows {
+        for index in 0..count {
+            out[index * rows + row] += source[row * count + index]
+        }
+    }
+}
+
+priv fn add_token_major(source: [f32], mut out: [f32]) {
+    for i1 in 0..std.num.min(out.len(), source.len()) {
+        let update = source[i1]
+        out[i1] += update
+    }
+}
+
+priv fn combine(
+    gate: [f32],
+    up: [f32],
+    rows: u64,
+    count: u64,
+    activation: lm.model.architecture.Activation,
+    mut out: [f32],
+) {
+    for row in 0..rows {
+        for index in 0..count {
+            out[index * rows + row] = lm.model.layer_.activate(activation, gate[row * count + index]) * up[row * count + index]
+        }
+    }
+}
+

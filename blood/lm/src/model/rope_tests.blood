@@ -1,0 +1,117 @@
+namespace lm.model.rope
+
+test "rotates each half split pair" {
+    let rope = rs.unwrap(Rope.new(1000000.0, 8, lm.model.scaling.RopeScaling.None, RopeLayout.Half))
+    let original: [f32; 8] = [0.1f32, -0.2, 0.3, -0.4, 0.5, -0.6, 0.7, -0.8]
+    let values = original
+    rope.prepare(3)
+    rope.apply(mut values)
+    for index in 0..4 {
+        let angle = 3.0f64 * 1000000.0f64.pow(-2.0 * index.to_f64() / 8.0)
+        let (sin, cos) = (angle.sin(), angle.cos())
+        let low = original[index].to_f64()
+        let high = original[index + 4].to_f64()
+        assert (values[index].to_f64() - (low * cos - high * sin)).abs() < 1e-6
+        assert (values[index + 4].to_f64() - (low * sin + high * cos)).abs() < 1e-6
+    }
+}
+
+test "rotates each adjacent pair" {
+    let rope = rs.unwrap(Rope.new(1000000.0, 8, lm.model.scaling.RopeScaling.None, RopeLayout.Pairs))
+    let original: [f32; 8] = [0.1f32, -0.2, 0.3, -0.4, 0.5, -0.6, 0.7, -0.8]
+    let values = original
+    rope.prepare(3)
+    rope.apply(mut values)
+    for index in 0..4 {
+        let angle = 3.0f64 * 1000000.0f64.pow(-2.0 * index.to_f64() / 8.0)
+        let (sin, cos) = (angle.sin(), angle.cos())
+        let low = original[index * 2].to_f64()
+        let high = original[index * 2 + 1].to_f64()
+        assert (values[index * 2].to_f64() - (low * cos - high * sin)).abs() < 1e-6
+        assert (values[index * 2 + 1].to_f64() - (low * sin + high * cos)).abs() < 1e-6
+    }
+}
+
+test "prepared angles serve every head" {
+    let rope = rs.unwrap(Rope.new(1000000.0, 8, lm.model.scaling.RopeScaling.None, RopeLayout.Half))
+    rope.prepare(5)
+    let first: [f32; 8] = [0.1f32, -0.2, 0.3, -0.4, 0.5, -0.6, 0.7, -0.8]
+    let second: [f32; 8] = [-0.9f32, 0.8, -0.7, 0.6, -0.5, 0.4, -0.3, 0.2]
+    let (left, right) = (first, second)
+    rope.apply(mut left)
+    rope.apply(mut right)
+    for index in 0..4 {
+        let angle = 5.0f64 * 1000000.0f64.pow(-2.0 * index.to_f64() / 8.0)
+        let (sin, cos) = (angle.sin(), angle.cos())
+        assert (left[index].to_f64() - (first[index].to_f64() * cos - first[index + 4].to_f64() * sin)).abs() < 1e-6
+        assert (right[index].to_f64() - (second[index].to_f64() * cos - second[index + 4].to_f64() * sin)).abs() < 1e-6
+    }
+}
+
+test "position zero keeps values" {
+    let rope = rs.unwrap(Rope.new(1000000.0, 8, lm.model.scaling.RopeScaling.None, RopeLayout.Half))
+    let values: [f32; 8] = [0.1f32, -0.2, 0.3, -0.4, 0.5, -0.6, 0.7, -0.8]
+    let original = values
+    rope.prepare(0)
+    rope.apply(mut values)
+    for i2 in 0..std.num.min(values.len(), original.len()) {
+        let found = values[i2]
+        let expected = original[i2]
+        assert (found - expected).abs() < 1e-7
+    }
+}
+
+test "rms norm scales to unit root mean square" {
+    let input: [f32; 4] = [1.0f32, 2.0, 3.0, 4.0]
+    let weight: [f32; 4] = [1.0f32; 4]
+    let out: [f32; 4] = [0.0f32; 4]
+    rms_norm(input, weight, 1e-6, mut out)
+    let rms = (rs.sum_f32([(x3) * (x3) for x3 in out]) / 4.0).sqrt()
+    assert (rms - 1.0).abs() < 1e-5
+    let ratio = out[1] / out[0]
+    assert (ratio - 2.0).abs() < 1e-5
+}
+
+test "in place rms norm matches the buffered form" {
+    let input: [f32; 4] = [1.0f32, -2.0, 3.0, 4.0]
+    let weight: [f32; 4] = [1.0f32, 2.0, 3.0, 4.0]
+    let expected: [f32; 4] = [0.0f32; 4]
+    rms_norm(input, weight, 1e-5, mut expected)
+    let actual = input
+    rms_norm_in_place(mut actual, weight, 1e-5)
+    for i4 in 0..std.num.min(actual.len(), expected.len()) {
+        let found = actual[i4]
+        let wanted = expected[i4]
+        assert (found - wanted).abs() < 1e-7
+    }
+}
+
+test "rms norm applies the gain" {
+    let input: [f32; 4] = [1.0f32, 1.0, 1.0, 1.0]
+    let weight: [f32; 4] = [1.0f32, 2.0, 3.0, 4.0]
+    let out: Vec<f32> = Vec.filled(4, 0.0f32)
+    rms_norm(input, weight, 0.0, mut out)
+    let v1 = [1.0f32, 2.0, 3.0, 4.0]
+    for i5 in 0..std.num.min(out.len(), v1.len()) {
+        let value = out[i5]
+        let gain = v1[i5]
+        assert (value - gain).abs() < 1e-5
+    }
+}
+
+test "rms norm stays finite for extreme values" {
+    let weight: [f32; 4] = [1.0f32; 4]
+    let v2 = [[1e30f32, -1e30, 1e30, -1e30], [std.f32.MAX, -std.f32.MAX, std.f32.MAX, -std.f32.MAX]]
+    for input in v2 {
+        let out: [f32; 4] = [0.0f32; 4]
+        rms_norm(input, weight, 1e-6, mut out)
+        assert rs.all(out, { value => value.is_finite() })
+        for value in out {
+            assert (value.abs() - 1.0).abs() < 1e-4
+        }
+        let in_place = input
+        rms_norm_in_place(mut in_place, weight, 1e-6)
+        assert in_place == out
+    }
+}
+

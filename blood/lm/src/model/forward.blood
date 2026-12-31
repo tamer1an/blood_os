@@ -1,0 +1,133 @@
+namespace lm.model.forward
+
+pub fn run(image: [u8], net: lm.model.Net, mut st: lm.model.State, token: u32) -> Result<(), lm.model.error.ModelError> {
+    let config = net.config
+    if st.position >= st.capacity {
+        return .Err(lm.model.error.ModelError.Capacity(st.capacity))
+    }
+    let position = st.position
+    let token = token.to_u64()
+    if token >= config.vocab {
+        return .Err(lm.model.error.ModelError.Shape("token ${token}"))
+    }
+    let weights: view lm.tensor.Weights = net.weights
+    let embedding: view lm.tensor.Tensor = weights.get(net.embedding).map_err({ move e => lm.model.error.ModelError.from_TensorError(move e) })?
+    embedding.dequantize_row(image, token, mut st.x).map_err({ move e => lm.model.error.ModelError.from_TensorError(move e) })?
+    if config.embedding_scale != 1.0 {
+        for value in mut st.x {
+            value *= config.embedding_scale
+        }
+    }
+    let abort = st.abort
+    for index in 0..net.layers.len() {
+        let layer_ = net.layers[index]
+        if lm.model.cancelled(abort) {
+            return .Err(lm.model.error.ModelError.Cancelled)
+        }
+        lm.model.rope.rms_norm(st.x, layer_.attn_norm, config.rms_epsilon, mut st.norm)
+        if lm.quant.dot_simd.prepared_possible() {
+            st.prepared.prepare(st.norm).map_err({ move _ => lm.model.error.ModelError.Memory })?
+        }
+        project_prepared(image, weights, layer_.attn_q, st.norm, st.prepared, mut st.query)?
+        lm.model.layer_.add_bias(mut st.query, layer_.attn_q_bias)
+        project_prepared(image, weights, layer_.attn_k, st.norm, st.prepared, mut st.key)?
+        lm.model.layer_.add_bias(mut st.key, layer_.attn_k_bias)
+        project_prepared(image, weights, layer_.attn_v, st.norm, st.prepared, mut st.value)?
+        lm.model.layer_.add_bias(mut st.value, layer_.attn_v_bias)
+        if !layer_.attn_q_norm.is_empty() {
+            for head in 0..config.heads {
+                let start = head * config.head_dim
+                lm.model.rope.rms_norm_in_place(mut st.query[start..start + config.head_dim], layer_.attn_q_norm, config.rms_epsilon)
+            }
+        }
+        if !layer_.attn_k_norm.is_empty() {
+            for head in 0..config.heads_kv {
+                let start = head * config.head_dim
+                lm.model.rope.rms_norm_in_place(mut st.key[start..start + config.head_dim], layer_.attn_k_norm, config.rms_epsilon)
+            }
+        }
+        let sliding = config.layer_is_sliding(index)
+        if sliding && st.rope_local.len() > 0 {
+            lm.model.rope.rotate_local(mut st.rope_local, position, config.head_dim, mut st.query, mut st.key)
+        } else {
+            lm.model.rope.rotate_heads(mut st.rope, position, config.head_dim, mut st.query, mut st.key)
+        }
+        let window: u64 = if sliding {
+            config.sliding_window
+        } else {
+            0
+        }
+        st.attention.store(index, position, st.key, st.value)
+        st.attention.attend(index, position, st.query, mut st.attn_out, config.attention_scale, config.attn_logit_softcapping, window)
+        if lm.quant.dot_simd.prepared_possible() {
+            st.prepared.prepare(st.attn_out).map_err({ move _ => lm.model.error.ModelError.Memory })?
+        }
+        project_prepared(image, weights, layer_.attn_output, st.attn_out, st.prepared, mut st.norm)?
+        if !layer_.post_attention_norm.is_empty() {
+            lm.model.rope.rms_norm_in_place(mut st.norm, layer_.post_attention_norm, config.rms_epsilon)
+        }
+        for i2 in 0..std.num.min(st.x.len(), st.norm.len()) {
+            let update = st.norm[i2]
+            st.x[i2] += update
+        }
+        lm.model.rope.rms_norm(st.x, layer_.ffn_norm, config.rms_epsilon, mut st.norm)
+        if lm.quant.dot_simd.prepared_possible() {
+            st.prepared.prepare(st.norm).map_err({ move _ => lm.model.error.ModelError.Memory })?
+        }
+        project_prepared(image, weights, layer_.ffn_gate, st.norm, st.prepared, mut st.gate)?
+        project_prepared(image, weights, layer_.ffn_up, st.norm, st.prepared, mut st.up)?
+        for i3 in 0..std.num.min(st.gate.len(), st.up.len()) {
+            let up = st.up[i3]
+            st.gate[i3] = lm.model.layer_.activate(config.activation, st.gate[i3]) * up
+        }
+        if lm.quant.dot_simd.prepared_possible() {
+            st.prepared.prepare(st.gate).map_err({ move _ => lm.model.error.ModelError.Memory })?
+        }
+        project_prepared(image, weights, layer_.ffn_down, st.gate, st.prepared, mut st.norm)?
+        if !layer_.post_ffn_norm.is_empty() {
+            lm.model.rope.rms_norm_in_place(mut st.norm, layer_.post_ffn_norm, config.rms_epsilon)
+        }
+        for i4 in 0..std.num.min(st.x.len(), st.norm.len()) {
+            let update = st.norm[i4]
+            st.x[i4] += update
+        }
+    }
+    lm.model.rope.rms_norm(st.x, net.output_norm, config.rms_epsilon, mut st.norm)
+    if lm.quant.dot_simd.prepared_possible() {
+        st.prepared.prepare(st.norm).map_err({ move _ => lm.model.error.ModelError.Memory })?
+    }
+    st.position += 1
+    .Ok(())
+}
+
+pub fn logits(image: [u8], net: lm.model.Net, st: lm.model.State, mut out: [f32]) -> Result<(), lm.model.error.ModelError> {
+    if out.len() != net.config.vocab {
+        return .Err(lm.model.error.ModelError.Shape("logits"))
+    }
+    let output: view lm.tensor.Tensor = net.weights.get(net.output).map_err({ move e => lm.model.error.ModelError.from_TensorError(move e) })?
+    output.dot_rows_prepared(image, st.norm, st.prepared, mut out).map_err({ move e => lm.model.error.ModelError.from_TensorError(move e) })?
+    if net.config.final_logit_softcapping is .Some(cap) {
+        for value in mut out {
+            value = std.f32.tanh(value / cap) * cap
+        }
+    }
+    .Ok(())
+}
+
+
+priv fn project_prepared(
+    image: [u8],
+    weights: lm.tensor.Weights,
+    matrix: lm.model.layer_.Matrix,
+    input: [f32],
+    prepared: lm.quant.prepared.PreparedInput,
+    mut out: [f32],
+) -> Result<(), lm.model.error.ModelError> {
+    let tensor: view lm.tensor.Tensor = weights.get(matrix.name).map_err({ move e => lm.model.error.ModelError.from_TensorError(move e) })?
+    if tensor.row_len() != input.len() || matrix.rows != out.len() {
+        return .Err(lm.model.error.ModelError.Shape(matrix.name.clone()))
+    }
+    tensor.dot_rows_prepared_range(image, input, prepared, matrix.start_row, mut out).map_err({ move e => lm.model.error.ModelError.from_TensorError(move e) })?
+    .Ok(())
+}
+

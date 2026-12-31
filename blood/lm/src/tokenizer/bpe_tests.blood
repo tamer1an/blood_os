@@ -1,0 +1,44 @@
+namespace lm.tokenizer.bpe
+
+priv fn table(entries: [(u32, u32, u32)]) -> MergeTable {
+    MergeTable.new([MergeEntry {
+            key: merge_key((entries[i1].0), (entries[i1].1)),
+            rank: (i1).to_u32(),
+            result: (entries[i1].2),
+        } for i1 in 0..entries.len()])
+}
+
+priv fn run(symbols: [u32], merges: MergeTable) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new()
+    merge(symbols, merges, mut out)
+    out
+}
+
+test "merges chain to a single symbol" {
+    let merges = table([(1, 2, 4), (4, 3, 5)])
+    assert run([1u32, 2, 3], merges) == [5]
+}
+
+test "applies lowest rank first" {
+    let merges = table([(1, 2, 4), (2, 3, 5)])
+    assert run([1u32, 2, 3], merges) == [4, 3]
+}
+
+test "merges every occurrence" {
+    let merges = table([(1, 2, 4)])
+    assert run([1u32, 2, 1, 2], merges) == [4, 4]
+}
+
+test "leaves unknown pairs alone" {
+    let merges = table([(1, 2, 4)])
+    assert run([3u32, 3], merges) == [3, 3]
+    assert run([], merges) == Vec.new()
+}
+
+test "finds entries by key" {
+    let merges = table([(7, 8, 9)])
+    assert merges.rank(7, 8) == .Some((0, 9))
+    assert merges.rank(8, 7) == .None
+    assert merges.len() == 1
+}
+

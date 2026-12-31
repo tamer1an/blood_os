@@ -1,0 +1,162 @@
+namespace lm.gguf.reader
+
+priv const BUFFER_BYTES: u64 = 64u64 * 1024
+
+/// Reads little-endian values through a small buffer. The source is passed to every call, so the
+/// cursor never holds a borrow of it.
+pub struct Cursor {
+    pub position: u64
+    pub buffer: Vec<u8>
+    pub buffer_start: u64
+    pub buffer_len: u64
+}
+
+pub fn Cursor.new() -> Cursor {
+    Cursor { position: 0, buffer: Vec.new(), buffer_start: 0, buffer_len: 0 }
+}
+
+pub fn Cursor.position(this: Cursor) -> u64 {
+    this.position
+}
+
+pub fn Cursor.remaining<S: lm.source.TensorSource>(this: Cursor, source: S) -> u64 {
+    source.len().saturating_sub(this.position)
+}
+
+pub fn Cursor.refill<S: lm.source.TensorSource>(mut this: Cursor, source: S) -> Result<(), lm.gguf.GgufError> {
+    let available = this.remaining(source)
+    if available == 0 {
+        return .Err(lm.gguf.GgufError.Truncated)
+    }
+    let want: u64 = if available >= BUFFER_BYTES {
+        BUFFER_BYTES
+    } else {
+        available
+    }
+    if this.buffer.len() < want {
+        rs.resize(mut this.buffer, want, 0)
+    }
+    source.read_at(this.position, mut this.buffer[..want]).map_err({ move _ => lm.gguf.GgufError.Source })?
+    this.buffer_start = this.position
+    this.buffer_len = want
+    .Ok(())
+}
+
+pub fn Cursor.take<S: lm.source.TensorSource>(mut this: Cursor, source: S, mut out: [u8]) -> Result<(), lm.gguf.GgufError> {
+    let done: u64 = 0u64
+    while done < out.len() {
+        let offset = this.position.wrapping_sub(this.buffer_start)
+        let available: u64 = if offset < this.buffer_len {
+            this.buffer_len - offset
+        } else {
+            0
+        }
+        if available == 0 {
+            this.refill(source)?
+            continue
+        }
+        let count = std.num.min(available, out.len() - done)
+        let start = offset
+        rs.copy(mut out[done..done + count], this.buffer[start..start + count])
+        this.position += count
+        done += count
+    }
+    .Ok(())
+}
+
+pub fn Cursor.skip<S: lm.source.TensorSource>(mut this: Cursor, source: S, count: u64) -> Result<(), lm.gguf.GgufError> {
+    if this.position.saturating_add(count) > source.len() {
+        return .Err(lm.gguf.GgufError.Truncated)
+    }
+    this.position += count
+    .Ok(())
+}
+
+pub fn Cursor.seek<S: lm.source.TensorSource>(mut this: Cursor, source: S, position: u64) -> Result<(), lm.gguf.GgufError> {
+    if position > source.len() {
+        return .Err(lm.gguf.GgufError.Truncated)
+    }
+    this.position = position
+    .Ok(())
+}
+
+pub fn Cursor.read_u8<S: lm.source.TensorSource>(mut this: Cursor, source: S) -> Result<u8, lm.gguf.GgufError> {
+    let out: [u8; 1] = [0u8; 1]
+    this.take(source, mut out)?
+    .Ok(out[0])
+}
+
+pub fn Cursor.read_i8<S: lm.source.TensorSource>(mut this: Cursor, source: S) -> Result<i8, lm.gguf.GgufError> {
+    let out: [u8; 1] = [0u8; 1]
+    this.take(source, mut out)?
+    .Ok(out[0].to_i8())
+}
+
+pub fn Cursor.read_bool<S: lm.source.TensorSource>(mut this: Cursor, source: S) -> Result<bool, lm.gguf.GgufError> {
+    let out: [u8; 1] = [0u8; 1]
+    this.take(source, mut out)?
+    .Ok(out[0] != 0)
+}
+
+pub fn Cursor.read_u16<S: lm.source.TensorSource>(mut this: Cursor, source: S) -> Result<u16, lm.gguf.GgufError> {
+    let out: [u8; 2] = [0u8; 2]
+    this.take(source, mut out)?
+    .Ok(rs.u16_le(out))
+}
+
+pub fn Cursor.read_i16<S: lm.source.TensorSource>(mut this: Cursor, source: S) -> Result<i16, lm.gguf.GgufError> {
+    let out: [u8; 2] = [0u8; 2]
+    this.take(source, mut out)?
+    .Ok(rs.i16_le(out))
+}
+
+pub fn Cursor.read_u32<S: lm.source.TensorSource>(mut this: Cursor, source: S) -> Result<u32, lm.gguf.GgufError> {
+    let out: [u8; 4] = [0u8; 4]
+    this.take(source, mut out)?
+    .Ok(rs.u32_le(out))
+}
+
+pub fn Cursor.read_i32<S: lm.source.TensorSource>(mut this: Cursor, source: S) -> Result<i32, lm.gguf.GgufError> {
+    let out: [u8; 4] = [0u8; 4]
+    this.take(source, mut out)?
+    .Ok(rs.i32_le(out))
+}
+
+pub fn Cursor.read_f32<S: lm.source.TensorSource>(mut this: Cursor, source: S) -> Result<f32, lm.gguf.GgufError> {
+    let out: [u8; 4] = [0u8; 4]
+    this.take(source, mut out)?
+    .Ok(rs.f32_le(out))
+}
+
+pub fn Cursor.read_u64<S: lm.source.TensorSource>(mut this: Cursor, source: S) -> Result<u64, lm.gguf.GgufError> {
+    let out: [u8; 8] = [0u8; 8]
+    this.take(source, mut out)?
+    .Ok(rs.u64_le(out))
+}
+
+pub fn Cursor.read_i64<S: lm.source.TensorSource>(mut this: Cursor, source: S) -> Result<i64, lm.gguf.GgufError> {
+    let out: [u8; 8] = [0u8; 8]
+    this.take(source, mut out)?
+    .Ok(rs.i64_le(out))
+}
+
+pub fn Cursor.read_f64<S: lm.source.TensorSource>(mut this: Cursor, source: S) -> Result<f64, lm.gguf.GgufError> {
+    let out: [u8; 8] = [0u8; 8]
+    this.take(source, mut out)?
+    .Ok(rs.f64_le(out))
+}
+
+pub fn Cursor.read_string<S: lm.source.TensorSource>(mut this: Cursor, source: S, limit: u64) -> Result<str, lm.gguf.GgufError> {
+    let length = this.read_u64(source)?
+    if length > limit {
+        return .Err(lm.gguf.GgufError.StringTooLong(length))
+    }
+    if length > this.remaining(source) {
+        return .Err(lm.gguf.GgufError.Truncated)
+    }
+    let bytes: Vec<u8> = Vec.filled(length, 0u8)
+    this.take(source, mut bytes)?
+    rs.string_from_utf8(move bytes).map_err({ move _ => lm.gguf.GgufError.InvalidUtf8 })
+}
+
+

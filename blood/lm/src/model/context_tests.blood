@@ -1,0 +1,123 @@
+namespace lm.model.context
+
+priv fn make_config(context_length: Option<u64>, layers: u64, kv_dim: u64) -> lm.model.config.Config {
+    lm.model.config.Config {
+        architecture: lm.model.architecture.Architecture.Llama,
+        layers,
+        hidden: 4,
+        context_length,
+        feed_forward: 8,
+        heads: 2,
+        heads_kv: kv_dim / 2,
+        head_dim: 2,
+        q_dim: 4,
+        vocab: 8,
+        rms_epsilon: 1e-6,
+        rope_theta: 10000.0,
+        rope_scaling: lm.model.scaling.RopeScaling.None,
+        rope_local_theta: 10000.0,
+        rope_local_scaling: lm.model.scaling.RopeScaling.None,
+        activation: lm.model.architecture.Activation.Silu,
+        embedding_scale: 1.0,
+        attention_scale: 0.5,
+        qk_norm: false,
+        post_norms: false,
+        sliding_window: 0,
+        sliding_pattern: 0,
+        attn_logit_softcapping: .None,
+        final_logit_softcapping: .None,
+    }
+}
+
+priv fn memory(config: lm.model.config.Config) -> (u64, u64) {
+    (rs.unwrap(lm.model.context_per_token_bytes(config)), rs.unwrap(lm.model.context_scratch_bytes(config)))
+}
+
+test "defaults to a small fast context for large models" {
+    let model = make_config(.Some(32768), 1, 2)
+    let (per_token, scratch) = memory(model)
+    let available = scratch + per_token * 32768
+    assert resolve_capacity(model, .None, available) == .Ok(DEFAULT_CONTEXT_TOKENS)
+    assert resolve_capacity(model, .Some(32768), available) == .Ok(32768)
+    assert maximum_capacity(model, available) == .Ok(32768)
+}
+
+test "uses smaller native contexts and shrinks for memory" {
+    let model = make_config(.Some(1024), 1, 2)
+    let (per_token, scratch) = memory(model)
+    assert resolve_capacity(model, .None, scratch + per_token * 2048) == .Ok(1024)
+    assert resolve_capacity(model, .None, scratch + per_token * 10 + 1) == .Ok(10)
+    let available = scratch + per_token - 1
+    assert resolve_capacity(model, .None, available) == .Err(CapacityError.NoMemory { needed: scratch + per_token, available })
+    let large = make_config(.Some(32768), 1, 2)
+    let (large_per_token, large_scratch) = memory(large)
+    assert maximum_capacity(large, large_scratch + large_per_token * 1000) == .Ok(1000)
+}
+
+test "honours a manual limit and validates it" {
+    let model = make_config(.Some(64), 1, 2)
+    let (per_token, scratch) = memory(model)
+    let available = scratch + per_token * 64
+    assert resolve_capacity(model, .Some(8), available) == .Ok(8)
+    assert resolve_capacity(model, .Some(65), available) == .Err(CapacityError.TooLarge { max: 64 })
+    assert resolve_capacity(model, .Some(0), available) == .Err(CapacityError.Invalid)
+    let available = scratch + per_token * 10
+    assert resolve_capacity(model, .Some(16), available) == .Err(CapacityError.NoMemory { needed: scratch + per_token * 16, available })
+}
+
+test "without metadata uses the default or available memory" {
+    let model = make_config(.None, 1, 2)
+    let (per_token, scratch) = memory(model)
+    assert resolve_capacity(model, .None, scratch + per_token * 4096) == .Ok(DEFAULT_CONTEXT_TOKENS)
+    assert resolve_capacity(model, .None, scratch + per_token * 7) == .Ok(7)
+    assert resolve_capacity(model, .Some(9), scratch + per_token * 10) == .Ok(9)
+}
+
+test "context memory includes scores and checks overflow" {
+    let model = make_config(.Some(8), 1, 2)
+    let (per_token, scratch) = memory(model)
+    let kv = rs.unwrap(lm.model.kv_cache_bytes(model, 1))
+    assert per_token == kv + rs.unwrap_ok(rs.try_u64_u(model.heads)) * 4
+    assert lm.model.context_memory_bytes(model, 8) == .Some(scratch + per_token * 8)
+    let huge = model
+    huge.heads = std.u64.MAX
+    assert lm.model.context_memory_bytes(huge, 2) == .None
+}
+
+test "accounts for batch scratch and logits" {
+    let model = make_config(.Some(4_000_000_000), 1, 2)
+    model.hidden = 1
+    model.feed_forward = 35840
+    model.heads = 1
+    model.heads_kv = 1
+    model.head_dim = 2
+    model.q_dim = 2
+    model.vocab = 1
+    assert rs.unwrap(lm.model.context_memory_bytes(model, 1)) > 33u64 << 20
+    let available: u64 = 32u64 << 20
+    assert resolve_capacity(model, .None, available).is_err()
+    assert resolve_capacity(model, .Some(1_000_000), available).is_err()
+}
+
+test "rejects disproportionate attention heads" {
+    let model = make_config(.Some(1_000_000), 1, 2)
+    model.hidden = 1
+    model.feed_forward = 1
+    model.heads = 1_000_000
+    model.heads_kv = 1
+    model.head_dim = 2
+    model.q_dim = 2_000_000
+    let available: u64 = 64u64 << 20
+    assert (resolve_capacity(model, .Some(1_000_000), available) is .Err(CapacityError.NoMemory { .. }) | .Err(CapacityError.Overflow))
+    match resolve_capacity(model, .None, available) {
+        .Ok(capacity) => assert capacity < DEFAULT_CONTEXT_TOKENS
+        .Err(CapacityError.NoMemory { .. }) | .Err(CapacityError.Overflow) => {}
+        .Err(other) => rs.panic<()>("unexpected error: ${other}")
+    }
+    match maximum_capacity(model, available) {
+        .Ok(capacity) => assert capacity < DEFAULT_CONTEXT_TOKENS
+        .Err(CapacityError.NoMemory { .. }) | .Err(CapacityError.Overflow) => {}
+        .Err(other) => rs.panic<()>("unexpected error: ${other}")
+    }
+}
+

@@ -1,0 +1,115 @@
+namespace lm.quant.prepared
+
+@derive(Default)
+pub struct PreparedInput {
+    pub values: Vec<i8>
+    pub scales: Vec<f32>
+    pub scaled_sums: Vec<f32>
+    pub corrections: Vec<f32>
+    pub offsets: Vec<i32>
+}
+
+pub fn PreparedInput.prepare(mut this: PreparedInput, input: [f32]) -> Result<(), lm.quant.QuantError> {
+    if !(input.len() % 32 == 0) {
+        this.clear()
+        return .Ok(())
+    }
+    if lm.quant.dot_simd.prepare_input_avx2(input, mut this) is .Some(result) {
+        return result
+    }
+    this.prepare_scalar(input)
+}
+
+pub fn PreparedInput.len(this: PreparedInput) -> u64 {
+    this.values.len()
+}
+
+pub fn PreparedInput.reset_output(mut this: PreparedInput, blocks: u64) -> Result<(), lm.quant.QuantError> {
+    let values_len: u64 = (try blocks.checked_mul(32)).ok().ok_or(lm.quant.QuantError.OutOfMemory)?
+    let offsets_len: u64 = (try blocks.checked_mul(8)).ok().ok_or(lm.quant.QuantError.OutOfMemory)?
+    resize_zeroed(mut this.values, values_len, 0i8)?
+    this.scales.clear()
+    this.scaled_sums.clear()
+    this.corrections.clear()
+    this.offsets.clear()
+    rs.try_reserve_exact(mut this.scales, blocks).map_err({ move _ => lm.quant.QuantError.OutOfMemory })?
+    rs.try_reserve_exact(mut this.scaled_sums, blocks).map_err({ move _ => lm.quant.QuantError.OutOfMemory })?
+    rs.try_reserve_exact(mut this.corrections, offsets_len).map_err({ move _ => lm.quant.QuantError.OutOfMemory })?
+    resize_zeroed(mut this.offsets, offsets_len, 0)
+}
+
+pub fn PreparedInput.push_meta(mut this: PreparedInput, scale: f32, left: i32, right: i32) -> Result<(), lm.quant.QuantError> {
+    rs.try_reserve_exact(mut this.scales, 1).map_err({ move _ => lm.quant.QuantError.OutOfMemory })?
+    rs.try_reserve_exact(mut this.scaled_sums, 1).map_err({ move _ => lm.quant.QuantError.OutOfMemory })?
+    rs.try_reserve_exact(mut this.corrections, 8).map_err({ move _ => lm.quant.QuantError.OutOfMemory })?
+    this.scales.push(scale)
+    this.scaled_sums.push(scale * (left + right).to_f32())
+    rs.extend(mut this.corrections, [-32.0 * left.to_f32(), 0.0, 0.0, 0.0, -32.0 * right.to_f32(), 0.0, 0.0, 0.0])
+    .Ok(())
+}
+
+pub fn PreparedInput.clear(mut this: PreparedInput) {
+    this.values.clear()
+    this.scales.clear()
+    this.scaled_sums.clear()
+    this.corrections.clear()
+    this.offsets.clear()
+}
+
+pub fn PreparedInput.prepare_scalar(mut this: PreparedInput, input: [f32]) -> Result<(), lm.quant.QuantError> {
+    let blocks = input.len() / 32
+    this.reset_output(blocks)?
+    for block in 0..input.len() / 32 {
+        let chunk = input[block * 32..(block + 1) * 32]
+        let max: f32 = 0.0f32
+        for value in chunk {
+            let abs: f32 = if value < 0.0 {
+                -value
+            } else {
+                value
+            }
+            if abs > max {
+                max = abs
+            }
+        }
+        let left: i32 = 0i32
+        let right: i32 = 0i32
+        let start = block * 32
+        let scale: f32 = if max > 0.0 {
+            let scale = max / 127.0
+            let inv = 127.0 / max
+            for offset in 0..chunk.len() {
+                let value = chunk[offset]
+                let rounded = std.f32.round(value * inv).to_i32()
+                let q = std.num.clamp(rounded, -127, 127).to_i8()
+                this.values[start + offset] = q
+                if offset < 16 {
+                    left += q.to_i32()
+                } else {
+                    right += q.to_i32()
+                }
+            }
+            scale
+        } else {
+            rs.fill(mut this.values[start..start + 32], 0)
+            0.0
+        }
+        for group in 0..8 {
+            let base = start + group * 4
+            let sum = this.values[base].to_i32() + this.values[base + 1].to_i32() + this.values[base + 2].to_i32() + this.values[base + 3].to_i32()
+            this.offsets[block * 8 + group] = sum * 16
+        }
+        this.push_meta(scale, left, right)?
+    }
+    .Ok(())
+}
+
+
+priv fn resize_zeroed<T: std.Clone>(mut values: Vec<T>, len: u64, move value: T) -> Result<(), lm.quant.QuantError> {
+    if len > values.len() {
+        rs.try_reserve_exact(mut values, len - values.len()).map_err({ move _ => lm.quant.QuantError.OutOfMemory })?
+    }
+    rs.resize(mut values, len, value)
+    .Ok(())
+}
+

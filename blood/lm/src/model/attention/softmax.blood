@@ -1,0 +1,21 @@
+namespace lm.model.attention.softmax
+
+pub fn softmax(mut values: [f32]) {
+    let max = std.f32.NEG_INFINITY
+    for value in values {
+        if value > max {
+            max = value
+        }
+    }
+    let sum: f32 = 0.0f32
+    for value in mut values {
+        let exponent = std.f32.exp(value - max)
+        value = exponent
+        sum += exponent
+    }
+    let inverse = 1.0 / sum
+    for value in mut values {
+        value *= inverse
+    }
+}
+

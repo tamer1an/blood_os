@@ -1,0 +1,6 @@
+namespace lm.model.tests
+
+priv fn find(haystack: [u8], needle: [u8]) -> Option<u64> {
+    rs.position([haystack[i1..i1 + (needle.len())] for i1 in 0..(haystack.len() + 1).saturating_sub((needle.len()))], { window => window == needle })
+}
+

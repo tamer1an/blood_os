@@ -1,0 +1,16 @@
+namespace lm.quant.dot_simd.detect
+
+test "maps names to levels" {
+    assert Level.from_name("scalar") == .Some(Level.Scalar)
+    assert Level.from_name("SSE4.1") == .Some(Level.Sse41)
+    assert Level.from_name("sse41") == .Some(Level.Sse41)
+    assert Level.from_name("avx2") == .Some(Level.Avx2)
+    assert Level.from_name("neon") == .None
+}
+
+test "keeps every level named" {
+    assert Level.Scalar.name() == "scalar"
+    assert Level.Sse41.name() == "sse4.1"
+    assert Level.Avx2.name() == "avx2"
+}
+

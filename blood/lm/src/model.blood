@@ -1,0 +1,227 @@
+namespace lm.model
+
+pub fn kv_cache_bytes(config: lm.model.config.Config, capacity: u64) -> Option<u64> {
+    let kv_dim = (try config.heads_kv.checked_mul(config.head_dim)).ok()?
+    lm.model.attention.cache_bytes(config.layers, capacity, kv_dim)
+}
+
+pub fn context_memory_bytes(config: lm.model.config.Config, capacity: u64) -> Option<u64> {
+    let per_token = context_per_token_bytes(config)?
+    let overhead = context_scratch_bytes(config)?
+    (try (try rs.try_u64_u(capacity).ok()?.checked_mul(per_token)).ok()?.checked_add(overhead)).ok()
+}
+
+pub fn context_per_token_bytes(config: lm.model.config.Config) -> Option<u64> {
+    let kv = kv_cache_bytes(config, 1)?
+    let score = (try rs.try_u64_u(config.heads).ok()?.checked_mul(4)).ok()?
+    (try kv.checked_add(score)).ok()
+}
+
+pub fn context_scratch_bytes(config: lm.model.config.Config) -> Option<u64> {
+    let hidden: u64 = rs.try_u64_u(config.hidden).ok()?
+    let q_dim: u64 = rs.try_u64_u(config.q_dim).ok()?
+    let kv_dim: u64 = rs.try_u64_u((try config.heads_kv.checked_mul(config.head_dim)).ok()?).ok()?
+    let feed_forward: u64 = rs.try_u64_u(config.feed_forward).ok()?
+    let head_dim: u64 = rs.try_u64_u(config.head_dim).ok()?
+    let layers: u64 = rs.try_u64_u(config.layers).ok()?
+    let width = std.num.max(std.num.max(std.num.max(hidden, q_dim), kv_dim), feed_forward)
+    let floats = (try hidden.checked_mul(3)).ok()?
+    floats = (try floats.checked_add((try q_dim.checked_mul(2)).ok()?)).ok()?
+    floats = (try floats.checked_add((try kv_dim.checked_mul(2)).ok()?)).ok()?
+    floats = (try floats.checked_add((try feed_forward.checked_mul(2)).ok()?)).ok()?
+    let half_dim = head_dim / 2
+    let rope_floats = (try half_dim.checked_mul(3)).ok()?
+    if config.sliding_window > 0 {
+        rope_floats = (try rope_floats.checked_mul(2)).ok()?
+    }
+    floats = (try floats.checked_add(rope_floats)).ok()?
+    let per_layer = (try hidden.checked_mul(2)).ok()?
+    if config.post_norms {
+        per_layer = (try per_layer.checked_add((try hidden.checked_mul(2)).ok()?)).ok()?
+    }
+    if config.qk_norm {
+        per_layer = (try per_layer.checked_add((try head_dim.checked_mul(2)).ok()?)).ok()?
+    }
+    per_layer = (try (try per_layer.checked_add(q_dim)).ok()?.checked_add((try kv_dim.checked_mul(2)).ok()?)).ok()?
+    floats = (try floats.checked_add((try per_layer.checked_mul(layers)).ok()?)).ok()?
+    let batch: u64 = rs.try_u64_u(lm.model.batch.BATCH_TOKENS).ok()?
+    let batch_per_token = (try (try (try (try (try hidden.checked_mul(2)).ok()?.checked_add((try q_dim.checked_mul(2)).ok()?)).ok()?.checked_add((try kv_dim.checked_mul(2)).ok()?)).ok()?.checked_add(width)).ok()?.checked_add((try feed_forward.checked_mul(2)).ok()?)).ok()?
+    floats = (try floats.checked_add((try batch.checked_mul(batch_per_token)).ok()?)).ok()?
+    let prepared_per_input = (try (try (try width.checked_mul(13)).ok()?.checked_add(3)).ok()?.checked_div(4)).ok()?
+    let prepared_count = (try batch.checked_add(1)).ok()?
+    let prepared_bytes = (try prepared_per_input.checked_mul(prepared_count)).ok()?
+    let prepared_headers = (try batch.checked_mul(128)).ok()?
+    let logits_bytes = (try rs.try_u64_u(config.vocab).ok()?.checked_mul(4)).ok()?
+    (try (try (try (try floats.checked_mul(4)).ok()?.checked_add(prepared_bytes)).ok()?.checked_add(prepared_headers)).ok()?.checked_add(logits_bytes)).ok()
+}
+
+pub fn zeroed_f32(len: u64) -> Option<Vec<f32>> {
+    let values: Vec<f32> = Vec.new()
+    rs.try_reserve_exact(mut values, len).ok()?
+    rs.resize(mut values, len, 0.0)
+    .Some(values)
+}
+
+pub fn zeroed_u16(len: u64) -> Option<Vec<u16>> {
+    let values: Vec<u16> = Vec.new()
+    rs.try_reserve_exact(mut values, len).ok()?
+    rs.resize(mut values, len, 0)
+    .Some(values)
+}
+
+/// What stays fixed after loading. Kept apart from `State`, so a pass can read weights while it
+/// writes its buffers.
+pub struct Net {
+    pub config: lm.model.config.Config
+    pub weights: lm.tensor.Weights
+    pub layers: Vec<lm.model.layer_.Layer>
+    pub embedding: str
+    pub output: str
+    pub output_norm: Vec<f32>
+}
+
+pub struct State {
+    pub rope: lm.model.rope.Rope
+    /// Gemma's second rotation for sliding-window layers; empty for other models.
+    pub rope_local: Vec<lm.model.rope.Rope>
+    pub attention: lm.model.attention.Attention
+    pub x: Vec<f32>
+    pub norm: Vec<f32>
+    pub query: Vec<f32>
+    pub key: Vec<f32>
+    pub value: Vec<f32>
+    pub attn_out: Vec<f32>
+    pub gate: Vec<f32>
+    pub up: Vec<f32>
+    pub prepared: lm.quant.prepared.PreparedInput
+    pub capacity: u64
+    pub position: u64
+    pub abort: Option<fn() -> bool>
+}
+
+pub struct Model {
+    pub net: Net
+    pub state: State
+}
+
+pub fn Model.forward(mut this: Model, image: [u8], token: u32) -> Result<(), lm.model.error.ModelError> {
+    lm.model.forward.run(image, this.net, mut this.state, token)
+}
+
+pub fn Model.forward_batch(mut this: Model, image: [u8], tokens: [u32]) -> Result<(), lm.model.error.ModelError> {
+    lm.model.batch.run(image, this.net, mut this.state, tokens)
+}
+
+pub fn Model.logits(this: Model, image: [u8], mut out: [f32]) -> Result<(), lm.model.error.ModelError> {
+    lm.model.forward.logits(image, this.net, this.state, mut out)
+}
+
+pub fn Model.load<S: lm.source.TensorSource>(gguf: lm.gguf.Gguf<S>, capacity: u64) -> Result<Model, lm.model.error.ModelError> {
+    let config = lm.model.config.Config.from_gguf(gguf).map_err({ move e => lm.model.error.ModelError.from_ConfigError(move e) })?
+    let weights = lm.tensor.Weights.load(gguf).map_err({ move e => lm.model.error.ModelError.from_TensorError(move e) })?
+    Model.with_weights([], config, move weights, capacity)
+}
+
+
+/// Leaves the weights in `bytes`; pass the same bytes to every later call.
+pub fn Model.from_mapped(bytes: [u8], capacity: u64) -> Result<Model, lm.model.error.ModelError> {
+    let gguf = lm.gguf.Gguf.open(bytes).map_err({ move e => lm.model.error.ModelError.from_GgufError(move e) })?
+    let config = lm.model.config.Config.from_gguf(gguf).map_err({ move e => lm.model.error.ModelError.from_ConfigError(move e) })?
+    let weights = lm.tensor.Weights.from_mapped(gguf).map_err({ move e => lm.model.error.ModelError.from_TensorError(move e) })?
+    Model.with_weights(bytes, config, move weights, capacity)
+}
+
+pub fn Model.with_weights(image: [u8], config: lm.model.config.Config, move weights: lm.tensor.Weights, capacity: u64) -> Result<Model, lm.model.error.ModelError> {
+    if capacity == 0 {
+        return .Err(lm.model.error.ModelError.Capacity(capacity))
+    }
+    let embedding = "token_embd.weight"
+    let output: str = if weights.has("output.weight") {
+        "output.weight"
+    } else {
+        embedding.clone()
+    }
+    let _ = lm.model.layer_.weight(weights, output, config.vocab, config.hidden)?
+    let layout = config.architecture.rope_layout()
+    let rope = build_rope(image, weights, config.rope_theta, config.rope_scaling, config.head_dim, layout)?
+    let rope_local: Vec<lm.model.rope.Rope> = if config.sliding_window > 0 {
+        [build_rope(image, weights, config.rope_local_theta, config.rope_local_scaling, config.head_dim, layout)?]
+    } else {
+        Vec.new()
+    }
+    let layers: Vec<lm.model.layer_.Layer> = Vec.new()
+    for index in 0..config.layers {
+        if rs.try_reserve(mut layers, 1).is_err() {
+            return .Err(lm.model.error.ModelError.Memory)
+        }
+        layers.push(lm.model.layer_.Layer.load(image, weights, index, config)?)
+    }
+    let attention: lm.model.attention.Attention = lm.model.attention.Attention.new(config.layers, config.heads, config.heads_kv, config.head_dim, capacity).ok_or(move lm.model.error.ModelError.Memory)?
+    let kv_dim: u64 = (try config.heads_kv.checked_mul(config.head_dim)).ok().ok_or(lm.model.error.ModelError.Shape("attention.key_length"))?
+    let memory = lm.model.error.ModelError.Memory
+    let output_norm = lm.model.layer_.vector(image, weights, "output_norm.weight", config.hidden)?
+    let state = State {
+        rope,
+        rope_local,
+        attention,
+        x: zeroed_f32(config.hidden).ok_or(memory.clone())?,
+        norm: zeroed_f32(config.hidden).ok_or(memory.clone())?,
+        query: zeroed_f32(config.q_dim).ok_or(memory.clone())?,
+        key: zeroed_f32(kv_dim).ok_or(memory.clone())?,
+        value: zeroed_f32(kv_dim).ok_or(memory.clone())?,
+        attn_out: zeroed_f32(config.q_dim).ok_or(memory.clone())?,
+        gate: zeroed_f32(config.feed_forward).ok_or(memory.clone())?,
+        up: zeroed_f32(config.feed_forward).ok_or(memory.clone())?,
+        prepared: lm.quant.prepared.PreparedInput.default(),
+        capacity,
+        position: 0,
+        abort: .None,
+    }
+    .Ok(Model { net: Net { config, weights, layers, embedding, output, output_norm }, state })
+}
+
+pub fn Model.set_abort_hook(mut this: Model, hook: Option<fn() -> bool>) {
+    this.state.abort = hook
+}
+
+pub fn Model.config(this: Model) -> lm.model.config.Config {
+    this.net.config
+}
+
+pub fn Model.logits_buffer(this: Model) -> Result<Vec<f32>, lm.model.error.ModelError> {
+    zeroed_f32(this.net.config.vocab).ok_or(move lm.model.error.ModelError.Memory)
+}
+
+pub fn Model.position(this: Model) -> u64 {
+    this.state.position
+}
+
+pub fn Model.reset(mut this: Model) {
+    this.state.position = 0
+}
+
+
+priv fn build_rope(
+    image: [u8],
+    weights: lm.tensor.Weights,
+    theta: f32,
+    scaling: lm.model.scaling.RopeScaling,
+    head_dim: u64,
+    layout: lm.model.rope.RopeLayout,
+) -> Result<lm.model.rope.Rope, lm.model.error.ModelError> {
+    match scaling {
+        lm.model.scaling.RopeScaling.Factors => {
+            let factors = lm.model.layer_.vector(image, weights, "rope_freqs.weight", head_dim / 2)?
+            lm.model.rope.Rope.from_factors(theta, head_dim, factors, layout).ok_or(lm.model.error.ModelError.Shape("rope_freqs.weight"))
+        }
+        scaling => lm.model.rope.Rope.new(theta, head_dim, scaling, layout).ok_or(lm.model.error.ModelError.Shape("rope_scaling"))
+    }
+}
+
+
+pub fn cancelled(hook: Option<fn() -> bool>) -> bool {
+    match hook {
+        .Some(stop) => stop()
+        .None => false
+    }
+}

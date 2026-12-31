@@ -292,3 +292,162 @@ pub fn parse_u16(s: str) -> Result<u16, ()> {
 pub fn parse_u32(s: str) -> Result<u32, ()> {
     try_u32_u(parse_u64(s)?)
 }
+
+pub fn char_from_u32(c: u32) -> Option<u32> {
+    if c > 0x10FFFF || (c >= 0xD800 && c <= 0xDFFF) {
+        .None
+    } else {
+        .Some(c)
+    }
+}
+
+pub fn char_is_control(c: u32) -> bool {
+    c < 32 || (c >= 0x7F && c <= 0x9F)
+}
+
+pub fn char_is_ascii(c: u32) -> bool {
+    c < 128
+}
+
+pub fn char_is_ascii_uppercase(c: u32) -> bool {
+    c >= 'A' && c <= 'Z'
+}
+
+pub fn char_is_ascii_alphanumeric(c: u32) -> bool {
+    (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+pub fn char_to_ascii_lowercase(c: u32) -> u32 {
+    if char_is_ascii_uppercase(c) { c + 32 } else { c }
+}
+
+pub fn char_to_ascii_uppercase(c: u32) -> u32 {
+    if c >= 'a' && c <= 'z' { c - 32 } else { c }
+}
+
+pub fn is_ascii_whitespace_u8(c: u8) -> bool {
+    c == 32 || c == 9 || c == 10 || c == 12 || c == 13
+}
+
+pub fn is_ascii_uppercase_u8(c: u8) -> bool {
+    c >= 'A' && c <= 'Z'
+}
+
+pub fn str_is_ascii(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) >= 128 {
+            return false
+        }
+    }
+    true
+}
+
+/// Byte offset and scalar of every character.
+pub fn str_char_indices(s: str) -> Vec<(u64, u32)> {
+    let out: Vec<(u64, u32)> = Vec.new()
+    let at: u64 = 0
+    for c in s.chars() {
+        let u: u32 = c
+        out.push((at, u))
+        at += char_len_utf8(u)
+    }
+    out
+}
+
+pub fn str_split_once(s: str, sep: str) -> Option<(str, str)> {
+    let at = (try s.find(sep)).ok()?
+    let tail = s[at + sep.len()..].clone()
+    .Some((s[0..at].clone(), tail))
+}
+
+pub fn str_rsplit_once(s: str, sep: str) -> Option<(str, str)> {
+    let at = (try s.rfind(sep)).ok()?
+    let tail = s[at + sep.len()..].clone()
+    .Some((s[0..at].clone(), tail))
+}
+
+pub fn str_split(s: str, sep: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let from: u64 = 0
+    while (try s.find_from(sep, from)) is .Ok(at) {
+        out.push(s[from..at].clone())
+        from = at + sep.len()
+    }
+    out.push(s[from..].clone())
+    out
+}
+
+/// Splits on every scalar for which `f` holds.
+pub fn str_split_by(s: str, f: (u32) -> bool) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let cur: str = ""
+    for c in s.chars() {
+        if f(c) {
+            out.push(cur.clone())
+            cur.clear()
+        } else {
+            cur.push_scalar(c)
+        }
+    }
+    out.push(cur.clone())
+    out
+}
+
+/// Lines without their `\n` or `\r\n`; a final newline adds no empty line.
+pub fn str_lines(s: str) -> Vec<str> {
+    let parts = str_split(s, "\n")
+    if parts.len() > 0 && parts[parts.len() - 1].len() == 0 {
+        parts.truncate(parts.len() - 1)
+    }
+    [if p.ends_with("\r") { p[0..p.len() - 1].clone() } else { p.clone() } for p in parts]
+}
+
+pub fn str_cmp(a: str, b: str) -> std.Ordering {
+    a.cmp(b)
+}
+
+/// Takes the bytes over without copying when they are valid UTF-8.
+pub fn string_from_utf8(move b: Vec<u8>) -> Result<str, ()> {
+    match try b.into_str() {
+        .Ok(s) => .Ok(s)
+        .Err(_) => .Err(())
+    }
+}
+
+/// IEEE total order, as `f32::total_cmp`.
+pub fn total_cmp(a: f32, b: f32) -> std.Ordering {
+    total_key(a).cmp(total_key(b))
+}
+
+priv fn total_key(x: f32) -> i32 {
+    let i = x.to_bits().to_i32()
+    if i < 0 {
+        i ^ 0x7FFF_FFFF
+    } else {
+        i
+    }
+}
+
+pub fn parse_hex(s: str) -> Result<u64, ()> {
+    if s.len() == 0 || s.len() > 16 {
+        return .Err(())
+    }
+    let n: u64 = 0
+    for i in 0..s.len() {
+        let c = to_ascii_lowercase_u8(s.byte(i))
+        let d = if is_ascii_digit_u8(c) {
+            c - '0'
+        } else if c >= 'a' && c <= 'f' {
+            c - 'a' + 10
+        } else {
+            return .Err(())
+        }
+        n = n * 16 + d.to_u64()
+    }
+    .Ok(n)
+}
+
+pub fn bytes_of(s: str) -> Vec<u8> {
+    let b: [u8] = s
+    b.to_vec()
+}

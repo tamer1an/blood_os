@@ -1,0 +1,59 @@
+namespace lm.quant.half
+
+test "decodes f16 specials and normals" {
+    assert f16(0x0000) == 0.0
+    assert f16(0x8000).to_bits() == 0x8000_0000
+    assert f16(0x3C00) == 1.0
+    assert f16(0xBC00) == -1.0
+    assert f16(0x4000) == 2.0
+    assert f16(0x3800) == 0.5
+    assert f16(0x7BFF) == 65504.0
+    assert f16(0xFBFF) == -65504.0
+    assert f16(0x0400) == 1.0f32 / 16384.0
+    assert f16(0x3555) == 1365.0f32 / 4096.0
+    assert (f16(0x7C00).is_infinite() && f16(0x7C00) > 0.0)
+    assert (f16(0xFC00).is_infinite() && f16(0xFC00) < 0.0)
+    assert f16(0x7E00).is_nan()
+}
+
+test "decodes f16 subnormals" {
+    assert f16(0x0001) == 1.0f32 / 16777216.0
+    assert f16(0x03FF) == 1023.0f32 / 16777216.0
+    assert f16(0x8001) == -1.0 / 16777216.0
+}
+
+test "decodes bf16" {
+    assert bf16(0x0000) == 0.0
+    assert bf16(0x8000).to_bits() == 0x8000_0000
+    assert bf16(0x3F80) == 1.0
+    assert bf16(0x3F00) == 0.5
+    assert bf16(0x4049) == 3.140625
+    assert bf16(0xBF80) == -1.0
+    assert bf16(0x7F80).is_infinite()
+    assert bf16(0x7FC0).is_nan()
+}
+
+test "encodes f16 round trip" {
+    assert encode_f16(0.0) == 0x0000
+    assert encode_f16(-0.0) == 0x8000
+    assert encode_f16(1.0) == 0x3C00
+    assert encode_f16(-1.0) == 0xBC00
+    assert encode_f16(2.0) == 0x4000
+    assert encode_f16(0.5) == 0x3800
+    assert encode_f16(65504.0) == 0x7BFF
+    assert encode_f16(1.0f32 / 16384.0) == 0x0400
+    let v1 = [0.0f32, 1.0, -2.5, 0.0625, 1234.5]
+    for value in v1 {
+        let decoded = f16(encode_f16(value))
+        assert (decoded - value).abs() <= value.abs() * 0.001 + 1e-4
+    }
+}
+
+test "converts whole rows" {
+    let out: [f32; 2] = [0.0f32; 2]
+    f16_rows([0x00u8, 0x3C, 0x00, 0x40], mut out)
+    assert out == [1.0f32, 2.0]
+    bf16_rows([0x80u8, 0x3F, 0x00, 0x40], mut out)
+    assert out == [1.0f32, 2.0]
+}
+

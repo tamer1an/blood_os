@@ -1,0 +1,299 @@
+namespace lm.model.config
+
+@derive(Eq)
+pub enum ConfigError {
+    Architecture(str)
+    Missing(str)
+    Shape(str)
+    UnsupportedRopeScaling(str)
+}
+
+impl std.Show for ConfigError {
+    fn show(this: ConfigError, mut f: str) {
+        match this {
+            ConfigError.Architecture(name) => {
+                f.push("architecture ${name} is not supported\nsupported architectures:")
+                for architecture in lm.model.architecture.Architecture.ALL {
+                    f.push("\n  ${architecture.name()}")
+                }
+                ()
+            }
+            ConfigError.Missing(key) => f.push("metadata ${key} is missing")
+            ConfigError.Shape(key) => f.push("${key} is inconsistent with the tensor shapes")
+            ConfigError.UnsupportedRopeScaling(kind) => {
+                f.push("rope scaling ${kind} is not supported")
+            }
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Config {
+    pub architecture: lm.model.architecture.Architecture
+    pub layers: u64
+    pub hidden: u64
+    pub context_length: Option<u64>
+    pub feed_forward: u64
+    pub heads: u64
+    pub heads_kv: u64
+    pub head_dim: u64
+    pub q_dim: u64
+    pub vocab: u64
+    pub rms_epsilon: f32
+    pub rope_theta: f32
+    pub rope_scaling: lm.model.scaling.RopeScaling
+    pub rope_local_theta: f32
+    pub rope_local_scaling: lm.model.scaling.RopeScaling
+    pub activation: lm.model.architecture.Activation
+    pub embedding_scale: f32
+    pub attention_scale: f32
+    pub qk_norm: bool
+    pub post_norms: bool
+    pub sliding_window: u64
+    pub sliding_pattern: u64
+    pub attn_logit_softcapping: Option<f32>
+    pub final_logit_softcapping: Option<f32>
+}
+
+pub fn Config.from_gguf<S: lm.source.TensorSource>(gguf: lm.gguf.Gguf<S>) -> Result<Config, ConfigError> {
+    let name: str = gguf.find_str("general.architecture").ok_or(ConfigError.Missing("general.architecture"))?
+    let architecture: lm.model.architecture.Architecture = lm.model.architecture.Architecture.from_name(name).ok_or(ConfigError.Architecture(name.clone()))?
+    let layers = integer(gguf, architecture.key("block_count"))?
+    let hidden = integer(gguf, architecture.key("embedding_length"))?
+    let context_key = architecture.key("context_length")
+    let context_length = optional_integer(gguf, context_key)?
+    if (context_length == .Some(0) || rs.some_and(context_length, { move length => length > std.u32.MAX.to_u64() })) {
+        return .Err(ConfigError.Shape(context_key))
+    }
+    let feed_forward = integer(gguf, architecture.key("feed_forward_length"))?
+    let heads = integer(gguf, architecture.key("attention.head_count"))?
+    let heads_kv = integer(gguf, architecture.key("attention.head_count_kv"))?
+    if layers == 0 {
+        return .Err(ConfigError.Shape(architecture.key("block_count")))
+    }
+    if hidden == 0 {
+        return .Err(ConfigError.Shape(architecture.key("embedding_length")))
+    }
+    if feed_forward == 0 {
+        return .Err(ConfigError.Shape(architecture.key("feed_forward_length")))
+    }
+    if heads == 0 {
+        return .Err(ConfigError.Shape(architecture.key("attention.head_count")))
+    }
+    let key_length_key = architecture.key("attention.key_length")
+    let head_dim: u64 = match optional_integer(gguf, key_length_key)? {
+        .Some(length) => {
+            if length == 0 || !(length % 2 == 0) {
+                return .Err(ConfigError.Shape(key_length_key))
+            }
+            length
+        }
+        .None => {
+            if hidden % heads != 0 {
+                return .Err(ConfigError.Shape(architecture.key("attention.head_count")))
+            }
+            let derived = hidden / heads
+            if !(derived % 2 == 0) {
+                return .Err(ConfigError.Shape(architecture.key("embedding_length")))
+            }
+            derived
+        }
+    }
+    if optional_integer(gguf, architecture.key("attention.value_length"))? is .Some(value_length) {
+        if value_length != head_dim {
+            return .Err(ConfigError.Shape(architecture.key("attention.value_length")))
+        }
+    }
+    if heads_kv == 0 || !(heads % heads_kv == 0) {
+        return .Err(ConfigError.Shape(architecture.key("attention.head_count_kv")))
+    }
+    let q_dim: u64 = (try heads.checked_mul(head_dim)).ok().ok_or(ConfigError.Shape(architecture.key("attention.head_count")))?
+    let _ = (try heads_kv.checked_mul(head_dim)).ok().ok_or(ConfigError.Shape(architecture.key("attention.head_count_kv")))?
+    if optional_integer(gguf, architecture.key("rope.dimension_count"))? is .Some(dimension) {
+        if dimension != head_dim {
+            return .Err(ConfigError.Shape(architecture.key("rope.dimension_count")))
+        }
+    }
+    let rms_key = architecture.key("attention.layer_norm_rms_epsilon")
+    let rms_epsilon: f32 = match optional_real(gguf, rms_key)? {
+        .Some(value) => value
+        .None => architecture.default_rms_epsilon().ok_or(ConfigError.Missing(rms_key.clone()))?
+    }
+    if !(rms_epsilon.is_finite() && rms_epsilon > 0.0) {
+        return .Err(ConfigError.Shape(rms_key))
+    }
+    let theta_key = architecture.key("rope.freq_base")
+    let rope_theta: f32 = match optional_real(gguf, theta_key)? {
+        .Some(value) => value
+        .None => architecture.default_rope_theta().ok_or(ConfigError.Missing(theta_key.clone()))?
+    }
+    if !(rope_theta.is_finite() && rope_theta > 1.0) {
+        return .Err(ConfigError.Shape(theta_key))
+    }
+    let local_theta_key = architecture.key("rope.freq_base_swa")
+    let rope_local_theta: f32 = match optional_real(gguf, local_theta_key)? {
+        .Some(value) => value
+        .None => architecture.default_rope_theta_swa().unwrap_or(rope_theta)
+    }
+    if !(rope_local_theta.is_finite() && rope_local_theta > 1.0) {
+        return .Err(ConfigError.Shape(local_theta_key))
+    }
+    let global_scaling = rope_scaling(gguf, architecture, head_dim)?
+    let rope_local_scaling: lm.model.scaling.RopeScaling = if architecture == lm.model.architecture.Architecture.Gemma3 {
+        lm.model.scaling.RopeScaling.None
+    } else {
+        global_scaling
+    }
+    let sliding_key = architecture.key("attention.sliding_window")
+    let sliding_window: u64 = optional_integer(gguf, sliding_key)?.unwrap_or(0)
+    let sliding_pattern: u64 = if sliding_window == 0 {
+        0
+    } else {
+        let pattern_key = architecture.key("attention.sliding_window_pattern")
+        optional_integer(gguf, pattern_key)?.unwrap_or_else({ => architecture.default_sliding_pattern() })
+    }
+    let attention_scale_key = architecture.key("attention.scale")
+    let attention_scale: f32 = match optional_real(gguf, attention_scale_key)? {
+        .Some(value) => {
+            if !(value.is_finite() && value > 0.0) {
+                return .Err(ConfigError.Shape(attention_scale_key))
+            }
+            value
+        }
+        .None => rs.recip(std.f32.sqrt(head_dim.to_f32()))
+    }
+    let embedding: view lm.gguf.TensorInfo = gguf.tensor("token_embd.weight").ok_or(ConfigError.Missing("token_embd.weight"))?
+    let dims: [u64] = embedding.dimensions()
+    if dims.len() != 2 || dims[0] != hidden {
+        return .Err(ConfigError.Shape("token_embd.weight"))
+    }
+    let vocab: u64 = rs.try_u64_u(dims[1]).map_err({ move _ => ConfigError.Shape("token_embd.weight") })?
+    if vocab == 0 {
+        return .Err(ConfigError.Shape("token_embd.weight"))
+    }
+    .Ok(Config {
+        architecture,
+        layers,
+        hidden,
+        context_length,
+        feed_forward,
+        heads,
+        heads_kv,
+        head_dim,
+        q_dim,
+        vocab,
+        rms_epsilon,
+        rope_theta,
+        rope_scaling: global_scaling,
+        rope_local_theta,
+        rope_local_scaling,
+        activation: architecture.activation(),
+        embedding_scale: architecture.embedding_scale(hidden),
+        attention_scale,
+        qk_norm: architecture.qk_norm(),
+        post_norms: architecture.post_norms(),
+        sliding_window,
+        sliding_pattern,
+        attn_logit_softcapping: optional_softcap(gguf, architecture, "attn_logit_softcapping")?,
+        final_logit_softcapping: optional_softcap(gguf, architecture, "final_logit_softcapping")?,
+    })
+}
+
+pub fn Config.kv_dim(this: Config) -> u64 {
+    this.heads_kv * this.head_dim
+}
+
+pub fn Config.layer_is_sliding(this: Config, layer_: u64) -> bool {
+    if this.sliding_window == 0 {
+        return false
+    }
+    if this.sliding_pattern == 0 {
+        return true
+    }
+    layer_ % this.sliding_pattern + 1 < this.sliding_pattern
+}
+
+pub fn Config.layer_window(this: Config, layer_: u64) -> u64 {
+    if this.layer_is_sliding(layer_) {
+        this.sliding_window
+    } else {
+        0
+    }
+}
+
+
+priv fn rope_scaling<S: lm.source.TensorSource>(gguf: lm.gguf.Gguf<S>, architecture: lm.model.architecture.Architecture, head_dim: u64) -> Result<lm.model.scaling.RopeScaling, ConfigError> {
+    let kind_key = architecture.key("rope.scaling.type")
+    if gguf.find_str(kind_key) is .Some(kind) {
+        if kind == "llama3" {
+            let factor = real(gguf, architecture.key("rope.scaling.factor"))?
+            let low = real(gguf, architecture.key("rope.scaling.low_freq_factor"))?
+            let high = real(gguf, architecture.key("rope.scaling.high_freq_factor"))?
+            let original_context = integer(gguf, architecture.key("rope.scaling.original_context_length"))?
+            if !lm.model.scaling.valid_llama3(factor, low, high, original_context) {
+                return .Err(ConfigError.Shape(kind_key))
+            }
+            return .Ok(lm.model.scaling.RopeScaling.Llama3 { factor, low_freq_factor: low, high_freq_factor: high, original_context })
+        }
+        if kind == "linear" {
+            let factor_key = architecture.key("rope.scaling.factor")
+            let factor = real(gguf, factor_key)?
+            if !(factor.is_finite() && factor > 0.0) {
+                return .Err(ConfigError.Shape(factor_key))
+            }
+            return .Ok(lm.model.scaling.RopeScaling.Linear { factor })
+        }
+        if kind == "none" {
+            return .Ok(lm.model.scaling.RopeScaling.None)
+        }
+        return .Err(ConfigError.UnsupportedRopeScaling(kind.clone()))
+    }
+    if gguf.tensor("rope_freqs.weight") is .Some(tensor) {
+        let dims: [u64] = tensor.dimensions()
+        if dims.len() != 1 || dims[0] != head_dim / 2 {
+            return .Err(ConfigError.Shape("rope_freqs.weight"))
+        }
+        return .Ok(lm.model.scaling.RopeScaling.Factors)
+    }
+    .Ok(architecture.default_rope_scaling().unwrap_or(lm.model.scaling.RopeScaling.None))
+}
+
+priv fn optional_softcap<S: lm.source.TensorSource>(gguf: lm.gguf.Gguf<S>, architecture: lm.model.architecture.Architecture, suffix: str) -> Result<Option<f32>, ConfigError> {
+    let key = architecture.key(suffix)
+    match optional_real(gguf, key)? {
+        .None => .Ok(.None)
+        .Some(value) => {
+            if value == 0.0 {
+                .Ok(.None)
+            } else if value.is_finite() && value > 0.0 {
+                .Ok(.Some(value))
+            } else {
+                .Err(ConfigError.Shape(key))
+            }
+        }
+    }
+}
+
+priv fn integer<S: lm.source.TensorSource>(gguf: lm.gguf.Gguf<S>, key: str) -> Result<u64, ConfigError> {
+    let value: u64 = gguf.find_u64(key).ok_or(ConfigError.Missing(key.clone()))?
+    rs.try_u64_u(value).map_err({ move _ => ConfigError.Shape(key.clone()) })
+}
+
+priv fn optional_integer<S: lm.source.TensorSource>(gguf: lm.gguf.Gguf<S>, key: str) -> Result<Option<u64>, ConfigError> {
+    match gguf.find_u64(key) {
+        .Some(value) => rs.try_u64_u(value).map({ move x => Option.Some(move x) }).map_err({ move _ => ConfigError.Shape(key.clone()) })
+        .None => .Ok(.None)
+    }
+}
+
+priv fn real<S: lm.source.TensorSource>(gguf: lm.gguf.Gguf<S>, key: str) -> Result<f32, ConfigError> {
+    optional_real(gguf, key)?.ok_or(ConfigError.Missing(key.clone()))
+}
+
+priv fn optional_real<S: lm.source.TensorSource>(gguf: lm.gguf.Gguf<S>, key: str) -> Result<Option<f32>, ConfigError> {
+    match gguf.find_f64(key) {
+        .Some(value) => .Ok(.Some(value.to_f32()))
+        .None => .Ok(.None)
+    }
+}
+

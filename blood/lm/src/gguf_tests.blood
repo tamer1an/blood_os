@@ -1,0 +1,152 @@
+namespace lm.gguf
+
+priv fn push_str(mut out: Vec<u8>, value: str) {
+    out.push_bytes(rs.to_le_bytes_u64(value.len()))
+    out.push_bytes(value)
+}
+
+priv fn header(mut out: Vec<u8>, tensors: u64, metadata: u64) {
+    out.push_bytes(rs.to_le_bytes_u32(MAGIC))
+    out.push_bytes(rs.to_le_bytes_u32(3u32))
+    out.push_bytes(rs.to_le_bytes_u64(tensors))
+    out.push_bytes(rs.to_le_bytes_u64(metadata))
+}
+
+priv fn minimal() -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    header(mut out, 1, 1)
+    push_str(mut out, "general.alignment")
+    out.push_bytes(rs.to_le_bytes_u32(4u32))
+    out.push_bytes(rs.to_le_bytes_u32(32u32))
+    push_str(mut out, "weight")
+    out.push_bytes(rs.to_le_bytes_u32(2u32))
+    out.push_bytes(rs.to_le_bytes_u64(2u64))
+    out.push_bytes(rs.to_le_bytes_u64(2u64))
+    out.push_bytes(rs.to_le_bytes_u32(0u32))
+    out.push_bytes(rs.to_le_bytes_u64(0u64))
+    while out.len() % 32 != 0 {
+        out.push(0)
+    }
+    out.push_bytes([1u8; 16])
+    out
+}
+
+test "parses minimal file" {
+    let bytes = minimal()
+    let gguf = rs.unwrap_ok(Gguf.open(bytes[..]))
+    assert gguf.version() == 3
+    assert gguf.alignment() == 32
+    assert gguf.data_offset() % 32 == 0
+    assert gguf.tensors().len() == 1
+    assert gguf.metadata().len() == 1
+    let tensor: view TensorInfo = rs.unwrap(gguf.tensor("weight"))
+    assert tensor.dimensions() == [2u64, 2]
+    assert tensor.elements() == .Some(4)
+    assert tensor.byte_len() == .Some(16)
+    assert rs.unwrap_ok(gguf.read_tensor_vec(tensor)) == Vec.filled(16, 1u8)
+}
+
+test "rejects foreign file" {
+    let bytes = minimal()
+    bytes[0] = 'X'
+    assert Gguf.open(bytes[..]).err() == .Some(GgufError.Magic)
+}
+
+test "rejects truncated file" {
+    let bytes = minimal()
+    let cut: [u8] = bytes[..bytes.len() - 1]
+    assert Gguf.open(cut).is_err()
+}
+
+test "rejects zero dimension tensors" {
+    let out: Vec<u8> = Vec.new()
+    header(mut out, 1, 0)
+    push_str(mut out, "weight")
+    out.push_bytes(rs.to_le_bytes_u32(3u32))
+    out.push_bytes(rs.to_le_bytes_u64(0u64))
+    out.push_bytes(rs.to_le_bytes_u64(std.u64.MAX))
+    out.push_bytes(rs.to_le_bytes_u64(2u64))
+    out.push_bytes(rs.to_le_bytes_u32(0u32))
+    out.push_bytes(rs.to_le_bytes_u64(0u64))
+    assert Gguf.open(out).err() == .Some(GgufError.ZeroDimension("weight"))
+}
+
+test "rejects tensor past end" {
+    let bytes = minimal()
+    bytes.truncate(bytes.len() - 16)
+    let error = rs.unwrap(Gguf.open(bytes[..]).err())
+    assert error == GgufError.TensorDataOutOfRange("weight")
+}
+
+test "reads string array lazily" {
+    let out: Vec<u8> = Vec.new()
+    header(mut out, 1, 1)
+    push_str(mut out, "tokenizer.ggml.tokens")
+    out.push_bytes(rs.to_le_bytes_u32(9u32))
+    out.push_bytes(rs.to_le_bytes_u32(8u32))
+    out.push_bytes(rs.to_le_bytes_u64(3u64))
+    push_str(mut out, "a")
+    push_str(mut out, "b")
+    push_str(mut out, "c")
+    push_str(mut out, "weight")
+    out.push_bytes(rs.to_le_bytes_u32(1u32))
+    out.push_bytes(rs.to_le_bytes_u64(1u64))
+    out.push_bytes(rs.to_le_bytes_u32(0u32))
+    out.push_bytes(rs.to_le_bytes_u64(0u64))
+    while out.len() % 32 != 0 {
+        out.push(0)
+    }
+    out.push_bytes([0u8; 4])
+    let gguf = rs.unwrap_ok(Gguf.open(out))
+    let value: view lm.gguf.value.MetaValue = rs.unwrap(gguf.find("tokenizer.ggml.tokens"))
+    assert value.as_array().map({ move p1 =>
+        let (_, len, _) = p1
+        len
+    }) == .Some(3)
+    let tokens = rs.unwrap_ok(gguf.string_array(value))
+    assert tokens == ["a", "b", "c"]
+}
+
+test "rejects split models" {
+    let out: Vec<u8> = Vec.new()
+    header(mut out, 0, 1)
+    push_str(mut out, "split.count")
+    out.push_bytes(rs.to_le_bytes_u32(4u32))
+    out.push_bytes(rs.to_le_bytes_u32(3u32))
+    while out.len() % 32 != 0 {
+        out.push(0)
+    }
+    let error = rs.unwrap(Gguf.open(out).err())
+    assert error == GgufError.SplitModel(3)
+}
+
+test "alignment rounds up" {
+    assert align_up(0, 32) == .Some(0)
+    assert align_up(1, 32) == .Some(32)
+    assert align_up(32, 32) == .Some(32)
+    assert align_up(33, 32) == .Some(64)
+    assert align_up(std.u64.MAX, 32) == .None
+}
+
+test "rejects huge metadata array" {
+    let out: Vec<u8> = Vec.new()
+    header(mut out, 0, 1)
+    push_str(mut out, "bad")
+    out.push_bytes(rs.to_le_bytes_u32(9u32))
+    out.push_bytes(rs.to_le_bytes_u32(8u32))
+    out.push_bytes(rs.to_le_bytes_u64((MAX_ARRAY_ELEMENTS + 1)))
+    assert Gguf.open(out).err() == .Some(GgufError.TooManyElements(MAX_ARRAY_ELEMENTS + 1))
+}
+
+test "rejects implausible counts and tiny files" {
+    let huge_tensors: Vec<u8> = Vec.new()
+    header(mut huge_tensors, 1u64 << 20, 0)
+    assert Gguf.open(huge_tensors).err() == .Some(GgufError.TooManyTensors(1u64 << 20))
+    let huge_metadata: Vec<u8> = Vec.new()
+    header(mut huge_metadata, 0, 1u64 << 16)
+    assert Gguf.open(huge_metadata).err() == .Some(GgufError.TooManyMetadata(1u64 << 16))
+    let tiny: Vec<u8> = Vec.new()
+    header(mut tiny, 1, 0)
+    assert Gguf.open(tiny).err() == .Some(GgufError.Truncated)
+}
+

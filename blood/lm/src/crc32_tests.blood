@@ -1,0 +1,21 @@
+namespace lm.crc32
+
+test "matches known vector" {
+    let crc = Crc32.new()
+    crc.update(b"123456789")
+    assert crc.finish() == 0xCBF4_3926
+}
+
+test "splits do not change result" {
+    let whole = Crc32.new()
+    whole.update(b"mind_os")
+    let split = Crc32.new()
+    split.update(b"mind_")
+    split.update(b"os")
+    assert whole.finish() == split.finish()
+}
+
+test "empty is zero" {
+    assert Crc32.new().finish() == 0
+}
+

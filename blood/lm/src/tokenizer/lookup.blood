@@ -1,0 +1,28 @@
+namespace lm.tokenizer.lookup
+
+pub fn sorted_ids(tokens: [str]) -> Vec<u32> {
+    let sorted: Vec<u32> = [x1 for x1 in 0..tokens.len().to_u32()]
+    sorted.sort_by({ p1, p2 =>
+        let left = p1
+        let right = p2
+        rs.then_with(rs.str_cmp(tokens[left.to_u64()], tokens[right.to_u64()]), { => left.cmp(right) })
+    })
+    sorted
+}
+
+pub fn find(tokens: [str], sorted: [u32], text: str) -> Option<u32> {
+    let low: u64 = 0u64
+    let high = sorted.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        let id = sorted[middle]
+        if tokens[id.to_u64()] < text {
+            low = middle + 1
+        } else {
+            high = middle
+        }
+    }
+    let id = rs.at(sorted, low)?
+    rs.then_some((tokens[id.to_u64()] == text), id)
+}
+

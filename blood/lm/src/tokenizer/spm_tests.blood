@@ -1,0 +1,52 @@
+namespace lm.tokenizer.spm
+
+priv fn fixture() -> (Vec<str>, Spm) {
+    let tokens: Vec<str> = Vec.new()
+    for byte in 0..256u16 {
+        tokens.push("<0x${rs.hex_upper(byte.to_u64(), 2)}>")
+    }
+    let v1 = ["▁", "a", "b", "ab", "▁ab", "c"]
+    for token in v1 {
+        tokens.push(token.clone())
+    }
+    let scores: Vec<f32> = Vec.filled(256, 0.0f32)
+    rs.extend(mut scores, [-2.0f32, -3.0, -3.0, -1.0, -1.0, -3.0])
+    let sorted: Vec<u32> = [x1 for x1 in 0..tokens.len().to_u32()]
+    sorted.sort_by({ p2, p3 =>
+        let left = p2
+        let right = p3
+        rs.then_with(rs.str_cmp(tokens[left.to_u64()], tokens[right.to_u64()]), { => left.cmp(right) })
+    })
+    let byte_ids: [u32; 256] = [0u32; 256]
+    for byte in 0..byte_ids.len() {
+        byte_ids[byte] = byte.to_u32()
+    }
+    let byte_tokens: Vec<(u32, u8)> = [((x3), (x3).to_u8()) for x3 in 0..256u32]
+    (tokens, Spm.new(move scores, move sorted, byte_ids, move byte_tokens))
+}
+
+test "merges by score and falls back to bytes" {
+    let (tokens, spm) = fixture()
+    let out: Vec<u32> = Vec.new()
+    spm.encode(tokens, "ab", mut out)
+    assert out == [259u32]
+    let out: Vec<u32> = Vec.new()
+    spm.encode(tokens, "a b", mut out)
+    assert out == [257u32, 256, 258]
+    let out: Vec<u32> = Vec.new()
+    spm.encode(tokens, "é", mut out)
+    assert out == [0xC3u32, 0xA9]
+    let out: Vec<u32> = Vec.new()
+    spm.encode(tokens, "a b a b", mut out)
+    assert out == [257u32, 256, 258, 256, 257, 256, 258]
+    let out: Vec<u32> = Vec.new()
+    spm.encode(tokens, "", mut out)
+    assert out.is_empty()
+}
+
+test "maps byte ids back to values" {
+    let (_, spm) = fixture()
+    assert spm.byte_for_id(0x41) == .Some(0x41)
+    assert spm.byte_for_id(259) == .None
+}
+

@@ -1,0 +1,72 @@
+namespace lm.tokenizer.stream
+
+pub struct StreamDecoder {
+    pub tokenizer: view lm.tokenizer.Tokenizer
+    pub pending: Vec<u8>
+}
+
+pub fn StreamDecoder.new(tokenizer: lm.tokenizer.Tokenizer) -> StreamDecoder {
+    StreamDecoder { tokenizer, pending: Vec.new() }
+}
+
+pub fn StreamDecoder.push(mut this: StreamDecoder, id: u32) -> str {
+    this.tokenizer.token_bytes(id, mut this.pending)
+    drain_bytes(mut this.pending)
+}
+
+pub fn StreamDecoder.finish(mut this: StreamDecoder) -> str {
+    take_lossy(mut this.pending)
+}
+
+
+/// Moves the complete characters out of `pending`; an incomplete tail stays for the next call.
+priv fn drain_bytes(mut pending: Vec<u8>) -> str {
+    let keep = incomplete_tail(pending)
+    let ready = pending.len() - keep
+    let text = std.text.from_utf8_lossy(pending[..ready])
+    pending.drop_front(ready)
+    text
+}
+
+/// Length of a final sequence that more bytes could still complete.
+priv fn incomplete_tail(b: [u8]) -> u64 {
+    let n = b.len()
+    for back in 1..std.num.min(n, 3) + 1 {
+        let lead = b[n - back]
+        if lead >= 0x80 && lead < 0xC0 {
+            continue
+        }
+        let need: u64 = if lead >= 0xC2 && lead < 0xE0 {
+            2
+        } else if lead >= 0xE0 && lead < 0xF0 {
+            3
+        } else if lead >= 0xF0 && lead < 0xF5 {
+            4
+        } else {
+            1
+        }
+        return if need > back && valid_second(lead, b, n - back + 1) { back } else { 0 }
+    }
+    0
+}
+
+/// Lead bytes E0, ED, F0 and F4 allow only part of the continuation range next.
+priv fn valid_second(lead: u8, b: [u8], at: u64) -> bool {
+    if at >= b.len() {
+        return true
+    }
+    let c = b[at]
+    match lead {
+        0xE0 => c >= 0xA0
+        0xED => c < 0xA0
+        0xF0 => c >= 0x90
+        0xF4 => c < 0x90
+        _ => true
+    }
+}
+
+priv fn take_lossy(mut pending: Vec<u8>) -> str {
+    let text = std.text.from_utf8_lossy(pending)
+    pending.clear()
+    text
+}

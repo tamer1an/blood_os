@@ -1,0 +1,64 @@
+namespace common.lm_
+
+priv fn minimal_gguf() -> Vec<u8> {
+    let data: Vec<u8> = Vec.new()
+    data.push_bytes(b"GGUF")
+    data.push_bytes(rs.to_le_bytes_u32(3u32))
+    data.push_bytes(rs.to_le_bytes_u64(0u64))
+    data.push_bytes(rs.to_le_bytes_u64(0u64))
+    rs.resize(mut data, 64, 0)
+    data
+}
+
+test "summary reports an empty model" {
+    let summary = rs.unwrap_ok(summarize(minimal_gguf()))
+    assert summary.version == 3
+    assert summary.metadata == 0
+    assert summary.tensors == 0
+    assert summary.file_len == 64
+    let lines = summary_lines(common.i18n.Lang.En, summary)
+    assert lines.len() == 5
+    assert lines[0].contains("3")
+    assert lines[4].starts_with("file:")
+}
+
+test "scan covers the whole source once" {
+    let data = minimal_gguf()
+    let seen: Vec<u64> = Vec.new()
+    let ticks: u64 = 0
+    let scan = rs.unwrap_ok(scan_source(data, { =>
+        ticks += 1
+        ticks
+    }, { done, total =>
+        assert done <= total
+        seen.push(done)
+    }))
+    assert scan.bytes == data.len()
+    assert rs.last(seen) == .Some(data.len())
+    assert scan.elapsed_ms >= 1
+}
+
+test "scan without progress matches the data crc" {
+    let data = minimal_gguf()
+    let scan = rs.unwrap_ok(scan_source(data, { => 0 }, { _, _ => {} }))
+    let crc = lm.crc32.Crc32.new()
+    crc.update(data)
+    assert scan.crc32 == crc.finish()
+    assert scan.bytes == data.len()
+}
+
+test "scan lines use the requested language" {
+    let scan = Scan { bytes: 1024, elapsed_ms: 1, crc32: 0x1234_5678 }
+    let en = scan_lines(common.i18n.Lang.En, scan)
+    let uk = scan_lines(common.i18n.Lang.Uk, scan)
+    assert en.len() == 3
+    assert en[2].ends_with("12345678")
+    assert en[0] != uk[0]
+    assert en[2].contains("crc32")
+}
+
+test "summarize rejects a bad magic" {
+    let error = rs.unwrap(summarize(b"XXXX".to_vec()).err())
+    assert "${error}" == "file is not a GGUF model"
+}
+

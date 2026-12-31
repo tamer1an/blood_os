@@ -1,0 +1,408 @@
+namespace lm.tokenizer
+
+priv const TOKENS_KEY: str = "tokenizer.ggml.tokens"
+
+priv const TYPES_KEY: str = "tokenizer.ggml.token_type"
+
+priv const SCORES_KEY: str = "tokenizer.ggml.scores"
+
+priv const MERGES_KEY: str = "tokenizer.ggml.merges"
+
+priv const MODEL_KEY: str = "tokenizer.ggml.model"
+
+priv const PRE_KEY: str = "tokenizer.ggml.pre"
+
+priv const BOS_KEY: str = "tokenizer.ggml.bos_token_id"
+
+priv const EOS_KEY: str = "tokenizer.ggml.eos_token_id"
+
+priv const PADDING_KEY: str = "tokenizer.ggml.padding_token_id"
+
+pub const TOKEN_TYPE_UNKNOWN: i32 = 2
+
+pub const TOKEN_TYPE_CONTROL: i32 = 3
+
+pub const TOKEN_TYPE_USER_DEFINED: i32 = 4
+
+priv const TOKEN_TYPE_BYTE: i32 = 6
+
+priv const MODEL_GPT2: str = "gpt2"
+
+priv const MODEL_LLAMA: str = "llama"
+
+priv const PRE_DEFAULT: str = "default"
+
+priv const SUPPORTED_TOKENIZERS: [(str, str); 7] = [
+    (MODEL_GPT2, "qwen2"), (MODEL_GPT2, "deepseek-r1-qwen"),
+    (MODEL_GPT2, "llama-bpe"), (MODEL_GPT2, "dbrx"),
+    (MODEL_GPT2, "smollm"), (MODEL_GPT2, "tekken"),
+    (MODEL_LLAMA, PRE_DEFAULT),
+]
+
+pub enum TokenizerError {
+    Gguf(lm.gguf.GgufError)
+    MissingMetadata(str)
+    UnsupportedTokenizer { model: str, pre: str }
+    LengthMismatch { tokens: u64, types: u64 }
+    ScoresMismatch { tokens: u64, scores: u64 }
+    TooManyTokens(u64)
+    BadSpecialToken(str)
+    EmptySpecialToken
+    BadScore(u32)
+    MissingByteToken(u8)
+    BadMerge(str)
+    MissingMergeResult(str)
+}
+
+// From the Rust `From` impl.
+pub fn TokenizerError.from_GgufError(move error: lm.gguf.GgufError) -> TokenizerError {
+    TokenizerError.Gguf(error)
+}
+
+
+impl std.Show for TokenizerError {
+    fn show(this: TokenizerError, mut f: str) {
+        match this {
+            TokenizerError.Gguf(error) => f.push("${error}")
+            TokenizerError.MissingMetadata(key) => f.push("metadata ${key} is missing")
+            TokenizerError.UnsupportedTokenizer { model, pre } => {
+                f.push("tokenizer ${model}/${pre} is not supported\nsupported tokenizers:")
+                for (supported_model, supported_pre) in SUPPORTED_TOKENIZERS {
+                    f.push("\n  ${supported_model}/${supported_pre}")
+                }
+                ()
+            }
+            TokenizerError.LengthMismatch { tokens, types } => f.push("token table has ${tokens} entries but the type table has ${types}")
+            TokenizerError.ScoresMismatch { tokens, scores } => f.push("token table has ${tokens} entries but the score table has ${scores}")
+            TokenizerError.TooManyTokens(count) => f.push("token table has too many entries: ${count}")
+            TokenizerError.BadSpecialToken(key) => f.push("metadata ${key} is outside the vocabulary")
+            TokenizerError.EmptySpecialToken => f.push("special token text is empty")
+            TokenizerError.BadScore(id) => f.push("token ${id} has an invalid score")
+            TokenizerError.MissingByteToken(byte) => f.push("vocabulary has no symbol for byte ${byte}")
+            TokenizerError.BadMerge(line) => f.push("malformed merge ${line}")
+            TokenizerError.MissingMergeResult(piece) => {
+                f.push("merge result ${piece} is not in vocabulary")
+            }
+        }
+    }
+}
+
+priv enum Backend {
+    Bpe { pre: lm.tokenizer.pre.PreTokenizer, merges: lm.tokenizer.bpe.MergeTable, ignore_merges: bool, sorted: Option<Vec<u32>> }
+    Spm(lm.tokenizer.spm.Spm)
+}
+
+priv enum TokenizerKind {
+    Bpe(lm.tokenizer.pre.PreTokenizer)
+    Spm
+}
+
+pub struct Tokenizer {
+    pub tokens: Vec<str>
+    pub special_flags: Vec<bool>
+    pub specials: Vec<lm.tokenizer.special.SpecialToken>
+    pub eos_token_id: Option<u32>
+    pub backend: Backend
+    pub byte_ids: [Option<u32>; 256]
+    pub byte_chars: [u32; 256]
+}
+
+pub fn Tokenizer.check_gguf<S: lm.source.TensorSource>(gguf: lm.gguf.Gguf<S>) -> Result<(), TokenizerError> {
+    Tokenizer.kind(gguf).map({ move _ => () })
+}
+
+pub fn Tokenizer.kind<S: lm.source.TensorSource>(gguf: lm.gguf.Gguf<S>) -> Result<TokenizerKind, TokenizerError> {
+    let model = require_str(gguf, MODEL_KEY)?
+    let name = require_str(gguf, PRE_KEY)?
+    if model == MODEL_LLAMA && name == PRE_DEFAULT {
+        return .Ok(TokenizerKind.Spm)
+    }
+    if model == MODEL_GPT2 {
+        if lm.tokenizer.pre.PreTokenizer.from_name(name) is .Some(pre) {
+            return .Ok(TokenizerKind.Bpe(pre))
+        }
+    }
+    .Err(TokenizerError.UnsupportedTokenizer { model: model.clone(), pre: name.clone() })
+}
+
+pub fn Tokenizer.from_gguf<S: lm.source.TensorSource>(gguf: lm.gguf.Gguf<S>) -> Result<Tokenizer, TokenizerError> {
+    let kind = Tokenizer.kind(gguf)?
+    let tokens = gguf.string_array(require(gguf, TOKENS_KEY)?).map_err({ move e => TokenizerError.from_GgufError(move e) })?
+    let types = gguf.int32_array(require(gguf, TYPES_KEY)?).map_err({ move e => TokenizerError.from_GgufError(move e) })?
+    if tokens.len() != types.len() {
+        return .Err(TokenizerError.LengthMismatch { tokens: tokens.len(), types: types.len() })
+    }
+    if tokens.len() > std.u32.MAX.to_u64() {
+        return .Err(TokenizerError.TooManyTokens(tokens.len()))
+    }
+    let eos_token_id: Option<u32> = .None
+    let v1 = [BOS_KEY, EOS_KEY, PADDING_KEY]
+    for key in v1 {
+        if gguf.find_u64(key) is .Some(value) {
+            if value >= tokens.len() {
+                return .Err(TokenizerError.BadSpecialToken(key.clone()))
+            }
+            if key == EOS_KEY {
+                eos_token_id = .Some(value.to_u32())
+            }
+        }
+    }
+    let byte_chars = lm.tokenizer.bytes.byte_chars()
+    let byte_ids: [Option<u32>; 256] = [.None; 256]
+    let special_flags: Vec<bool> = Vec.filled(tokens.len(), false)
+    let backend: Backend = match kind {
+        TokenizerKind.Bpe(pre) => {
+            let merge_lines = gguf.string_array(require(gguf, MERGES_KEY)?).map_err({ move e => TokenizerError.from_GgufError(move e) })?
+            let index: std.BTreeMap<str, u32> = rs.btree_from([(tokens[i1].clone(), i1.to_u32()) for i1 in 0..tokens.len()])
+            for byte in 0..256u64 {
+                let symbol: u32 = rs.char_from_u32(byte_chars[byte]).ok_or(TokenizerError.MissingByteToken(byte.to_u8()))?
+                let TODO_MUT_text = std.text.from_scalar(symbol)
+                byte_ids[byte] = index.get_cloned(TODO_MUT_text)
+            }
+            let entries: Vec<lm.tokenizer.bpe.MergeEntry> = Vec.with_capacity(merge_lines.len())
+            for rank in 0..merge_lines.len() {
+                let line = merge_lines[rank]
+                let (left, right) = rs.str_split_once(line, std.text.from_scalar(' ')).ok_or(TokenizerError.BadMerge(line.clone()))?
+                let left_id: u32 = index.get_cloned(left).ok_or(TokenizerError.BadMerge(line.clone()))?
+                let right_id: u32 = index.get_cloned(right).ok_or(TokenizerError.BadMerge(line.clone()))?
+                let merged: str = std.text.with_capacity(left.len() + right.len())
+                merged.push(left)
+                merged.push(right)
+                let result: u32 = index.get_cloned(merged).ok_or(TokenizerError.MissingMergeResult(merged.clone()))?
+                entries.push(lm.tokenizer.bpe.MergeEntry { key: lm.tokenizer.bpe.merge_key(left_id, right_id), rank: rank.to_u32(), result })
+            }
+            let ignore_merges = pre == lm.tokenizer.pre.PreTokenizer.Tekken
+            let sorted = rs.then(ignore_merges, { => lm.tokenizer.lookup.sorted_ids(tokens) })
+            Backend.Bpe {
+                pre,
+                merges: lm.tokenizer.bpe.MergeTable.new(move entries),
+                ignore_merges,
+                sorted,
+            }
+        }
+        TokenizerKind.Spm => {
+            let scores = gguf.f32_array(require(gguf, SCORES_KEY)?).map_err({ move e => TokenizerError.from_GgufError(move e) })?
+            if tokens.len() != scores.len() {
+                return .Err(TokenizerError.ScoresMismatch { tokens: tokens.len(), scores: scores.len() })
+            }
+            for id in 0..scores.len() {
+                let score = scores[id]
+                if !score.is_finite() {
+                    return .Err(TokenizerError.BadScore(id.to_u32()))
+                }
+            }
+            let sorted = lm.tokenizer.lookup.sorted_ids(tokens)
+            let spm_bytes: [Option<u32>; 256] = [.None; 256]
+            for id in 0..tokens.len() {
+                let token = tokens[id]
+                if types[id] != TOKEN_TYPE_BYTE {
+                    continue
+                }
+                if parse_byte_token(token) is .Some(value) {
+                    if spm_bytes[value.to_u64()].is_none() {
+                        spm_bytes[value.to_u64()] = .Some(id.to_u32())
+                    }
+                }
+            }
+            for byte in 0..spm_bytes.len() {
+                let present = spm_bytes[byte]
+                if present.is_none() {
+                    return .Err(TokenizerError.MissingByteToken(byte.to_u8()))
+                }
+            }
+            byte_ids = spm_bytes
+            let byte_tokens: Vec<(u32, u8)> = rs.somes([spm_bytes[i6].map({ move id => (id, (i6).to_u8()) }) for i6 in 0..spm_bytes.len()])
+            Backend.Spm(lm.tokenizer.spm.Spm.new(move scores, move sorted, byte_table(spm_bytes), move byte_tokens))
+        }
+    }
+    let specials = lm.tokenizer.special.collect(tokens, types, (backend is Backend.Spm(_)), mut special_flags)?
+    .Ok(Tokenizer { tokens, special_flags, specials, eos_token_id, backend, byte_ids, byte_chars })
+}
+
+pub fn Tokenizer.token_count(this: Tokenizer) -> u64 {
+    this.tokens.len()
+}
+
+pub fn Tokenizer.merge_count(this: Tokenizer) -> u64 {
+    match this.backend {
+        Backend.Bpe { merges, .. } => merges.len()
+        Backend.Spm(_) => 0
+    }
+}
+
+pub fn Tokenizer.special_count(this: Tokenizer) -> u64 {
+    this.specials.len()
+}
+
+pub fn Tokenizer.token(this: Tokenizer, id: u32) -> Option<str> {
+    rs.at(this.tokens, id.to_u64())
+}
+
+pub fn Tokenizer.eos_token_id(this: Tokenizer) -> Option<u32> {
+    this.eos_token_id
+}
+
+pub fn Tokenizer.token_id(this: Tokenizer, text: str) -> Option<u32> {
+    if rs.find(this.specials, { special => special.text == text }) is .Some(special) {
+        return .Some(special.id)
+    }
+    match this.encode_to_vec(text) {
+        ids if ids.len() == 1 => .Some(ids[0])
+        _ => .None
+    }
+}
+
+pub fn Tokenizer.is_special(this: Tokenizer, id: u32) -> bool {
+    rs.at(this.special_flags, id.to_u64()).unwrap_or(false)
+}
+
+pub fn Tokenizer.encode(this: Tokenizer, text: str, mut out: Vec<u32>) {
+    let strip: bool = (this.backend is Backend.Bpe { pre, .. } && pre.strips_special_whitespace())
+    lm.tokenizer.special.encode(this.specials, strip, text, mut out, { plain, out => this.encode_plain(plain, mut out) })
+}
+
+pub fn Tokenizer.encode_to_vec(this: Tokenizer, text: str) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new()
+    this.encode(text, mut out)
+    out
+}
+
+pub fn Tokenizer.decode(this: Tokenizer, ids: [u32]) -> str {
+    let bytes: Vec<u8> = Vec.new()
+    for id in ids {
+        this.token_bytes(id, mut bytes)
+    }
+    std.text.from_utf8_lossy(bytes)
+}
+
+pub fn Tokenizer.stream(this: Tokenizer) -> lm.tokenizer.stream.StreamDecoder {
+    lm.tokenizer.stream.StreamDecoder.new(this)
+}
+
+pub fn Tokenizer.token_bytes(this: Tokenizer, id: u32, mut out: Vec<u8>) {
+    let .Some(piece) = rs.at(this.tokens, id.to_u64()) else {
+        return
+    }
+    if this.is_special(id) {
+        out.push_bytes(piece)
+        return
+    }
+    match this.backend {
+        Backend.Bpe { .. } => {
+            let v1 = rs.str_chars(piece)
+            for symbol in v1 {
+                if this.byte_of(symbol) is .Some(byte) {
+                    out.push(byte)
+                }
+            }
+        }
+        Backend.Spm(spm) => {
+            if spm.byte_for_id(id) is .Some(byte) {
+                out.push(byte)
+                return
+            }
+            let v2 = rs.str_chars(piece)
+            for symbol in v2 {
+                if symbol == 0x2581 {
+                    out.push(' ')
+                } else {
+                    out.push_bytes(std.text.from_scalar(symbol))
+                }
+            }
+        }
+    }
+}
+
+pub fn Tokenizer.byte_of(this: Tokenizer, symbol: u32) -> Option<u8> {
+    let code = symbol
+    rs.position(this.byte_chars, { p1 =>
+        let candidate = p1
+        candidate == code
+    }).map({ move index => index.to_u8() })
+}
+
+pub fn Tokenizer.encode_plain(this: Tokenizer, text: str, mut out: Vec<u32>) {
+    match this.backend {
+        Backend.Bpe { pre, merges, ignore_merges, sorted } => {
+            let text: str = if pre.normalizes_nfc() {
+                lm.tokenizer.nfc.normalize(text)
+            } else {
+                text.clone()
+            }
+            if text.is_empty() {
+                return
+            }
+            let chars: Vec<u32> = rs.str_chars(text)
+            let symbols: Vec<u32> = Vec.new()
+            let encoded: str = rs.empty_str()
+            let v2 = lm.tokenizer.pre.split(chars, pre)
+            for (start, end) in v2 {
+                symbols.clear()
+                encoded.clear()
+                let v3 = chars[start..end]
+                for symbol in v3 {
+                    let v4: [u8] = std.text.from_scalar(symbol)
+                    for byte in v4 {
+                        if this.byte_ids[byte.to_u64()] is .Some(id) {
+                            symbols.push(id)
+                            if ignore_merges {
+                                if rs.char_from_u32(this.byte_chars[byte.to_u64()]) is .Some(ch) {
+                                    encoded.push_scalar(ch)
+                                }
+                            }
+                        }
+                    }
+                }
+                if ignore_merges {
+                    if sorted is .Some(sorted) {
+                        if lm.tokenizer.lookup.find(this.tokens, sorted, encoded) is .Some(id) {
+                            out.push(id)
+                            continue
+                        }
+                    }
+                }
+                lm.tokenizer.bpe.merge(symbols, merges, mut out)
+            }
+        }
+        Backend.Spm(spm) => {
+            spm.encode(this.tokens, text, mut out)
+        }
+    }
+}
+
+
+priv fn parse_byte_token(token: str) -> Option<u8> {
+    let bytes: [u8] = token
+    if bytes.len() != 6 || bytes[..3] != b"<0x" || bytes[5] != '>' {
+        return .None
+    }
+    let high = hex_nibble(bytes[3])?
+    let low = hex_nibble(bytes[4])?
+    .Some(high << 4 | low)
+}
+
+priv fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        v if v >= '0' && v <= '9' => .Some(byte - '0')
+        v if v >= 'a' && v <= 'f' => .Some(byte - 'a' + 10)
+        v if v >= 'A' && v <= 'F' => .Some(byte - 'A' + 10)
+        _ => .None
+    }
+}
+
+priv fn require<S: lm.source.TensorSource>(gguf: lm.gguf.Gguf<S>, key: str) -> Result<view lm.gguf.value.MetaValue, TokenizerError> {
+    gguf.find(key).ok_or(TokenizerError.MissingMetadata(key.clone()))
+}
+
+priv fn require_str<S: lm.source.TensorSource>(gguf: lm.gguf.Gguf<S>, key: str) -> Result<str, TokenizerError> {
+    gguf.find_str(key).ok_or(TokenizerError.MissingMetadata(key.clone()))
+}
+
+
+priv fn byte_table(ids: [Option<u32>]) -> [u32; 256] {
+    let out: [u32; 256] = [0u32; 256]
+    for i in 0..256 {
+        out[i] = ids[i].unwrap_or(0)
+    }
+    out
+}

@@ -159,16 +159,16 @@ pub fn or<T>(move a: Option<T>, move b: Option<T>) -> Option<T> {
     }
 }
 
-pub fn some_and<T>(v: Option<T>, f: (T) -> bool) -> bool {
-    match v {
-        .Some(x) => f(x)
+pub fn some_and<T>(move v: Option<T>, f: |move T| -> bool) -> bool {
+    match move v {
+        .Some(x) => f(move x)
         .None => false
     }
 }
 
-pub fn none_or<T>(v: Option<T>, f: (T) -> bool) -> bool {
-    match v {
-        .Some(x) => f(x)
+pub fn none_or<T>(move v: Option<T>, f: |move T| -> bool) -> bool {
+    match move v {
+        .Some(x) => f(move x)
         .None => true
     }
 }
@@ -209,4 +209,166 @@ pub fn max(v: [u64]) -> Option<u64> {
 pub fn panic<T>(why: str) -> T {
     assert why == ""
     panic(why)
+}
+
+/// Reserves room for `n` more elements; `.Err` when the heap cannot hold them.
+pub fn try_reserve<T>(mut v: Vec<T>, n: u64) -> Result<(), ()> {
+    let .Ok(count) = try v.len().checked_add(n) else { return .Err(()) }
+    let .Ok(bytes) = try count.checked_mul(std.mem.size_of<T>()) else { return .Err(()) }
+    if bytes > MAX_VEC_BYTES {
+        return .Err(())
+    }
+    v.reserve(n)
+    .Ok(())
+}
+
+/// Grows to exactly `len + n`, so callers can account for the memory they hold.
+pub fn try_reserve_exact<T>(mut v: Vec<T>, n: u64) -> Result<(), ()> {
+    let .Ok(count) = try v.len().checked_add(n) else { return .Err(()) }
+    let .Ok(bytes) = try count.checked_mul(std.mem.size_of<T>()) else { return .Err(()) }
+    if bytes > MAX_VEC_BYTES {
+        return .Err(())
+    }
+    if count > v.cap() {
+        let bigger: Vec<T> = Vec.with_capacity(count)
+        bigger.append_move(move v)
+        v = bigger
+    }
+    .Ok(())
+}
+
+/// Upper bound for a single list; larger requests are refused before the allocator sees them.
+pub const MAX_VEC_BYTES: u64 = 1u64 << 40
+
+pub fn fold<T, U>(v: [T], move init: U, f: (U, T) -> U) -> U {
+    let a: U = init
+    for x in v {
+        let b = f(a, x)
+        a = b
+    }
+    a
+}
+
+pub fn drain<T>(mut v: Vec<T>, from: u64, to: u64) -> Vec<T> {
+    let out: Vec<T> = Vec.new()
+    for _ in from..to {
+        out.push(remove(mut v, from))
+    }
+    out
+}
+
+pub fn then_some<T>(c: bool, move x: T) -> Option<T> {
+    if c {
+        .Some(x)
+    } else {
+        .None
+    }
+}
+
+pub fn then<T>(c: bool, f: () -> T) -> Option<T> {
+    if c {
+        .Some(f())
+    } else {
+        .None
+    }
+}
+
+pub fn or_else<T>(move a: Option<T>, f: () -> Option<T>) -> Option<T> {
+    match move a {
+        .Some(x) => .Some(x)
+        .None => f()
+    }
+}
+
+/// Index of the key, or the insertion point.
+pub fn binary_search_by_key<T, K: std.Ord>(v: [T], key: K, f: (T) -> K) -> Result<u64, u64> {
+    let lo: u64 = 0
+    let hi = v.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        match f(v[mid]).cmp(key) {
+            .Less => { lo = mid + 1 }
+            .Greater => { hi = mid }
+            .Equal => { return .Ok(mid) }
+        }
+    }
+    .Err(lo)
+}
+
+pub fn binary_search_by<T>(v: [T], f: (T) -> std.Ordering) -> Result<u64, u64> {
+    let lo: u64 = 0
+    let hi = v.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        match f(v[mid]) {
+            .Less => { lo = mid + 1 }
+            .Greater => { hi = mid }
+            .Equal => { return .Ok(mid) }
+        }
+    }
+    .Err(lo)
+}
+
+pub fn then_with(a: std.Ordering, f: () -> std.Ordering) -> std.Ordering {
+    match a {
+        .Equal => f()
+        other => other
+    }
+}
+
+pub fn starts_with(v: [u8], p: [u8]) -> bool {
+    v.len() >= p.len() && v[..p.len()].eq(p)
+}
+
+pub fn ends_with(v: [u8], p: [u8]) -> bool {
+    v.len() >= p.len() && v[v.len() - p.len()..].eq(p)
+}
+
+pub fn join(v: [str], sep: str) -> str {
+    let out: str = ""
+    for i in 0..v.len() {
+        if i > 0 {
+            out.push(sep)
+        }
+        out.push(v[i])
+    }
+    out
+}
+
+pub fn split_at<T>(v: [T], at: u64) -> ([T], [T]) {
+    (v[..at], v[at..])
+}
+
+pub fn has<T: std.Eq>(v: [T], x: T) -> bool {
+    for y in v {
+        if y == x {
+            return true
+        }
+    }
+    false
+}
+
+pub fn fill<T: std.Copy>(mut v: [T], x: T) {
+    for i in 0..v.len() {
+        v[i] = x
+    }
+}
+
+/// As `find`, but lends the item instead of cloning it.
+pub fn find_view<T>(v: [T], f: (T) -> bool) -> Option<view T> from { v } {
+    for i in 0..v.len() {
+        if f(v[i]) {
+            return .Some(v[i])
+        }
+    }
+    .None
+}
+
+/// Later pairs win, as when collecting into a map.
+pub fn btree_from<K: std.Ord + std.Clone, V: std.Clone>(v: [(K, V)]) -> std.BTreeMap<K, V> {
+    let m: std.BTreeMap<K, V> = std.BTreeMap.new()
+    for p in v {
+        m.insert(p.0.clone(), p.1.clone())
+    }
+    m
 }

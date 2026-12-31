@@ -1,0 +1,53 @@
+namespace lm.crc32
+
+priv const POLYNOMIAL: u32 = 0xEDB8_8320
+
+priv fn build_table() -> [u32; 256] {
+    let table: [u32; 256] = [0u32; 256]
+    let index: u64 = 0u64
+    while index < 256 {
+        let crc = index.to_u32()
+        let bit: i32 = 0
+        while bit < 8 {
+            crc = if crc & 1 != 0 {
+                crc >> 1 ^ POLYNOMIAL
+            } else {
+                crc >> 1
+            }
+            bit += 1
+        }
+        table[index] = crc
+        index += 1
+    }
+    table
+}
+
+priv const TABLE: [u32; 256] = build_table()
+
+pub struct Crc32 {
+    pub value: u32
+}
+
+pub fn Crc32.new() -> Crc32 {
+    Crc32 { value: ~0 }
+}
+
+pub fn Crc32.update(mut this: Crc32, data: [u8]) {
+    let crc = this.value
+    for byte in data {
+        crc = TABLE[((crc ^ byte.to_u32()) & 0xFF).to_u64()] ^ crc >> 8
+    }
+    this.value = crc
+}
+
+pub fn Crc32.finish(this: Crc32) -> u32 {
+    ~this.value
+}
+
+
+impl std.Default for Crc32 {
+    fn default() -> Crc32 {
+        Crc32.new()
+    }
+}
+

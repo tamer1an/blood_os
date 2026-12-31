@@ -1,0 +1,107 @@
+namespace common.lm_
+
+priv const SCAN_CHUNK: u64 = 256u64 * 1024
+
+pub struct Summary {
+    pub version: u32
+    pub alignment: u64
+    pub metadata: u64
+    pub tensors: u64
+    pub types: Vec<(lm.gguf.types.TensorType, u64)>
+    pub file_len: u64
+    pub data_offset: u64
+    pub data_len: u64
+}
+
+pub struct Scan {
+    pub bytes: u64
+    pub elapsed_ms: u64
+    pub crc32: u32
+}
+
+pub fn summarize<S: lm.source.TensorSource>(move source: S) -> Result<Summary, lm.gguf.GgufError> {
+    let file_len = source.len()
+    let gguf = lm.gguf.Gguf.open(move source)?
+    let types: Vec<(lm.gguf.types.TensorType, u64)> = Vec.new()
+    for tensor in gguf.tensors {
+        let known = false
+        for i in 0..types.len() {
+            if types[i].0 == tensor.kind {
+                types[i].1 += 1
+                known = true
+            }
+        }
+        if !known {
+            types.push((tensor.kind, 1))
+        }
+    }
+    types.sort_by_key({ p3 =>
+        let (kind, _) = p3
+        kind.name()
+    })
+    .Ok(Summary {
+        version: gguf.version(),
+        alignment: gguf.alignment(),
+        metadata: gguf.metadata().len(),
+        tensors: gguf.tensors().len(),
+        types,
+        file_len,
+        data_offset: gguf.data_offset(),
+        data_len: gguf.data_len(),
+    })
+}
+
+pub fn scan_source<S: lm.source.TensorSource>(source: S, clock: () -> u64, progress: (u64, u64) -> ()) -> Result<Scan, lm.source.SourceError> {
+    let buffer: Vec<u8> = Vec.filled(SCAN_CHUNK, 0u8)
+    let crc = lm.crc32.Crc32.new()
+    let total = source.len()
+    let started = clock()
+    let offset: u64 = 0u64
+    progress(offset, total)
+    while offset < total {
+        let take = std.num.min((total - offset), SCAN_CHUNK)
+        source.read_at(offset, mut buffer[..take])?
+        crc.update(buffer[..take])
+        offset += take
+        progress(offset, total)
+    }
+    .Ok(Scan { bytes: offset, elapsed_ms: clock().saturating_sub(started), crc32: crc.finish() })
+}
+
+pub fn summary_lines(lang: common.i18n.Lang, summary: Summary) -> Vec<str> {
+    let lines: Vec<str> = Vec.with_capacity(5)
+    lines.push("${common.i18n.text(common.i18n.Msg.GgufVersion, lang)}: ${summary.version}, ${common.i18n.text(common.i18n.Msg.GgufAlignment, lang)}: ${summary.alignment}")
+    lines.push("${common.i18n.text(common.i18n.Msg.GgufMetadata, lang)}: ${summary.metadata}, ${common.i18n.text(common.i18n.Msg.GgufTensors, lang)}: ${summary.tensors}")
+    lines.push("${common.i18n.text(common.i18n.Msg.GgufData, lang)}: ${summary.data_offset} B, ${size_text(summary.data_len)}")
+    lines.push("${common.i18n.text(common.i18n.Msg.GgufTypes, lang)}: ${type_text(summary)}")
+    lines.push("${common.i18n.text(common.i18n.Msg.GgufFile, lang)}: ${size_text(summary.file_len)}, ${common.i18n.text(common.i18n.Msg.GgufExtentsOk, lang)}")
+    lines
+}
+
+pub fn scan_lines(lang: common.i18n.Lang, scan: Scan) -> Vec<str> {
+    let tenths = scan.bytes.saturating_mul(10_000) / std.num.max(scan.elapsed_ms, 1) / (1024u64 * 1024)
+    [
+        "${common.i18n.text(common.i18n.Msg.GgufScanBytes, lang)}: ${size_text(scan.bytes)}",
+        "${common.i18n.text(common.i18n.Msg.GgufScanSpeed, lang)}: ${tenths / 10}.${tenths % 10} MB/s",
+        "${common.i18n.text(common.i18n.Msg.GgufCrc, lang)}: ${rs.hex((scan.crc32).to_u64(), 8)}",
+    ]
+}
+
+priv fn type_text(summary: Summary) -> str {
+    let text: str = rs.empty_str()
+    for index in 0..summary.types.len() {
+        let (kind, count) = summary.types[index]
+        if index > 0 {
+            text.push(", ")
+        }
+        text.push(kind.name())
+        text.push_scalar(' ')
+        text.push("${count}")
+    }
+    text
+}
+
+priv fn size_text(bytes: u64) -> str {
+    common.format.format_size_into(bytes)
+}
+

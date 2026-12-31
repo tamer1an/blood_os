@@ -1,0 +1,69 @@
+namespace lm.tokenizer.bpe
+
+@derive(Copy)
+pub struct MergeEntry {
+    pub key: u64
+    pub rank: u32
+    pub result: u32
+}
+
+pub fn merge_key(left: u32, right: u32) -> u64 {
+    left.to_u64() << 32 | right.to_u64()
+}
+
+pub struct MergeTable {
+    pub entries: Vec<MergeEntry>
+}
+
+pub fn MergeTable.new(move entries0: Vec<MergeEntry>) -> MergeTable {
+    let entries: Vec<MergeEntry> = entries0
+    entries.sort_by_key({ entry => entry.key })
+    MergeTable { entries }
+}
+
+pub fn MergeTable.len(this: MergeTable) -> u64 {
+    this.entries.len()
+}
+
+pub fn MergeTable.rank(this: MergeTable, left: u32, right: u32) -> Option<(u32, u32)> {
+    let key = merge_key(left, right)
+    rs.binary_search_by_key(this.entries, key, { entry => entry.key }).ok().map({ move index => (this.entries[index].rank, this.entries[index].result) })
+}
+
+
+pub fn merge(symbols: [u32], table: MergeTable, mut out: Vec<u32>) {
+    let current = symbols.to_vec()
+    loop {
+        let best: Option<(u32, u64, u32)> = .None
+        for index in 0..current.len().saturating_sub(1) {
+            if table.rank(current[index], current[index + 1]) is .Some((rank, result)) {
+                let better: bool = match best {
+                    .Some((best_rank, _, _)) => rank < best_rank
+                    .None => true
+                }
+                if better {
+                    best = .Some((rank, index, result))
+                }
+            }
+        }
+        let .Some((_, position, result)) = best else {
+            break
+        }
+        let left = current[position]
+        let right = current[position + 1]
+        let next: Vec<u32> = Vec.with_capacity(current.len())
+        let index: u64 = 0u64
+        while index < current.len() {
+            if index + 1 < current.len() && current[index] == left && current[index + 1] == right {
+                next.push(result)
+                index += 2
+            } else {
+                next.push(current[index])
+                index += 1
+            }
+        }
+        current = next
+    }
+    rs.extend(mut out, current)
+}
+

@@ -1,0 +1,251 @@
+namespace lm.quant.dot
+
+priv const SUPPORTED: [lm.gguf.types.TensorType; 9] = [
+    lm.gguf.types.TensorType.F32, lm.gguf.types.TensorType.F16,
+    lm.gguf.types.TensorType.Bf16, lm.gguf.types.TensorType.Q4_0,
+    lm.gguf.types.TensorType.Q5_0, lm.gguf.types.TensorType.Q8_0,
+    lm.gguf.types.TensorType.Q4K, lm.gguf.types.TensorType.Q5K,
+    lm.gguf.types.TensorType.Q6K,
+]
+
+priv const VECTORIZED: [lm.gguf.types.TensorType; 6] = [
+    lm.gguf.types.TensorType.Q4_0, lm.gguf.types.TensorType.Q5_0,
+    lm.gguf.types.TensorType.Q8_0, lm.gguf.types.TensorType.Q4K,
+    lm.gguf.types.TensorType.Q5K, lm.gguf.types.TensorType.Q6K,
+]
+
+priv const ROWS: u64 = 4
+
+priv fn next_byte(mut state: u32) -> u8 {
+    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223)
+    (state >> 16).to_u8()
+}
+
+priv fn set_scale(mut src: [u8], block: u64, offset: u64, bits: u16) {
+    for i1 in 0..rs.div_ceil_u64(src.len(), block) {
+        let start = (i1 * block)
+        rs.copy(mut src[start + offset..start + offset + 2], rs.to_le_bytes_u16(bits))
+    }
+}
+
+priv fn weights(kind: lm.gguf.types.TensorType, blocks: u64) -> Vec<u8> {
+    let layout = kind.layout()
+    let block = layout.bytes
+    let src: Vec<u8> = Vec.filled(block * blocks, 0u8)
+    let state: u32 = 0x1234_5678u32
+    for byte in mut src {
+        byte = next_byte(mut state)
+    }
+    match kind {
+        lm.gguf.types.TensorType.F32 => {
+            for index in 0..src.len() / 4 {
+                let value = (index % 9).to_f32() * 0.5 - 2.0
+                rs.copy(mut src[index * 4..(index + 1) * 4], rs.to_le_bytes_f32(value))
+            }
+        }
+        lm.gguf.types.TensorType.F16 => {
+            for i2 in 0..src.len() / 2 {
+                let bits = 0x3C00 | std.bytes.load_u16_le(src[i2 * 2..(i2 + 1) * 2], 0) & 0x03FF
+                rs.copy(mut src[i2 * 2..(i2 + 1) * 2], rs.to_le_bytes_u16(bits))
+            }
+        }
+        lm.gguf.types.TensorType.Bf16 => {
+            for i3 in 0..src.len() / 2 {
+                let bits = 0x3F80 | std.bytes.load_u16_le(src[i3 * 2..(i3 + 1) * 2], 0) & 0x007F
+                rs.copy(mut src[i3 * 2..(i3 + 1) * 2], rs.to_le_bytes_u16(bits))
+            }
+        }
+        lm.gguf.types.TensorType.Q4_0 | lm.gguf.types.TensorType.Q5_0 | lm.gguf.types.TensorType.Q8_0 => {
+            set_scale(mut src, block, 0, 0x3C00)
+        }
+        lm.gguf.types.TensorType.Q4K => {
+            set_scale(mut src, block, 0, 0x3C00)
+            set_scale(mut src, block, 2, 0x3800)
+        }
+        lm.gguf.types.TensorType.Q5K => {
+            set_scale(mut src, block, 0, 0x3C00)
+            set_scale(mut src, block, 2, 0x3800)
+        }
+        lm.gguf.types.TensorType.Q6K => set_scale(mut src, block, 208, 0x3C00)
+        other => rs.panic<()>("no generator for ${other.name()}")
+    }
+    src
+}
+
+priv fn input(len: u64) -> Vec<f32> {
+    [(((x1) % 13).to_f32() - 6.0) * 0.25 for x1 in 0..len]
+}
+
+priv fn element_count(kind: lm.gguf.types.TensorType, bytes: u64) -> u64 {
+    let layout = kind.layout()
+    bytes / layout.bytes * layout.elements
+}
+
+priv fn magnitude(kind: lm.gguf.types.TensorType, src: [u8], values: [f32]) -> f32 {
+    let decoded: Vec<f32> = Vec.filled(values.len(), 0.0f32)
+    rs.unwrap_ok(lm.quant.dequantize(kind, src, mut decoded))
+    rs.sum_f32([(decoded[i1] * values[i1]).abs() for i1 in 0..std.num.min(decoded.len(), values.len())])
+}
+
+priv fn layered(kind: lm.gguf.types.TensorType) -> (Vec<u8>, u64) {
+    let layout = kind.layout()
+    let row_bytes = layout.bytes * 2
+    let src = weights(kind, 2 * ROWS)
+    (src, row_bytes)
+}
+
+priv fn assert_close(found: f32, expected: f32, scale: f32, label: str) {
+    let diff = (found - expected).abs()
+    assert diff <= 1e-4 * (1.0 + scale)
+}
+
+priv fn row_length(kind: lm.gguf.types.TensorType, row_bytes: u64) -> u64 {
+    row_bytes / kind.layout().bytes * kind.layout().elements
+}
+
+test "scalar matches dequantize then sum" {
+    for kind in SUPPORTED {
+        let src = weights(kind, 5)
+        let len = element_count(kind, src.len())
+        let values_in = input(len)
+        let values: Vec<f32> = Vec.filled(len, 0.0f32)
+        rs.unwrap_ok(lm.quant.dequantize(kind, src, mut values))
+        let expected = rs.fold([(values[i1], values_in[i1]) for i1 in 0..std.num.min(values.len(), values_in.len())], 0.0f32, { acc, p1 =>
+            let (weight, value) = p1
+            acc + weight * value
+        })
+        let found = rs.unwrap_ok(lm.quant.dot_scalar.dot(kind, src, values_in))
+        assert found.to_bits() == expected.to_bits()
+        assert found.is_finite()
+    }
+}
+
+test "dispatcher matches scalar" {
+    for kind in SUPPORTED {
+        let src = weights(kind, 5)
+        let len = element_count(kind, src.len())
+        let values_in = input(len)
+        let expected = rs.unwrap_ok(lm.quant.dot_scalar.dot(kind, src, values_in))
+        let found = rs.unwrap_ok(dot(kind, src, values_in))
+        assert_close(found, expected, magnitude(kind, src, values_in), kind.name())
+    }
+}
+
+test "simd matches scalar" {
+    if !lm.quant.dot_simd.detect.supported() {
+        return
+    }
+    for kind in VECTORIZED {
+        let src = weights(kind, 5)
+        let len = element_count(kind, src.len())
+        let values_in = input(len)
+        let expected = rs.unwrap_ok(lm.quant.dot_scalar.dot(kind, src, values_in))
+        let found = rs.unwrap(lm.quant.dot_simd.dot(kind, src, values_in))
+        assert_close(found, expected, magnitude(kind, src, values_in), kind.name())
+    }
+}
+
+test "rows match single row dots" {
+    for kind in SUPPORTED {
+        let (src, row_bytes) = layered(kind)
+        let row_elements = element_count(kind, row_bytes)
+        let values_in = input(row_elements)
+        let got: Vec<f32> = Vec.filled(ROWS, 0.0f32)
+        rs.unwrap_ok(dot_rows(kind, src, row_bytes, values_in, mut got))
+        for index in 0..got.len() {
+            let found = got[index]
+            let row: [u8] = src[index * row_bytes..(index + 1) * row_bytes]
+            let expected = rs.unwrap_ok(dot(kind, row, values_in))
+            assert_close(found, expected, magnitude(kind, row, values_in), kind.name())
+        }
+    }
+}
+
+test "zero weights give zero" {
+    for kind in SUPPORTED {
+        let src: Vec<u8> = Vec.filled(kind.layout().bytes * 3, 0u8)
+        let len = element_count(kind, src.len())
+        let found = rs.unwrap_ok(dot(kind, src, input(len)))
+        assert found == 0.0
+    }
+}
+
+test "rejects partial blocks" {
+    assert dot(lm.gguf.types.TensorType.Q4_0, [0u8; 17], [0.0f32; 32]) == .Err(lm.quant.QuantError.NotWholeBlocks { bytes: 17, block: 18 })
+}
+
+test "rejects wrong input length" {
+    assert dot(lm.gguf.types.TensorType.Q8_0, [0u8; 34], [0.0f32; 31]) == .Err(lm.quant.QuantError.InputMismatch { expected: 32, found: 31 })
+}
+
+test "rejects unsupported types" {
+    assert dot(lm.gguf.types.TensorType.Q3K, [0u8; 110], [0.0f32; 256]) == .Err(lm.quant.QuantError.Unsupported(lm.gguf.types.TensorType.Q3K))
+}
+
+test "rows reject broken row shape" {
+    let tmp2 = [0.0f32; 2]
+    assert dot_rows(lm.gguf.types.TensorType.Q4_0, [0u8; 36], 17, [0.0f32; 32], mut tmp2) == .Err(lm.quant.QuantError.RowShape { row_bytes: 17, block: 18 })
+    let tmp3 = [0.0f32; 2]
+    assert dot_rows(lm.gguf.types.TensorType.Q4_0, [0u8; 36], 0, [0.0f32; 32], mut tmp3) == .Err(lm.quant.QuantError.RowShape { row_bytes: 0, block: 18 })
+}
+
+test "rows reject partial rows" {
+    let tmp4 = [0.0f32; 4]
+    assert dot_rows(lm.gguf.types.TensorType.Q4_0, [0u8; 56], 18, [0.0f32; 32], mut tmp4) == .Err(lm.quant.QuantError.NotWholeBlocks { bytes: 56, block: 18 })
+}
+
+test "rows reject wrong output length" {
+    let tmp5 = [0.0f32; 3]
+    assert dot_rows(lm.gguf.types.TensorType.Q4_0, [0u8; 36], 18, [0.0f32; 32], mut tmp5) == .Err(lm.quant.QuantError.OutputMismatch { expected: 2, found: 3 })
+}
+
+test "rows reject wrong input length" {
+    let tmp6 = [0.0f32; 2]
+    assert dot_rows(lm.gguf.types.TensorType.Q4_0, [0u8; 36], 18, [0.0f32; 31], mut tmp6) == .Err(lm.quant.QuantError.InputMismatch { expected: 32, found: 31 })
+}
+
+test "batch matches one token at a time" {
+    for kind in SUPPORTED {
+        let (src, row_bytes) = layered(kind)
+        let rows = src.len() / row_bytes
+        let row_len = row_length(kind, row_bytes)
+        let v1 = [1u64, 2, 3, 4, 5]
+        for tokens in v1 {
+            let inputs: Vec<f32> = [(((x1) % 11).to_f32() - 5.0) * 0.125 for x1 in 0..tokens * row_len]
+            let out: Vec<f32> = Vec.filled(rows * tokens, 0.0f32)
+            rs.unwrap_ok(dot_rows_batch(kind, src, row_bytes, inputs, tokens, mut out))
+            for row in 0..rows {
+                let weights: [u8] = src[row * row_bytes..(row + 1) * row_bytes]
+                for token in 0..tokens {
+                    let input: [f32] = inputs[token * row_len..(token + 1) * row_len]
+                    let expected = rs.unwrap_ok(dot(kind, weights, input))
+                    assert out[row * tokens + token].to_bits() == expected.to_bits()
+                }
+            }
+        }
+    }
+}
+
+test "batch of no tokens does nothing" {
+    let (src, row_bytes) = layered(lm.gguf.types.TensorType.Q4_0)
+    let out: Vec<f32> = Vec.new()
+    rs.unwrap_ok(dot_rows_batch(lm.gguf.types.TensorType.Q4_0, src, row_bytes, [], 0, mut out))
+    assert out.is_empty()
+}
+
+test "batch rejects wrong input length" {
+    let (src, row_bytes) = layered(lm.gguf.types.TensorType.Q4_0)
+    let row_len = row_length(lm.gguf.types.TensorType.Q4_0, row_bytes)
+    let inputs: Vec<f32> = Vec.filled(2 * row_len - 1, 0.0f32)
+    let out: Vec<f32> = Vec.filled(2 * ROWS, 0.0f32)
+    assert dot_rows_batch(lm.gguf.types.TensorType.Q4_0, src, row_bytes, inputs, 2, mut out) == .Err(lm.quant.QuantError.InputMismatch { expected: 2 * row_len, found: 2 * row_len - 1 })
+}
+
+test "batch rejects wrong output length" {
+    let (src, row_bytes) = layered(lm.gguf.types.TensorType.Q4_0)
+    let row_len = row_length(lm.gguf.types.TensorType.Q4_0, row_bytes)
+    let inputs: Vec<f32> = Vec.filled(2 * row_len, 0.0f32)
+    let out: Vec<f32> = Vec.filled(2 * ROWS - 1, 0.0f32)
+    assert dot_rows_batch(lm.gguf.types.TensorType.Q4_0, src, row_bytes, inputs, 2, mut out) == .Err(lm.quant.QuantError.OutputMismatch { expected: 2 * ROWS, found: 2 * ROWS - 1 })
+}
+

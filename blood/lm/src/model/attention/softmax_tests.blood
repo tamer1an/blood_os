@@ -1,0 +1,12 @@
+namespace lm.model.attention.softmax
+
+test "extreme values stay finite and sum to one" {
+    let values: [f32; 4] = [1000.0f32, -1000.0, 999.0, 0.0]
+    softmax(mut values)
+    assert rs.all(values, { value => value.is_finite() })
+    let sum: f32 = rs.sum_f32(values)
+    assert (sum - 1.0).abs() < 1e-5
+    assert values[0] > 0.5
+    assert values[1] < 1e-6
+}
+

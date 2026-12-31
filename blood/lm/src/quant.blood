@@ -1,0 +1,69 @@
+namespace lm.quant
+
+@derive(Copy, Eq)
+pub enum QuantError {
+    Unsupported(lm.gguf.types.TensorType)
+    NotWholeBlocks { bytes: u64, block: u64 }
+    RowShape { row_bytes: u64, block: u64 }
+    OutputMismatch { expected: u64, found: u64 }
+    InputMismatch { expected: u64, found: u64 }
+    PreparedMismatch { expected: u64, found: u64 }
+    OutOfMemory
+}
+
+impl std.Show for QuantError {
+    fn show(this: QuantError, mut f: str) {
+        match this {
+            QuantError.Unsupported(kind) => {
+                f.push("tensor type ${kind.name()} is not supported yet")
+            }
+            QuantError.NotWholeBlocks { bytes, block } => f.push("source of ${bytes} bytes is not a whole number of ${block}-byte blocks")
+            QuantError.RowShape { row_bytes, block } => f.push("row of ${row_bytes} bytes is not a whole number of ${block}-byte blocks")
+            QuantError.OutputMismatch { expected, found } => {
+                f.push("output holds ${found} values, expected ${expected}")
+            }
+            QuantError.InputMismatch { expected, found } => {
+                f.push("input holds ${found} values, expected ${expected}")
+            }
+            QuantError.PreparedMismatch { expected, found } => {
+                f.push("prepared input mismatch: expected ${expected}, found ${found}")
+            }
+            QuantError.OutOfMemory => f.push("not enough memory for prepared input")
+        }
+    }
+}
+
+pub fn dequantize(kind: lm.gguf.types.TensorType, src: [u8], mut out: [f32]) -> Result<(), QuantError> {
+    let layout = kind.layout()
+    let block = layout.bytes
+    let elements = layout.elements
+    if !(src.len() % block == 0) {
+        return .Err(QuantError.NotWholeBlocks { bytes: src.len(), block })
+    }
+    let blocks = src.len() / block
+    let expected = blocks * elements
+    if out.len() != expected {
+        return .Err(QuantError.OutputMismatch { expected, found: out.len() })
+    }
+    match kind {
+        lm.gguf.types.TensorType.F32 => f32_rows(src, mut out)
+        lm.gguf.types.TensorType.F16 => lm.quant.half.f16_rows(src, mut out)
+        lm.gguf.types.TensorType.Bf16 => lm.quant.half.bf16_rows(src, mut out)
+        lm.gguf.types.TensorType.Q4_0 => lm.quant.legacy.q4_0(src, mut out)
+        lm.gguf.types.TensorType.Q5_0 => lm.quant.legacy.q5_0(src, mut out)
+        lm.gguf.types.TensorType.Q8_0 => lm.quant.legacy.q8_0(src, mut out)
+        lm.gguf.types.TensorType.Q4K => lm.quant.kquant.q4_k(src, mut out)
+        lm.gguf.types.TensorType.Q5K => lm.quant.kquant.q5_k(src, mut out)
+        lm.gguf.types.TensorType.Q6K => lm.quant.kquant.q6_k(src, mut out)
+        other => return .Err(QuantError.Unsupported(other))
+    }
+    .Ok(())
+}
+
+priv fn f32_rows(src: [u8], mut out: [f32]) {
+    for i1 in 0..std.num.min(src.len() / 4, out.len()) {
+        let bytes = src[i1 * 4..(i1 + 1) * 4]
+        out[i1] = rs.f32_le([bytes[0], bytes[1], bytes[2], bytes[3]])
+    }
+}
+

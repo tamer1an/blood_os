@@ -1,0 +1,116 @@
+namespace lm.tokenizer.pre
+
+priv fn pieces(text: str, kind: PreTokenizer) -> Vec<str> {
+    let chars: Vec<u32> = rs.str_chars(text)
+    let v2 = split(chars, kind)
+    [{
+            let v3 = chars[(x1.0)..(x1.1)]
+            rs.collect_str(v3)
+        } for x1 in v2]
+}
+
+priv fn expect(text: str, expected: [str]) {
+    assert pieces(text, PreTokenizer.Qwen2) == expected
+}
+
+priv fn tekken_pieces(text: str) -> Vec<str> {
+    let chars: Vec<u32> = rs.str_chars(text)
+    let v2 = split(chars, PreTokenizer.Tekken)
+    [{
+            let v3 = chars[(x1.0)..(x1.1)]
+            rs.collect_str(v3)
+        } for x1 in v2]
+}
+
+test "splits words and punctuation" {
+    expect("Hello, world!", ["Hello", ",", " world", "!"])
+    expect("self.foo_bar() -> u32", ["self", ".foo", "_bar", "()", " ->", " u", "3", "2"])
+}
+
+test "splits digits one by one" {
+    expect("1234567890", ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"])
+    expect("3.14", ["3", ".", "1", "4"])
+}
+
+test "dbrx uses the llama bpe split without nfc" {
+    let kind = rs.unwrap(PreTokenizer.from_name("dbrx"))
+    assert kind == PreTokenizer.Dbrx
+    assert !kind.normalizes_nfc()
+    assert kind.strips_special_whitespace()
+    assert PreTokenizer.Qwen2.normalizes_nfc()
+    assert !PreTokenizer.Qwen2.strips_special_whitespace()
+    assert pieces("1234567", kind) == ["123", "456", "7"]
+}
+
+test "llama bpe groups up to three digits" {
+    assert pieces("1234567", PreTokenizer.Llama3) == ["123", "456", "7"]
+    assert pieces("3.14159", PreTokenizer.Llama3) == ["3", ".", "141", "59"]
+}
+
+test "deepseek reuses qwen2 pre tokenization" {
+    let kind = rs.unwrap(PreTokenizer.from_name("deepseek-r1-qwen"))
+    assert kind == PreTokenizer.Qwen2
+    assert kind.normalizes_nfc()
+    assert !kind.strips_special_whitespace()
+}
+
+test "smollm splits gpt2 digits and whitespace" {
+    let kind = rs.unwrap(PreTokenizer.from_name("smollm"))
+    assert kind == PreTokenizer.SmolLm
+    assert !kind.normalizes_nfc()
+    assert !kind.strips_special_whitespace()
+    assert pieces("Hello, world!", kind) == ["Hello", ",", " world", "!"]
+    assert pieces("1234567890 3.14", kind) == ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0", " ", "3", ".", "1", "4"]
+    assert pieces("line1\nline2\r\nline3", kind) == ["line", "1", "\n", "line", "2", "\r", "\n", "line", "3"]
+    assert pieces("a\tb\t\tc", kind) == ["a", "\t", "b", "\t", "\t", "c"]
+    assert pieces("a  b   c", kind) == ["a", " ", " b", "  ", " c"]
+    assert pieces("don't DON'T I'M", kind) == ["don", "'t", " DON", "'", "T", " I", "'", "M"]
+    assert pieces("é", kind) == ["e", "́"]
+    assert pieces("你好，世界", kind) == ["你好", "，", "世界"]
+    assert pieces("hello 🙂🚀 world", kind) == ["hello", " 🙂🚀", " world"]
+}
+
+test "handles whitespace runs" {
+    expect("a  b   c", ["a", " ", " b", "  ", " c"])
+    expect("   ", ["   "])
+    expect("  leading and trailing  ", [" ", " leading", " and", " trailing", "  "])
+}
+
+test "handles newlines" {
+    expect("line1\nline2\r\nline3\n\nline4", ["line", "1", "\n", "line", "2", "\r\n", "line", "3", "\n\n", "line", "4"])
+    expect("fn main() {\n    println!(\"hi\");\n}", ["fn", " main", "()", " {\n", "   ", " println", "!(\"", "hi", "\");\n", "}"])
+}
+
+test "handles tabs" {
+    expect("a\tb\t\tc", ["a", "\tb", "\t", "\tc"])
+}
+
+test "splits contractions" {
+    expect("don't DON'T it's I'M we'll", ["don", "'t", " DON", "'T", " it", "'s", " I", "'M", " we", "'ll"])
+}
+
+test "keeps symbol run as one piece" {
+    expect("!!!???...---___", ["!!!???...---___"])
+}
+
+test "keeps cjk and emoji together" {
+    expect("你好，世界", ["你好", "，世界"])
+    expect("hello 🙂🚀 world", ["hello", " 🙂🚀", " world"])
+}
+
+test "tekken splits words by case and single digits" {
+    assert tekken_pieces("HelloWorld camelCase ABCd HTTPServer 12345") == ["Hello", "World", " camel", "Case", " ABCd", " HTTPServer", " ", "1", "2", "3", "4", "5"]
+    assert tekken_pieces("def add(a, b) {\n    return a + b;\n}") == [
+        "def", " add", "(a", ",", " b", ")", " {\n", "   ",
+        " return", " a", " +", " b", ";\n", "}",
+    ]
+    assert tekken_pieces("ПривітСвіт, 你好🙂!") == ["Привіт", "Світ", ",", " 你好", "🙂!"]
+}
+
+test "tekken handles punctuation slashes whitespace and marks" {
+    assert tekken_pieces("a/b\n\nc\r\nd  e") == ["a", "/b", "\n\n", "c", "\r\n", "d", " ", " e"]
+    assert tekken_pieces("...///") == ["...///"]
+    assert tekken_pieces("éx") == ["éx"]
+    assert tekken_pieces("中A") == ["中", "A"]
+}
+

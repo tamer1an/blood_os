@@ -1,8 +1,8 @@
 # Tasks
 
 - [x] Prove Blood boots under UEFI (ADR 0001)
-- [ ] 1 rt + build: `make` gives BOOTX64.EFI, boot test asserts on serial output
-- [ ] 2 common, with its Rust tests ported
+- [x] 1 rt + build: `make` gives BOOTX64.EFI, boot test asserts on serial output
+- [x] 2 common, with its Rust tests ported
 - [ ] 3 fs parsers (pure), with tests; audit findings fixed
 - [ ] 4 user: ELF loader and rights (pure), with tests; audit findings fixed
 - [ ] 5 boot: GOP framebuffer, memory map, ExitBootServices
@@ -18,7 +18,8 @@
 - [ ] 13 user processes, syscalls, scheduler, SMP, KPTI
 - [ ] 14 usb
 - [ ] 15 i2c hid
-- [ ] 16 mindlm, token parity with Rust
+- [x] 16a mindlm core, scalar kernels, with its Rust tests ported
+- [ ] 16b mindlm in the kernel, SIMD kernels, token parity with Rust
 - [ ] 17 programs
 - [ ] 18 install
 - [ ] 19 cutover: build, CI, docs, remove Rust

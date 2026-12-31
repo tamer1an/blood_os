@@ -1,0 +1,336 @@
+namespace lm.model.tests
+
+test "reads qwen3 config and applies qk norm" {
+    let bytes = lm.model.fixtures.model_bytes_with("qwen3", false, lm.model.fixtures.TestRope.None)
+    let gguf = rs.unwrap_ok(lm.gguf.Gguf.open(bytes[..]))
+    let config = rs.unwrap_ok(lm.model.config.Config.from_gguf(gguf))
+    assert config.architecture == lm.model.architecture.Architecture.Qwen3
+    assert config.head_dim == 2
+    assert config.q_dim == 4
+    assert config.kv_dim() == 2
+    assert config.activation == lm.model.architecture.Activation.Silu
+    assert config.embedding_scale == 1.0
+    assert config.qk_norm
+    assert !config.post_norms
+    assert config.rope_scaling == lm.model.scaling.RopeScaling.None
+    assert config.architecture.rope_layout() == lm.model.rope.RopeLayout.Half
+    let batch = lm.model.fixtures.load(bytes, 8)
+    let single = lm.model.fixtures.load(bytes, 8)
+    let batch_logits: Vec<f32> = Vec.filled(batch.config().vocab, 0.0f32)
+    let single_logits: Vec<f32> = Vec.filled(single.config().vocab, 0.0f32)
+    let tokens: [u32; 6] = [3u32, 5, 2, 6, 1, 7]
+    rs.unwrap_ok(batch.forward_batch([], tokens))
+    for token in tokens {
+        rs.unwrap_ok(single.forward([], token))
+    }
+    rs.unwrap_ok(batch.logits([], mut batch_logits))
+    rs.unwrap_ok(single.logits([], mut single_logits))
+    for i4 in 0..std.num.min(batch_logits.len(), single_logits.len()) {
+        let left = batch_logits[i4]
+        let right = single_logits[i4]
+        assert (left - right).abs() < 1e-4
+    }
+    assert rs.all(batch_logits, { value => value.is_finite() })
+    assert rs.any(batch_logits, { value => value != 0.0 })
+}
+
+test "reads phi3 fused projections and preserves batch equivalence" {
+    let bytes = lm.model.fixtures.phi3_bytes()
+    let gguf = rs.unwrap_ok(lm.gguf.Gguf.open(bytes[..]))
+    let config = rs.unwrap_ok(lm.model.config.Config.from_gguf(gguf))
+    assert config.architecture == lm.model.architecture.Architecture.Phi3
+    assert config.layers == 2
+    assert config.hidden == 4
+    assert config.head_dim == 2
+    assert config.q_dim == 4
+    assert config.kv_dim() == 2
+    assert config.feed_forward == 8
+    assert config.activation == lm.model.architecture.Activation.Silu
+    assert config.embedding_scale == 1.0
+    assert !config.qk_norm
+    assert !config.post_norms
+    assert config.rope_theta == 250000.0
+    assert config.context_length == .Some(16)
+    let batch = lm.model.fixtures.load(bytes, 8)
+    let single = lm.model.fixtures.load(bytes, 8)
+    let batch_logits: Vec<f32> = Vec.filled(batch.config().vocab, 0.0f32)
+    let single_logits: Vec<f32> = Vec.filled(single.config().vocab, 0.0f32)
+    let tokens: [u32; 6] = [3u32, 5, 2, 6, 1, 7]
+    rs.unwrap_ok(batch.forward_batch([], tokens))
+    for token in tokens {
+        rs.unwrap_ok(single.forward([], token))
+    }
+    rs.unwrap_ok(batch.logits([], mut batch_logits))
+    rs.unwrap_ok(single.logits([], mut single_logits))
+    for i5 in 0..std.num.min(batch_logits.len(), single_logits.len()) {
+        let left = batch_logits[i5]
+        let right = single_logits[i5]
+        assert (left - right).abs() < 1e-4
+    }
+    assert rs.all(batch_logits, { value => value.is_finite() })
+    assert rs.any(batch_logits, { value => value != 0.0 })
+}
+
+test "rejects malformed phi3 fused shapes" {
+    let bad_qkv = lm.model.fixtures.phi3_bytes_with(6, 16)
+    let gguf = rs.unwrap_ok(lm.gguf.Gguf.open(bad_qkv))
+    assert lm.model.Model.load(gguf, 8).err() == .Some(lm.model.error.ModelError.Shape("blk.0.attn_qkv.weight"))
+    let bad_up = lm.model.fixtures.phi3_bytes_with(8, 8)
+    let gguf = rs.unwrap_ok(lm.gguf.Gguf.open(bad_up))
+    assert lm.model.Model.load(gguf, 8).err() == .Some(lm.model.error.ModelError.Shape("blk.0.ffn_up.weight"))
+}
+
+test "reads gemma3 defaults and preserves batch equivalence" {
+    let bytes = lm.model.fixtures.gemma3_bytes(2, 2, .Some(2))
+    let gguf = rs.unwrap_ok(lm.gguf.Gguf.open(bytes[..]))
+    let config = rs.unwrap_ok(lm.model.config.Config.from_gguf(gguf))
+    assert config.architecture == lm.model.architecture.Architecture.Gemma3
+    assert config.hidden == 4
+    assert config.head_dim == 4
+    assert config.q_dim == 8
+    assert config.kv_dim() == 4
+    assert config.rms_epsilon == 1e-6
+    assert config.activation == lm.model.architecture.Activation.GeluTanh
+    assert config.embedding_scale == 2.0
+    assert config.attention_scale == 0.5
+    assert config.qk_norm
+    assert config.post_norms
+    assert config.rope_theta == 1000000.0
+    assert config.rope_scaling == lm.model.scaling.RopeScaling.Linear { factor: 8.0 }
+    assert config.rope_local_theta == 10000.0
+    assert config.rope_local_scaling == lm.model.scaling.RopeScaling.None
+    assert config.sliding_window == 2
+    assert config.sliding_pattern == 2
+    assert config.layer_is_sliding(0)
+    assert !config.layer_is_sliding(1)
+    let batch = lm.model.fixtures.load(bytes, 8)
+    let single = lm.model.fixtures.load(bytes, 8)
+    let batch_logits: Vec<f32> = Vec.filled(batch.config().vocab, 0.0f32)
+    let single_logits: Vec<f32> = Vec.filled(single.config().vocab, 0.0f32)
+    let tokens: [u32; 6] = [3u32, 5, 2, 6, 1, 7]
+    rs.unwrap_ok(batch.forward_batch([], tokens))
+    for token in tokens {
+        rs.unwrap_ok(single.forward([], token))
+    }
+    rs.unwrap_ok(batch.logits([], mut batch_logits))
+    rs.unwrap_ok(single.logits([], mut single_logits))
+    for i6 in 0..std.num.min(batch_logits.len(), single_logits.len()) {
+        let left = batch_logits[i6]
+        let right = single_logits[i6]
+        assert (left - right).abs() < 1e-4
+    }
+    assert rs.all(batch_logits, { value => value.is_finite() })
+    assert rs.any(batch_logits, { value => value != 0.0 })
+}
+
+test "gemma3 uses its default sliding pattern" {
+    let bytes = lm.model.fixtures.gemma3_bytes(6, 1024, .None)
+    let gguf = rs.unwrap_ok(lm.gguf.Gguf.open(bytes[..]))
+    let config = rs.unwrap_ok(lm.model.config.Config.from_gguf(gguf))
+    assert config.sliding_pattern == 6
+    for layer_ in 0..6 {
+        assert config.layer_is_sliding(layer_) == layer_ < 5
+    }
+}
+
+test "mapped model matches the loaded model" {
+    let bytes = lm.model.fixtures.model_bytes()
+    let mapped = rs.unwrap_ok(lm.model.Model.from_mapped(bytes, 4))
+    let owned = lm.model.fixtures.load(bytes, 4)
+    let vocab = mapped.config().vocab
+    rs.unwrap_ok(mapped.forward(bytes, 3))
+    rs.unwrap_ok(owned.forward([], 3))
+    let mapped_logits: Vec<f32> = Vec.filled(vocab, 0.0f32)
+    let owned_logits: Vec<f32> = Vec.filled(vocab, 0.0f32)
+    rs.unwrap_ok(mapped.logits(bytes, mut mapped_logits))
+    rs.unwrap_ok(owned.logits([], mut owned_logits))
+    for i7 in 0..std.num.min(mapped_logits.len(), owned_logits.len()) {
+        let left = mapped_logits[i7]
+        let right = owned_logits[i7]
+        assert (left - right).abs() < 1e-5
+    }
+}
+
+test "abort hook stops forward" {
+    let bytes = lm.model.fixtures.model_bytes()
+    let model = lm.model.fixtures.load(bytes, 4)
+    model.set_abort_hook(.Some(abort))
+    assert model.forward([], 3) == .Err(lm.model.error.ModelError.Cancelled)
+    assert model.forward_batch([], [3u32]) == .Err(lm.model.error.ModelError.Cancelled)
+}
+
+priv fn abort() -> bool {
+    true
+}
+
+test "reads the config" {
+    let bytes = lm.model.fixtures.model_bytes()
+    let gguf = rs.unwrap_ok(lm.gguf.Gguf.open(bytes[..]))
+    let config = rs.unwrap_ok(lm.model.config.Config.from_gguf(gguf))
+    assert config.layers == 1
+    assert config.hidden == 4
+    assert config.feed_forward == 8
+    assert config.heads == 2
+    assert config.heads_kv == 1
+    assert config.head_dim == 2
+    assert config.vocab == 8
+    assert config.kv_dim() == 2
+}
+
+test "reads a llama config with factors and no biases" {
+    let bytes = lm.model.fixtures.model_bytes_with("llama", false, lm.model.fixtures.TestRope.Factors)
+    let gguf = rs.unwrap_ok(lm.gguf.Gguf.open(bytes[..]))
+    let config = rs.unwrap_ok(lm.model.config.Config.from_gguf(gguf))
+    assert config.architecture == lm.model.architecture.Architecture.Llama
+    assert config.rope_scaling == lm.model.scaling.RopeScaling.Factors
+    assert config.head_dim == 2
+    let model = lm.model.fixtures.load(bytes, 4)
+    let logits: Vec<f32> = Vec.filled(model.config().vocab, 0.0f32)
+    rs.unwrap_ok(model.forward([], 3))
+    rs.unwrap_ok(model.logits([], mut logits))
+    assert rs.all(logits, { value => value.is_finite() })
+    assert rs.any(logits, { value => value != 0.0 })
+}
+
+test "reads llama3 scaling metadata" {
+    let bytes = lm.model.fixtures.model_bytes_with("llama", false, lm.model.fixtures.TestRope.Llama3)
+    let gguf = rs.unwrap_ok(lm.gguf.Gguf.open(bytes[..]))
+    let config = rs.unwrap_ok(lm.model.config.Config.from_gguf(gguf))
+    assert config.rope_scaling == lm.model.scaling.RopeScaling.Llama3 {
+        factor: 32.0,
+        low_freq_factor: 1.0,
+        high_freq_factor: 4.0,
+        original_context: 8192,
+    }
+}
+
+test "reads linear rope scaling" {
+    let bytes = lm.model.fixtures.model_bytes_with("llama", false, lm.model.fixtures.TestRope.Linear)
+    let gguf = rs.unwrap_ok(lm.gguf.Gguf.open(bytes[..]))
+    let config = rs.unwrap_ok(lm.model.config.Config.from_gguf(gguf))
+    assert config.rope_scaling == lm.model.scaling.RopeScaling.Linear { factor: 8.0 }
+    let model = lm.model.fixtures.load(bytes, 4)
+    let logits: Vec<f32> = Vec.filled(model.config().vocab, 0.0f32)
+    rs.unwrap_ok(model.forward([], 3))
+    rs.unwrap_ok(model.logits([], mut logits))
+    assert rs.all(logits, { value => value.is_finite() })
+}
+
+test "rejects bad rope factors shape" {
+    let bytes = lm.model.fixtures.model_bytes_with("llama", false, lm.model.fixtures.TestRope.BadFactorsShape)
+    let gguf = rs.unwrap_ok(lm.gguf.Gguf.open(bytes[..]))
+    assert lm.model.config.Config.from_gguf(gguf) == .Err(lm.model.config.ConfigError.Shape("rope_freqs.weight"))
+}
+
+test "forward produces finite logits" {
+    let bytes = lm.model.fixtures.model_bytes()
+    let model = lm.model.fixtures.load(bytes, 4)
+    let logits: Vec<f32> = Vec.filled(model.config().vocab, 0.0f32)
+    rs.unwrap_ok(model.forward([], 3))
+    rs.unwrap_ok(model.logits([], mut logits))
+    assert model.position() == 1
+    assert rs.all(logits, { value => value.is_finite() })
+    assert rs.any(logits, { value => value != 0.0 })
+    rs.unwrap_ok(model.forward([], 5))
+    rs.unwrap_ok(model.logits([], mut logits))
+    assert model.position() == 2
+    assert rs.all(logits, { value => value.is_finite() })
+}
+
+test "forward is deterministic after reset" {
+    let bytes = lm.model.fixtures.model_bytes()
+    let model = lm.model.fixtures.load(bytes, 4)
+    let logits: Vec<f32> = Vec.filled(model.config().vocab, 0.0f32)
+    rs.unwrap_ok(model.forward([], 3))
+    rs.unwrap_ok(model.logits([], mut logits))
+    let first = logits.clone()
+    model.reset()
+    rs.unwrap_ok(model.forward([], 3))
+    rs.unwrap_ok(model.logits([], mut logits))
+    assert first == logits
+}
+
+test "batch forward matches one token at a time" {
+    let bytes = lm.model.fixtures.model_bytes()
+    let batch = lm.model.fixtures.load(bytes, 8)
+    let single = lm.model.fixtures.load(bytes, 8)
+    let batch_logits: Vec<f32> = Vec.filled(batch.config().vocab, 0.0f32)
+    let single_logits: Vec<f32> = Vec.filled(single.config().vocab, 0.0f32)
+    let tokens: [u32; 5] = [3u32, 5, 2, 6, 1]
+    rs.unwrap_ok(batch.forward_batch([], tokens))
+    for token in tokens {
+        rs.unwrap_ok(single.forward([], token))
+    }
+    assert batch.position() == single.position()
+    rs.unwrap_ok(batch.logits([], mut batch_logits))
+    rs.unwrap_ok(single.logits([], mut single_logits))
+    assert batch_logits == single_logits
+}
+
+test "batch forward spans several chunks" {
+    let bytes = lm.model.fixtures.model_bytes()
+    let batch = lm.model.fixtures.load(bytes, 130)
+    let single = lm.model.fixtures.load(bytes, 130)
+    let batch_logits: Vec<f32> = Vec.filled(batch.config().vocab, 0.0f32)
+    let single_logits: Vec<f32> = Vec.filled(single.config().vocab, 0.0f32)
+    let tokens: Vec<u32> = [((x1) % 7).to_u32() + 1 for x1 in 0..130]
+    rs.unwrap_ok(batch.forward_batch([], tokens))
+    for token in tokens {
+        rs.unwrap_ok(single.forward([], token))
+    }
+    assert batch.position() == single.position()
+    rs.unwrap_ok(batch.logits([], mut batch_logits))
+    rs.unwrap_ok(single.logits([], mut single_logits))
+    assert batch_logits == single_logits
+}
+
+test "batch forward rejects context overflow" {
+    let bytes = lm.model.fixtures.model_bytes()
+    let model = lm.model.fixtures.load(bytes, 2)
+    assert model.forward_batch([], [1u32, 2, 3]) == .Err(lm.model.error.ModelError.Capacity(2))
+    assert model.position() == 0
+    rs.unwrap_ok(model.forward_batch([], []))
+    assert model.position() == 0
+}
+
+test "batch forward rejects unknown token" {
+    let bytes = lm.model.fixtures.model_bytes()
+    let model = lm.model.fixtures.load(bytes, 4)
+    assert model.forward_batch([], [2u32, 8]) == .Err(lm.model.error.ModelError.Shape("token 8"))
+    assert model.position() == 0
+}
+
+test "rejects context overflow" {
+    let bytes = lm.model.fixtures.model_bytes()
+    let model = lm.model.fixtures.load(bytes, 1)
+    rs.unwrap_ok(model.forward([], 1))
+    assert model.forward([], 1) == .Err(lm.model.error.ModelError.Capacity(1))
+}
+
+test "rejects unallocatable context" {
+    let bytes = lm.model.fixtures.model_bytes()
+    let gguf = rs.unwrap_ok(lm.gguf.Gguf.open(bytes[..]))
+    assert lm.model.Model.load(gguf, std.u64.MAX / 2).err() == .Some(lm.model.error.ModelError.Memory)
+}
+
+test "new architectures reject context overflow" {
+    let architectures: [Vec<u8>; 2] = [
+        lm.model.fixtures.model_bytes_with("qwen3", false, lm.model.fixtures.TestRope.None),
+        lm.model.fixtures.phi3_bytes(),
+    ]
+    for bytes in architectures {
+        let model = lm.model.fixtures.load(bytes, 1)
+        rs.unwrap_ok(model.forward([], 1))
+        assert model.forward([], 1) == .Err(lm.model.error.ModelError.Capacity(1))
+    }
+}
+
+test "rejects unknown architecture" {
+    let bytes = lm.model.fixtures.model_bytes()
+    let changed = bytes.clone()
+    let position = rs.unwrap(find(changed, b"qwen2"))
+    rs.copy(mut changed[position..position + 5], b"mamba")
+    let gguf = rs.unwrap_ok(lm.gguf.Gguf.open(changed[..]))
+    assert lm.model.config.Config.from_gguf(gguf) == .Err(lm.model.config.ConfigError.Architecture("mamba"))
+}
+

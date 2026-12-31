@@ -1,0 +1,69 @@
+namespace lm.model.attention.kv
+
+/// Keys and values per layer: 16-bit floats when `half`, else 32-bit. The unused pair stays empty.
+pub struct KvCache {
+    pub half: bool
+    pub keys16: Vec<Vec<u16>>
+    pub values16: Vec<Vec<u16>>
+    pub keys: Vec<Vec<f32>>
+    pub values: Vec<Vec<f32>>
+}
+
+pub fn KvCache.new(layers: u64, capacity: u64, kv_dim: u64, half: bool) -> Option<KvCache> {
+    let len = (try capacity.checked_mul(kv_dim)).ok()?
+    let cache = KvCache { half, keys16: Vec.new(), values16: Vec.new(), keys: Vec.new(), values: Vec.new() }
+    for _ in 0..layers {
+        if half {
+            cache.keys16.push(lm.model.zeroed_u16(len)?)
+            cache.values16.push(lm.model.zeroed_u16(len)?)
+        } else {
+            cache.keys.push(lm.model.zeroed_f32(len)?)
+            cache.values.push(lm.model.zeroed_f32(len)?)
+        }
+    }
+    .Some(cache)
+}
+
+pub fn KvCache.store(mut this: KvCache, layer_: u64, position: u64, kv_dim: u64, key: [f32], value: [f32]) {
+    let start = position * kv_dim
+    if this.half {
+        encode_half_row(key, mut this.keys16[layer_][start..start + kv_dim])
+        encode_half_row(value, mut this.values16[layer_][start..start + kv_dim])
+    } else {
+        rs.copy(mut this.keys[layer_][start..start + kv_dim], key)
+        rs.copy(mut this.values[layer_][start..start + kv_dim], value)
+    }
+}
+
+priv fn encode_half_row(src: [f32], mut dst: [u16]) {
+    let len = std.num.min(src.len(), dst.len())
+    for index in 0..len {
+        dst[index] = lm.quant.half.encode_f16(src[index])
+    }
+}
+
+pub fn dot_f32(left: [f32], right: [f32]) -> f32 {
+    let len = std.num.min(left.len(), right.len())
+    let sum: f32 = 0.0f32
+    for index in 0..len {
+        sum += left[index] * right[index]
+    }
+    sum
+}
+
+pub fn dot_half(query: [f32], key: [u16]) -> f32 {
+    let len = std.num.min(query.len(), key.len())
+    let sum: f32 = 0.0f32
+    for index in 0..len {
+        sum += query[index] * lm.quant.half.f16(key[index])
+    }
+    sum
+}
+
+pub fn add_scaled_half(mut out: [f32], value: [u16], weight: f32) {
+    let len = std.num.min(out.len(), value.len())
+    for index in 0..len {
+        out[index] += weight * lm.quant.half.f16(value[index])
+    }
+}
+

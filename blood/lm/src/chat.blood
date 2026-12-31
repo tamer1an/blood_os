@@ -1,0 +1,361 @@
+namespace lm.chat
+
+priv const CHATML_STOPS: [str; 3] = ["<|im_end|>", "<|im_start|>", "<|endoftext|>"]
+
+priv const LLAMA3_STOPS: [str; 3] = ["<|eot_id|>", "<|end_of_text|>", "<|eom_id|>"]
+
+priv const GEMMA3_STOPS: [str; 4] = ["<end_of_turn>", "<eos>", "<bos>", "<start_of_turn>"]
+
+priv const MISTRAL_STOPS: [str; 3] = ["</s>", "[INST]", "<s>"]
+
+priv const DEEPSEEK_BOS: str = "<｜begin▁of▁sentence｜>"
+
+priv const DEEPSEEK_EOS: str = "<｜end▁of▁sentence｜>"
+
+priv const DEEPSEEK_USER: str = "<｜User｜>"
+
+priv const DEEPSEEK_ASSISTANT: str = "<｜Assistant｜>"
+
+priv const DEEPSEEK_STOPS: [str; 3] = [DEEPSEEK_EOS, DEEPSEEK_USER, DEEPSEEK_ASSISTANT]
+
+priv const THINK_END: str = "</think>"
+
+priv const SMOLLM2_SYSTEM: str = "You are a helpful AI assistant named SmolLM, trained by Hugging Face"
+
+@derive(Copy, Eq, Show)
+pub enum Role {
+    System
+    User
+    Assistant
+}
+
+pub fn Role.name(this: Role) -> str {
+    match this {
+        Role.System => "system"
+        Role.User => "user"
+        Role.Assistant => "assistant"
+    }
+}
+
+
+@derive(Copy, Eq, Show)
+pub enum ChatFormat {
+    ChatMl
+    Qwen3
+    Llama3
+    Gemma3
+    Mistral
+    Phi4
+    SmolLm2
+    DeepSeek
+}
+
+@derive(Copy, Eq, Show)
+pub enum ThinkingMode {
+    None
+    Optional
+    Always
+}
+
+@derive(Eq)
+pub enum ChatError {
+    MissingMetadata(str)
+    UnsupportedArchitecture(str)
+    MissingToken(str)
+}
+
+impl std.Show for ChatError {
+    fn show(this: ChatError, mut f: str) {
+        match this {
+            ChatError.MissingMetadata(key) => f.push("metadata ${key} is missing")
+            ChatError.UnsupportedArchitecture(name) => {
+                f.push("chat format for architecture ${name} is not supported\nsupported architectures:")
+                for architecture in lm.model.architecture.Architecture.ALL {
+                    f.push("\n  ${architecture.name()}")
+                }
+                ()
+            }
+            ChatError.MissingToken(token) => f.push("the model has no ${token} token")
+        }
+    }
+}
+
+pub fn ChatFormat.for_architecture(architecture: lm.model.architecture.Architecture) -> ChatFormat {
+    match architecture {
+        lm.model.architecture.Architecture.Qwen2 => ChatFormat.ChatMl
+        lm.model.architecture.Architecture.Qwen3 => ChatFormat.Qwen3
+        lm.model.architecture.Architecture.Llama => ChatFormat.Llama3
+        lm.model.architecture.Architecture.Gemma3 => ChatFormat.Gemma3
+        lm.model.architecture.Architecture.Phi3 => ChatFormat.Phi4
+    }
+}
+
+pub fn ChatFormat.from_gguf<S: lm.source.TensorSource>(gguf: lm.gguf.Gguf<S>) -> Result<ChatFormat, ChatError> {
+    let name: str = gguf.find_str("general.architecture").ok_or(ChatError.MissingMetadata("general.architecture"))?
+    let architecture: lm.model.architecture.Architecture = lm.model.architecture.Architecture.from_name(name).ok_or(ChatError.UnsupportedArchitecture(name.clone()))?
+    if gguf.find_str("tokenizer.chat_template") is .Some(template) {
+        if ChatFormat.from_template(template, architecture) is .Some(format) {
+            return .Ok(format)
+        }
+    }
+    match gguf.find_str("tokenizer.ggml.pre") {
+        .Some("tekken") => return .Ok(ChatFormat.Mistral)
+        .Some("deepseek-r1-qwen") => return .Ok(ChatFormat.DeepSeek)
+        _ => {}
+    }
+    .Ok(ChatFormat.for_architecture(architecture))
+}
+
+pub fn ChatFormat.from_template(template: str, architecture: lm.model.architecture.Architecture) -> Option<ChatFormat> {
+    if template.contains("<|im_sep|>") {
+        return .Some(ChatFormat.Phi4)
+    }
+    if template.contains("assistant named SmolLM") {
+        return .Some(ChatFormat.SmolLm2)
+    }
+    if template.contains(DEEPSEEK_USER) && template.contains(DEEPSEEK_ASSISTANT) {
+        return .Some(ChatFormat.DeepSeek)
+    }
+    if template.contains("<|start_header_id|>") {
+        return .Some(ChatFormat.Llama3)
+    }
+    if template.contains("<start_of_turn>") {
+        return .Some(ChatFormat.Gemma3)
+    }
+    if template.contains("[INST]") {
+        return .Some(ChatFormat.Mistral)
+    }
+    if template.contains("<|im_start|>") {
+        return .Some(if architecture == lm.model.architecture.Architecture.Qwen3 {
+            ChatFormat.Qwen3
+        } else {
+            ChatFormat.ChatMl
+        })
+    }
+    .None
+}
+
+pub fn ChatFormat.supports_thinking(this: ChatFormat) -> bool {
+    this.thinking_mode() == ThinkingMode.Optional
+}
+
+pub fn ChatFormat.thinking_mode(this: ChatFormat) -> ThinkingMode {
+    match this {
+        ChatFormat.Qwen3 => ThinkingMode.Optional
+        ChatFormat.DeepSeek => ThinkingMode.Always
+        ChatFormat.ChatMl | ChatFormat.Llama3 | ChatFormat.Gemma3 | ChatFormat.Mistral | ChatFormat.Phi4 | ChatFormat.SmolLm2 => ThinkingMode.None
+    }
+}
+
+pub fn ChatFormat.sampling_profile(this: ChatFormat, thinking: bool, size_label: Option<str>) -> lm.sampling.SamplingProfile {
+    match this {
+        ChatFormat.ChatMl => {
+            let repeat_penalty: f32 = if size_label == .Some("7B") {
+                1.1
+            } else {
+                1.05
+            }
+            lm.sampling.SamplingProfile.new(0.7, 0.8, .Some(20), 42, repeat_penalty, 96)
+        }
+        ChatFormat.Qwen3 if thinking => lm.sampling.SamplingProfile.new(0.6, 0.95, .Some(20), 42, 1.0, 96)
+        ChatFormat.Qwen3 => lm.sampling.SamplingProfile.new(0.7, 0.8, .Some(20), 42, 1.0, 96)
+        ChatFormat.Llama3 => lm.sampling.SamplingProfile.new(0.6, 0.9, .None, 42, 1.0, 96)
+        ChatFormat.Gemma3 => lm.sampling.SamplingProfile.new(1.0, 0.95, .Some(64), 42, 1.0, 96)
+        ChatFormat.Mistral => lm.sampling.SamplingProfile.new(0.0, 1.0, .None, 42, 1.0, 96)
+        ChatFormat.Phi4 => lm.sampling.SamplingProfile.new(0.0, 1.0, .None, 42, 1.0, 96)
+        ChatFormat.SmolLm2 => lm.sampling.SamplingProfile.new(0.2, 0.9, .None, 42, 1.0, 96)
+        ChatFormat.DeepSeek => lm.sampling.SamplingProfile.new(0.6, 0.95, .None, 42, 1.0, 96)
+    }
+}
+
+pub fn ChatFormat.sampling_name(this: ChatFormat) -> str {
+    match this {
+        ChatFormat.ChatMl => "qwen2.5"
+        ChatFormat.Qwen3 => "qwen3"
+        ChatFormat.Llama3 => "llama3"
+        ChatFormat.Gemma3 => "gemma3"
+        ChatFormat.Mistral => "mistral"
+        ChatFormat.Phi4 => "phi4"
+        ChatFormat.SmolLm2 => "smollm2"
+        ChatFormat.DeepSeek => "deepseek"
+    }
+}
+
+pub fn ChatFormat.bos(this: ChatFormat) -> str {
+    match this {
+        ChatFormat.ChatMl | ChatFormat.Qwen3 | ChatFormat.Phi4 | ChatFormat.SmolLm2 => ""
+        ChatFormat.Llama3 => "<|begin_of_text|>"
+        ChatFormat.Gemma3 => "<bos>"
+        ChatFormat.Mistral => "<s>"
+        ChatFormat.DeepSeek => DEEPSEEK_BOS
+    }
+}
+
+pub fn ChatFormat.turn_end(this: ChatFormat) -> str {
+    match this {
+        ChatFormat.ChatMl | ChatFormat.Qwen3 | ChatFormat.SmolLm2 => "<|im_end|>\n"
+        ChatFormat.Llama3 => "<|eot_id|>"
+        ChatFormat.Gemma3 => "<end_of_turn>\n"
+        ChatFormat.Mistral => "</s>"
+        ChatFormat.Phi4 => "<|im_end|>"
+        ChatFormat.DeepSeek => DEEPSEEK_EOS
+    }
+}
+
+pub fn ChatFormat.stop_markers(this: ChatFormat) -> Vec<str> {
+    match this {
+        ChatFormat.ChatMl | ChatFormat.Qwen3 | ChatFormat.Phi4 | ChatFormat.SmolLm2 => CHATML_STOPS.to_vec()
+        ChatFormat.Llama3 => LLAMA3_STOPS.to_vec()
+        ChatFormat.Gemma3 => GEMMA3_STOPS.to_vec()
+        ChatFormat.Mistral => MISTRAL_STOPS.to_vec()
+        ChatFormat.DeepSeek => DEEPSEEK_STOPS.to_vec()
+    }
+}
+
+pub fn ChatFormat.header(this: ChatFormat, role: Role) -> str {
+    match this {
+        ChatFormat.ChatMl | ChatFormat.Qwen3 | ChatFormat.SmolLm2 => {
+            "<|im_start|>${role.name()}\n"
+        }
+        ChatFormat.Phi4 => "<|im_start|>${role.name()}<|im_sep|>"
+        ChatFormat.Llama3 => {
+            "<|start_header_id|>${role.name()}<|end_header_id|>\n\n"
+        }
+        ChatFormat.Gemma3 => match role {
+            Role.Assistant => "<start_of_turn>model\n"
+            Role.System | Role.User => "<start_of_turn>user\n"
+        }
+        ChatFormat.Mistral => match role {
+            Role.System | Role.User => "[INST]"
+            Role.Assistant => rs.empty_str()
+        }
+        ChatFormat.DeepSeek => match role {
+            Role.System => rs.empty_str()
+            Role.User => DEEPSEEK_USER.clone()
+            Role.Assistant => DEEPSEEK_ASSISTANT.clone()
+        }
+    }
+}
+
+pub fn ChatFormat.turn(this: ChatFormat, role: Role, text: str) -> str {
+    if this == ChatFormat.Mistral {
+        return match role {
+            Role.User => "[INST]${text}[/INST]"
+            Role.Assistant => "${text}</s>"
+            Role.System => "${text}\n\n"
+        }
+    }
+    if this == ChatFormat.DeepSeek {
+        return match role {
+            Role.System => text.clone()
+            Role.User => "${DEEPSEEK_USER}${text}"
+            Role.Assistant => {
+                let answer: str = match rs.str_rsplit_once(text, THINK_END) {
+                    .Some((_, answer)) => answer.clone()
+                    .None => text.clone()
+                }
+                "${DEEPSEEK_ASSISTANT}${answer}${DEEPSEEK_EOS}"
+            }
+        }
+    }
+    "${this.header(role)}${text}${this.turn_end()}"
+}
+
+pub fn ChatFormat.assistant_header(this: ChatFormat, thinking: bool) -> str {
+    let out = this.header(Role.Assistant)
+    if this == ChatFormat.Qwen3 && !thinking {
+        out.push("<think>\n\n</think>\n\n")
+    }
+    out
+}
+
+pub fn ChatFormat.continuation(this: ChatFormat, user: str) -> str {
+    this.continuation_with(user, false)
+}
+
+pub fn ChatFormat.continuation_with(this: ChatFormat, user: str, thinking: bool) -> str {
+    let out = this.turn(Role.User, user)
+    out.push(this.assistant_header(thinking))
+    out
+}
+
+pub fn ChatFormat.transcript(this: ChatFormat, system: Option<str>, turns: [(Role, str)], pending: str) -> str {
+    this.transcript_with(system, turns, pending, false)
+}
+
+pub fn ChatFormat.transcript_with(this: ChatFormat, system: Option<str>, turns: [(Role, str)], pending: str, thinking: bool) -> str {
+    if this == ChatFormat.Mistral {
+        let out = "<s>"
+        let first_user: bool = true
+        for (role, text) in turns {
+            if role == Role.User && first_user {
+                out.push("[INST]")
+                if system is .Some(system) {
+                    out.push(system)
+                    out.push("\n\n")
+                }
+                out.push(text)
+                out.push("[/INST]")
+                first_user = false
+            } else {
+                out.push(this.turn(role, text))
+            }
+        }
+        out.push("[INST]")
+        if first_user {
+            if system is .Some(system) {
+                out.push(system)
+                out.push("\n\n")
+            }
+        }
+        out.push(pending)
+        out.push("[/INST]")
+        return out
+    }
+    let system: Option<str> = if this == ChatFormat.SmolLm2 && system.is_none() {
+        .Some(SMOLLM2_SYSTEM)
+    } else {
+        system
+    }
+    let out = this.bos().clone()
+    if system is .Some(system) {
+        out.push(this.turn(Role.System, system))
+    }
+    for (role, text) in turns {
+        out.push(this.turn(role, text))
+    }
+    out.push(this.continuation_with(pending, thinking))
+    out
+}
+
+pub fn ChatFormat.prompt(this: ChatFormat, system: Option<str>, user: str) -> str {
+    this.prompt_with(system, user, false)
+}
+
+pub fn ChatFormat.prompt_with(this: ChatFormat, system: Option<str>, user: str, thinking: bool) -> str {
+    this.transcript_with(system, [], user, thinking)
+}
+
+pub fn ChatFormat.stop_ids(this: ChatFormat, tokenizer: lm.tokenizer.Tokenizer) -> Result<Vec<u32>, ChatError> {
+    let markers: [str] = this.stop_markers()
+    let required = markers[0].clone()
+    let id: u32 = tokenizer.token_id(required).ok_or(ChatError.MissingToken(required.clone()))?
+    let stops: Vec<u32> = Vec.with_capacity(markers.len() + 1)
+    stops.push(id)
+    let v1 = markers[1..]
+    for marker in v1 {
+        if tokenizer.token_id(marker) is .Some(id) {
+            if !rs.has(stops, id) {
+                stops.push(id)
+            }
+        }
+    }
+    if tokenizer.eos_token_id() is .Some(id) {
+        if !rs.has(stops, id) {
+            stops.push(id)
+        }
+    }
+    .Ok(stops)
+}
+
+

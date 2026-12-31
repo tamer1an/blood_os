@@ -1,0 +1,49 @@
+namespace lm.quant
+
+priv const SUPPORTED: [lm.gguf.types.TensorType; 9] = [
+    lm.gguf.types.TensorType.F32, lm.gguf.types.TensorType.F16,
+    lm.gguf.types.TensorType.Bf16, lm.gguf.types.TensorType.Q4_0,
+    lm.gguf.types.TensorType.Q5_0, lm.gguf.types.TensorType.Q8_0,
+    lm.gguf.types.TensorType.Q4K, lm.gguf.types.TensorType.Q5K,
+    lm.gguf.types.TensorType.Q6K,
+]
+
+test "decodes plain floats" {
+    let out: [f32; 2] = [0.0f32; 2]
+    rs.unwrap_ok(dequantize(lm.gguf.types.TensorType.F32, [0x00u8, 0x00, 0x80, 0x3F, 0x00, 0x00, 0x00, 0xC0], mut out))
+    assert out == [1.0f32, -2.0]
+}
+
+test "zero blocks give zero values" {
+    for kind in SUPPORTED {
+        let block = kind.layout().bytes
+        let elements = kind.layout().elements
+        let src: Vec<u8> = Vec.filled(block * 3, 0u8)
+        let out: Vec<f32> = Vec.filled(elements * 3, 0.0f32)
+        rs.unwrap_ok(dequantize(kind, src, mut out))
+        assert rs.all(out, { p1 =>
+            let value = p1
+            value == 0.0
+        })
+    }
+}
+
+test "rejects unsupported types" {
+    let block = lm.gguf.types.TensorType.Q3K.layout().bytes
+    let src: Vec<u8> = Vec.filled(block, 0u8)
+    let out: Vec<f32> = Vec.filled(256, 0.0f32)
+    assert dequantize(lm.gguf.types.TensorType.Q3K, src, mut out) == .Err(QuantError.Unsupported(lm.gguf.types.TensorType.Q3K))
+}
+
+test "rejects partial blocks" {
+    let out: Vec<f32> = Vec.filled(32, 0.0f32)
+    assert dequantize(lm.gguf.types.TensorType.Q4_0, [0u8; 17], mut out) == .Err(QuantError.NotWholeBlocks { bytes: 17, block: 18 })
+    let q5_k: Vec<f32> = Vec.filled(256, 0.0f32)
+    assert dequantize(lm.gguf.types.TensorType.Q5K, [0u8; 175], mut q5_k) == .Err(QuantError.NotWholeBlocks { bytes: 175, block: 176 })
+}
+
+test "rejects wrong output size" {
+    let out: Vec<f32> = Vec.filled(31, 0.0f32)
+    assert dequantize(lm.gguf.types.TensorType.Q4_0, [0u8; 18], mut out) == .Err(QuantError.OutputMismatch { expected: 32, found: 31 })
+}
+

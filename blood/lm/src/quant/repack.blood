@@ -1,0 +1,35 @@
+namespace lm.quant.repack
+
+priv const Q5_0_BLOCK_BYTES: u64 = 22
+
+priv const Q8_0_BLOCK_BYTES: u64 = 34
+
+pub fn apply(kind: lm.gguf.types.TensorType, src: [u8]) -> Option<(lm.gguf.types.TensorType, Vec<u8>)> {
+    match kind {
+        lm.gguf.types.TensorType.Q5_0 => .Some((lm.gguf.types.TensorType.Q8_0, q5_0_to_q8_0(src)?))
+        _ => .None
+    }
+}
+
+priv fn q5_0_to_q8_0(src: [u8]) -> Option<Vec<u8>> {
+    if !(src.len() % Q5_0_BLOCK_BYTES == 0) {
+        return .None
+    }
+    let out: Vec<u8> = Vec.filled(src.len() / Q5_0_BLOCK_BYTES * Q8_0_BLOCK_BYTES, 0u8)
+    for i1 in 0..std.num.min(src.len() / Q5_0_BLOCK_BYTES, out.len() / Q8_0_BLOCK_BYTES) {
+        let block = src[i1 * Q5_0_BLOCK_BYTES..(i1 + 1) * Q5_0_BLOCK_BYTES]
+        out[i1 * Q8_0_BLOCK_BYTES + 0] = block[0]
+        out[i1 * Q8_0_BLOCK_BYTES + 1] = block[1]
+        let high_bits = std.bytes.load_u32_le(block, 2)
+        let quants: [u8] = block[6..22]
+        for index in 0..16 {
+            let byte = quants[index]
+            let low = ((byte & 0x0F).to_i32() | (high_bits >> index.to_u32() & 1).to_i32() << 4) - 16
+            let high = ((byte >> 4).to_i32() | (high_bits >> (index + 16).to_u32() & 1).to_i32() << 4) - 16
+            out[i1 * Q8_0_BLOCK_BYTES + 2 + index] = low.to_i8().to_u8()
+            out[i1 * Q8_0_BLOCK_BYTES + 18 + index] = high.to_i8().to_u8()
+        }
+    }
+    .Some(out)
+}
+

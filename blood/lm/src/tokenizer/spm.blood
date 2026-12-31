@@ -1,0 +1,174 @@
+namespace lm.tokenizer.spm
+
+pub struct Spm {
+    pub scores: Vec<f32>
+    pub sorted: Vec<u32>
+    pub byte_ids: [u32; 256]
+    pub byte_tokens: Vec<(u32, u8)>
+}
+
+pub fn Spm.new(
+    move scores: Vec<f32>,
+    move sorted: Vec<u32>,
+    byte_ids: [u32; 256],
+    move byte_tokens0: Vec<(u32, u8)>,
+) -> Spm {
+    let byte_tokens: Vec<(u32, u8)> = byte_tokens0
+    byte_tokens.sort_by_key({ p1 =>
+        let (id, _) = p1
+        id
+    })
+    Spm { scores, sorted, byte_ids, byte_tokens }
+}
+
+pub fn Spm.byte_for_id(this: Spm, id: u32) -> Option<u8> {
+    rs.binary_search_by_key(this.byte_tokens, id, { p1 =>
+        let (token_id, _) = p1
+        token_id
+    }).ok().map({ move index => this.byte_tokens[index].1 })
+}
+
+pub fn Spm.encode(this: Spm, tokens: [str], text: str, mut out: Vec<u32>) {
+    if text.is_empty() {
+        return
+    }
+    let escaped: str = std.text.with_capacity(text.len())
+    let v1 = rs.str_chars(text)
+    for symbol in v1 {
+        if symbol == ' ' {
+            escaped.push_scalar(0x2581)
+        } else {
+            escaped.push_scalar(symbol)
+        }
+    }
+    let v2 = rs.str_chars(escaped)
+    let count = v2.len()
+    if count == 0 {
+        return
+    }
+    let symbols: Vec<Symbol> = Vec.with_capacity(count)
+    let v3 = rs.str_char_indices(escaped)
+    for index in 0..v3.len() {
+        let (offset, symbol) = v3[index]
+        symbols.push(Symbol {
+            start: offset,
+            end: offset + rs.char_len_utf8(symbol),
+            prev: index.to_i32() - 1,
+            next: if index + 1 < count {
+                index.to_i32() + 1
+            } else {
+                -1
+            },
+            active: true,
+        })
+    }
+    let heap: std.BinaryHeap<Bigram> = std.BinaryHeap.new()
+    for index in 1..count {
+        try_add(mut heap, symbols, escaped, tokens, this, index.to_i32() - 1, index.to_i32())
+    }
+    while heap.pop() is .Some(bigram) {
+        let left = bigram.left.to_u64()
+        let right = bigram.right.to_u64()
+        if !symbols[left].active || !symbols[right].active {
+            continue
+        }
+        let size = symbols[left].end - symbols[left].start + (symbols[right].end - symbols[right].start)
+        if size != bigram.size {
+            continue
+        }
+        let right_next = symbols[right].next
+        symbols[left].end = symbols[right].end
+        symbols[right].active = false
+        symbols[left].next = right_next
+        if right_next >= 0 {
+            symbols[right_next.to_u64()].prev = left.to_i32()
+        }
+        let previous = symbols[left].prev
+        let next = symbols[left].next
+        try_add(mut heap, symbols, escaped, tokens, this, previous, left.to_i32())
+        try_add(mut heap, symbols, escaped, tokens, this, left.to_i32(), next)
+    }
+    let index: i32 = 0i32
+    while index != -1 {
+        let symbol: view Symbol = symbols[index.to_u64()]
+        let piece = escaped[symbol.start..symbol.end]
+        if lm.tokenizer.lookup.find(tokens, this.sorted, piece) is .Some(id) {
+            out.push(id)
+        } else {
+            let v4: [u8] = piece
+            for byte in v4 {
+                out.push(this.byte_ids[byte.to_u64()])
+            }
+        }
+        index = symbol.next
+    }
+}
+
+
+priv struct Symbol {
+    pub start: u64
+    pub end: u64
+    pub prev: i32
+    pub next: i32
+    pub active: bool
+}
+
+priv struct Bigram {
+    pub score: f32
+    pub left: u32
+    pub right: u32
+    pub size: u64
+    pub tid: u32
+}
+
+// The highest score wins; ties go to the leftmost, then the shortest pair.
+impl std.Ord for Bigram {
+    fn cmp(this: Bigram, other: Bigram) -> std.Ordering {
+        let by_score = rs.total_cmp(this.score, other.score)
+        if by_score != std.Ordering.Equal {
+            return by_score
+        }
+        if other.left != this.left {
+            return other.left.cmp(this.left)
+        }
+        if other.size != this.size {
+            return other.size.cmp(this.size)
+        }
+        if other.tid != this.tid {
+            return other.tid.cmp(this.tid)
+        }
+        other.right.cmp(this.right)
+    }
+    fn unordered(_v: Bigram) -> bool {
+        false
+    }
+}
+
+priv fn try_add(
+    mut heap: std.BinaryHeap<Bigram>,
+    symbols: [Symbol],
+    escaped: str,
+    tokens: [str],
+    spm: Spm,
+    left: i32,
+    right: i32,
+) {
+    if left < 0 || right < 0 {
+        return
+    }
+    let left_index = left.to_u64()
+    let right_index = right.to_u64()
+    if !symbols[left_index].active || !symbols[right_index].active {
+        return
+    }
+    let start = symbols[left_index].start
+    let end = symbols[right_index].end
+    let text = escaped[start..end]
+    let .Some(tid) = lm.tokenizer.lookup.find(tokens, spm.sorted, text) else {
+        return
+    }
+    let score = spm.scores[tid.to_u64()]
+    let size = end - start
+    heap.push(Bigram { score, left: left.to_u32(), right: right.to_u32(), size, tid })
+}
+

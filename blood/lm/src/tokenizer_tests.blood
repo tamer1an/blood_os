@@ -1,0 +1,309 @@
+namespace lm.tokenizer
+
+priv const MAGIC: u32 = 0x4655_4747
+
+priv fn push_string(mut out: Vec<u8>, text: str) {
+    out.push_bytes(rs.to_le_bytes_u64(text.len()))
+    out.push_bytes(text)
+}
+
+priv fn push_string_kv(mut out: Vec<u8>, key: str, value: str) {
+    push_string(mut out, key)
+    out.push_bytes(rs.to_le_bytes_u32(8u32))
+    push_string(mut out, value)
+}
+
+priv fn push_string_array(mut out: Vec<u8>, key: str, values: [str]) {
+    push_string(mut out, key)
+    out.push_bytes(rs.to_le_bytes_u32(9u32))
+    out.push_bytes(rs.to_le_bytes_u32(8u32))
+    out.push_bytes(rs.to_le_bytes_u64(values.len()))
+    for value in values {
+        push_string(mut out, value)
+    }
+}
+
+priv fn push_i32_array(mut out: Vec<u8>, key: str, values: [i32]) {
+    push_string(mut out, key)
+    out.push_bytes(rs.to_le_bytes_u32(9u32))
+    out.push_bytes(rs.to_le_bytes_u32(5u32))
+    out.push_bytes(rs.to_le_bytes_u64(values.len()))
+    for value in values {
+        out.push_bytes(rs.to_le_bytes_i32(value))
+    }
+}
+
+priv fn push_f32_array(mut out: Vec<u8>, key: str, values: [f32]) {
+    push_string(mut out, key)
+    out.push_bytes(rs.to_le_bytes_u32(9u32))
+    out.push_bytes(rs.to_le_bytes_u32(6u32))
+    out.push_bytes(rs.to_le_bytes_u64(values.len()))
+    for value in values {
+        out.push_bytes(rs.to_le_bytes_f32(value))
+    }
+}
+
+priv fn spm_vocab() -> (Vec<str>, Vec<i32>, Vec<f32>) {
+    let tokens: Vec<str> = Vec.new()
+    let types: Vec<i32> = Vec.new()
+    let scores: Vec<f32> = Vec.new()
+    let v1 = [("<unk>", 2i32), ("<bos>", 3), ("<end_of_turn>", 3)]
+    for (token, kind) in v1 {
+        tokens.push(token.clone())
+        types.push(kind)
+        scores.push(0.0)
+    }
+    for byte in 0..256u16 {
+        tokens.push("<0x${rs.hex_upper(byte.to_u64(), 2)}>")
+        types.push(6)
+        scores.push(0.0)
+    }
+    let v2 = [("▁", -2.0f32), ("a", -3.0), ("b", -3.0), ("ab", -1.0)]
+    for (token, score) in v2 {
+        tokens.push(token.clone())
+        types.push(1)
+        scores.push(score)
+    }
+    (tokens, types, scores)
+}
+
+priv fn tokenizer_bytes_with_special(model: str, pre: str, tokens: [str], types: [i32], scores: [f32], special: Option<(str, u32)>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    out.push_bytes(rs.to_le_bytes_u32(MAGIC))
+    out.push_bytes(rs.to_le_bytes_u32(3u32))
+    out.push_bytes(rs.to_le_bytes_u64(0u64))
+    out.push_bytes(rs.to_le_bytes_u64((5u64 + rs.bool_u64(special.is_some()))))
+    push_string_kv(mut out, MODEL_KEY, model)
+    push_string_kv(mut out, PRE_KEY, pre)
+    push_string_array(mut out, TOKENS_KEY, tokens)
+    push_i32_array(mut out, TYPES_KEY, types)
+    push_f32_array(mut out, SCORES_KEY, scores)
+    if special is .Some((key, value)) {
+        push_string(mut out, key)
+        out.push_bytes(rs.to_le_bytes_u32(4u32))
+        out.push_bytes(rs.to_le_bytes_u32(value))
+    }
+    while out.len() % 32 != 0 {
+        out.push(0)
+    }
+    out
+}
+
+priv fn tokenizer_bytes(model: str, pre: str, tokens: [str], types: [i32], scores: [f32]) -> Vec<u8> {
+    tokenizer_bytes_with_special(model, pre, tokens, types, scores, .None)
+}
+
+priv fn tokenizer(tokens: [str], types: [i32], scores: [f32]) -> Result<Tokenizer, TokenizerError> {
+    let bytes = tokenizer_bytes("llama", "default", tokens, types, scores)
+    let gguf = rs.unwrap_ok(lm.gguf.Gguf.open(bytes[..]))
+    Tokenizer.from_gguf(gguf)
+}
+
+priv fn bpe_tokenizer_bytes_with_special(model: str, pre: str, tokens: [str], types: [i32], merges: [str], special: Option<(str, u32)>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    out.push_bytes(rs.to_le_bytes_u32(MAGIC))
+    out.push_bytes(rs.to_le_bytes_u32(3u32))
+    out.push_bytes(rs.to_le_bytes_u64(0u64))
+    out.push_bytes(rs.to_le_bytes_u64((5u64 + rs.bool_u64(special.is_some()))))
+    push_string_kv(mut out, MODEL_KEY, model)
+    push_string_kv(mut out, PRE_KEY, pre)
+    push_string_array(mut out, TOKENS_KEY, tokens)
+    push_i32_array(mut out, TYPES_KEY, types)
+    push_string_array(mut out, MERGES_KEY, merges)
+    if special is .Some((key, value)) {
+        push_string(mut out, key)
+        out.push_bytes(rs.to_le_bytes_u32(4u32))
+        out.push_bytes(rs.to_le_bytes_u32(value))
+    }
+    while out.len() % 32 != 0 {
+        out.push(0)
+    }
+    out
+}
+
+priv fn bpe_tokenizer_bytes(model: str, pre: str, tokens: [str], types: [i32], merges: [str]) -> Vec<u8> {
+    bpe_tokenizer_bytes_with_special(model, pre, tokens, types, merges, .None)
+}
+
+priv fn gpt2_byte_vocab() -> (Vec<str>, Vec<i32>) {
+    let byte_chars = lm.tokenizer.bytes.byte_chars()
+    let tokens: Vec<str> = Vec.with_capacity(256)
+    let types: Vec<i32> = Vec.with_capacity(256)
+    for code in byte_chars {
+        let ch = rs.unwrap(rs.char_from_u32(code))
+        let buffer: [u8; 4] = [0u8; 4]
+        tokens.push(std.text.from_scalar(ch).clone())
+        types.push(1)
+    }
+    (tokens, types)
+}
+
+priv fn id_of(tokens: [str], name: str) -> u32 {
+    rs.unwrap(rs.position(tokens, { token => token == name })).to_u32()
+}
+
+test "tekken bpe prefers whole tokens and keeps specials" {
+    let byte_chars = lm.tokenizer.bytes.byte_chars()
+    let tokens: Vec<str> = Vec.new()
+    let types: Vec<i32> = Vec.new()
+    tokens.push("<s>")
+    types.push(TOKEN_TYPE_CONTROL)
+    tokens.push("<unk>")
+    types.push(TOKEN_TYPE_CONTROL)
+    for code in byte_chars {
+        let ch = rs.unwrap(rs.char_from_u32(code))
+        let buffer: [u8; 4] = [0u8; 4]
+        tokens.push(std.text.from_scalar(ch).clone())
+        types.push(1)
+    }
+    let hello = tokens.len().to_u32()
+    tokens.push("hello")
+    types.push(1)
+    let space_hello = tokens.len().to_u32()
+    tokens.push("Ġhello")
+    types.push(1)
+    let bytes = bpe_tokenizer_bytes("gpt2", "tekken", tokens, types, [])
+    let gguf = rs.unwrap_ok(lm.gguf.Gguf.open(bytes[..]))
+    let tokenizer = rs.unwrap_ok(Tokenizer.from_gguf(gguf))
+    assert tokenizer.encode_to_vec("hello") == [hello]
+    assert tokenizer.encode_to_vec(" hello") == [space_hello]
+    assert tokenizer.encode_to_vec("<s>hello") == [0u32, hello]
+    let x = tokenizer.encode_to_vec("x")
+    assert x.len() == 1
+    assert x[0] != hello
+    assert tokenizer.decode([hello]) == "hello"
+    assert tokenizer.decode([space_hello]) == " hello"
+    assert tokenizer.decode([0u32]) == "<s>"
+    let bad = bpe_tokenizer_bytes("gpt2", "unknown", tokens, types, [])
+    let gguf = rs.unwrap_ok(lm.gguf.Gguf.open(bad))
+    assert (Tokenizer.check_gguf(gguf) is .Err(TokenizerError.UnsupportedTokenizer { .. }))
+}
+
+test "dbrx matches hf normalization and special stripping" {
+    let (tokens, types) = gpt2_byte_vocab()
+    let end = tokens.len().to_u32()
+    tokens.push("<|im_end|>")
+    types.push(TOKEN_TYPE_CONTROL)
+    let start = tokens.len().to_u32()
+    tokens.push("<|im_start|>")
+    types.push(TOKEN_TYPE_CONTROL)
+    let dbrx_bytes = bpe_tokenizer_bytes("gpt2", "dbrx", tokens, types, [])
+    let dbrx_gguf = rs.unwrap_ok(lm.gguf.Gguf.open(dbrx_bytes))
+    let dbrx = rs.unwrap_ok(Tokenizer.from_gguf(dbrx_gguf))
+    assert dbrx.encode_to_vec("é") == [101u32, 204, 129]
+    assert dbrx.encode_to_vec("a \t<|im_end|>\n b") == [97u32, end, 98]
+    assert dbrx.encode_to_vec(" <|im_start|> <|im_end|> ") == [start, end]
+    let qwen_bytes = bpe_tokenizer_bytes("gpt2", "qwen2", tokens, types, [])
+    let qwen_gguf = rs.unwrap_ok(lm.gguf.Gguf.open(qwen_bytes))
+    let qwen = rs.unwrap_ok(Tokenizer.from_gguf(qwen_gguf))
+    assert qwen.encode_to_vec("é") == [195u32, 169]
+    assert qwen.encode_to_vec("a <|im_end|>") == [97u32, 32, end]
+}
+
+test "chat stops include eos token from metadata" {
+    let (tokens, types) = gpt2_byte_vocab()
+    let end = tokens.len().to_u32()
+    tokens.push("<|im_end|>")
+    types.push(TOKEN_TYPE_CONTROL)
+    let custom_eos = tokens.len().to_u32()
+    tokens.push("<|custom_eos|>")
+    types.push(TOKEN_TYPE_CONTROL)
+    let bytes = bpe_tokenizer_bytes_with_special("gpt2", "qwen2", tokens, types, [], .Some((EOS_KEY, custom_eos)))
+    let gguf = rs.unwrap_ok(lm.gguf.Gguf.open(bytes[..]))
+    let tokenizer = rs.unwrap_ok(Tokenizer.from_gguf(gguf))
+    assert tokenizer.eos_token_id() == .Some(custom_eos)
+    let stops = rs.unwrap_ok(lm.chat.ChatFormat.Qwen3.stop_ids(tokenizer))
+    assert stops == [end, custom_eos]
+}
+
+test "smollm bpe skips missing byte symbols" {
+    let (tokens, types) = gpt2_byte_vocab()
+    let _ = rs.remove(mut tokens, 4)
+    let _ = rs.remove(mut types, 4)
+    let bytes = bpe_tokenizer_bytes("gpt2", "smollm", tokens, types, [])
+    let gguf = rs.unwrap_ok(lm.gguf.Gguf.open(bytes[..]))
+    let tokenizer = rs.unwrap_ok(Tokenizer.from_gguf(gguf))
+    assert tokenizer.encode_to_vec("a\u{4}b") == [96u32, 97]
+}
+
+test "rejects empty special tokens" {
+    let (tokens, types) = gpt2_byte_vocab()
+    tokens.push(rs.empty_str())
+    types.push(TOKEN_TYPE_CONTROL)
+    let bytes = bpe_tokenizer_bytes("gpt2", "qwen2", tokens, types, [])
+    let gguf = rs.unwrap_ok(lm.gguf.Gguf.open(bytes[..]))
+    assert (Tokenizer.from_gguf(gguf).err() is .Some(TokenizerError.EmptySpecialToken))
+    let (tokens, types, scores) = spm_vocab()
+    tokens.push(rs.empty_str())
+    types.push(TOKEN_TYPE_CONTROL)
+    scores.push(0.0)
+    assert (tokenizer(tokens, types, scores).err() is .Some(TokenizerError.EmptySpecialToken))
+}
+
+test "spm tokenizes merges specials and bytes" {
+    let (tokens, types, scores) = spm_vocab()
+    let tokenizer = rs.unwrap_ok(tokenizer(tokens, types, scores))
+    let ab = id_of(tokens, "ab")
+    let a = id_of(tokens, "a")
+    let end = id_of(tokens, "<end_of_turn>")
+    assert tokenizer.token_count() == tokens.len()
+    assert tokenizer.merge_count() == 0
+    assert tokenizer.special_count() == 3
+    assert tokenizer.encode_to_vec("ab<end_of_turn>a") == [ab, end, a]
+    assert tokenizer.encode_to_vec("é") == [id_of(tokens, "<0xC3>"), id_of(tokens, "<0xA9>")]
+    assert tokenizer.decode([ab]) == "ab"
+    assert tokenizer.decode([id_of(tokens, "▁"), id_of(tokens, "<0xC3>"), id_of(tokens, "<0xA9>")]) == " é"
+    assert tokenizer.decode([end]) == "<end_of_turn>"
+    assert tokenizer.token_id("<end_of_turn>") == .Some(end)
+    assert tokenizer.token_id("ab") == .Some(ab)
+}
+
+test "unsupported tokenizer lists supported pairs in column" {
+    let error = "${TokenizerError.UnsupportedTokenizer { model: "gpt2", pre: "refact" }}"
+    let lines: Vec<str> = rs.str_lines(error)
+    assert lines[0] == "tokenizer gpt2/refact is not supported"
+    assert lines[1] == "supported tokenizers:"
+    assert lines.len() == SUPPORTED_TOKENIZERS.len() + 2
+    for index in 0..SUPPORTED_TOKENIZERS.len() {
+        let (model, pre) = SUPPORTED_TOKENIZERS[index]
+        assert lines[index + 2] == "  ${model}/${pre}"
+    }
+}
+
+test "rejects special token id outside vocabulary" {
+    let (tokens, types, scores) = spm_vocab()
+    let bad = tokenizer_bytes_with_special("llama", "default", tokens, types, scores, .Some(("tokenizer.ggml.eos_token_id", tokens.len().to_u32())))
+    let gguf = rs.unwrap_ok(lm.gguf.Gguf.open(bad))
+    assert (Tokenizer.from_gguf(gguf).err() is .Some(TokenizerError.BadSpecialToken("tokenizer.ggml.eos_token_id")))
+    let good = tokenizer_bytes_with_special("llama", "default", tokens, types, scores, .Some(("tokenizer.ggml.eos_token_id", tokens.len().to_u32() - 1)))
+    let gguf = rs.unwrap_ok(lm.gguf.Gguf.open(good))
+    let tokenizer = rs.unwrap_ok(Tokenizer.from_gguf(gguf))
+    assert tokenizer.eos_token_id() == .Some(tokens.len().to_u32() - 1)
+}
+
+test "rejects malformed spm metadata" {
+    let (tokens, types, scores) = spm_vocab()
+    let id = id_of(tokens, "ab").to_u64()
+    scores[id] = std.f32.NAN
+    assert tokenizer(tokens, types, scores).err().map({ move e => "${e}" }) == .Some("token 262 has an invalid score")
+    scores[id] = -1.0
+    let short = scores.clone()
+    let _ = (try short.pop()).ok()
+    assert (tokenizer(tokens, types, short).err() is .Some(TokenizerError.ScoresMismatch { .. }))
+    types[id] = 1
+    let missing = tokens.clone()
+    let zero = id_of(tokens, "<0x00>").to_u64()
+    let _ = rs.remove(mut missing, zero)
+    let missing_types = types.clone()
+    let _ = rs.remove(mut missing_types, zero)
+    let missing_scores = scores.clone()
+    let _ = rs.remove(mut missing_scores, zero)
+    assert tokenizer(missing, missing_types, missing_scores).err().map({ move e => "${e}" }) == .Some("vocabulary has no symbol for byte 0")
+    let bad = "<0xZZ>"
+    tokens[zero] = bad
+    assert (tokenizer(tokens, types, scores).err() is .Some(TokenizerError.MissingByteToken(0)))
+    let unsupported = tokenizer_bytes("llama", "qwen2", tokens, types, scores)
+    let gguf = rs.unwrap_ok(lm.gguf.Gguf.open(unsupported))
+    assert (Tokenizer.check_gguf(gguf) is .Err(TokenizerError.UnsupportedTokenizer { .. }))
+}
+
