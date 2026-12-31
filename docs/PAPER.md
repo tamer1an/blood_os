@@ -1,5 +1,9 @@
 # Mind OS: an AI-native operating system in Rust with an integrated LLM inference engine
 
+> Note added in this fork, December 2026: this report describes the original version of Mind OS in Rust. The code
+> in this repository is a port to Blood; paths and measurements in the report refer to the
+> [original](https://github.com/AndriiDiakun/mind_os). The text below is unchanged.
+
 **Design and single-core evaluation of the integrated LLM inference engine**
 
 Andrii Diakun — AI Architect & Independent AI Researcher · ORCID [0009-0001-5573-1885](https://orcid.org/0009-0001-5573-1885)

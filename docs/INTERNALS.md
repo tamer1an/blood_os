@@ -28,30 +28,36 @@ logs from real hardware. The user-facing overview is in [README](../README.md).
 
 ```
 mind_os/
-├── common/                # Shared #![no_std] mindos-common crate for kernel and Ring 3
-├── src/
-│   ├── main.rs            # UEFI loader: GOP, memory map, boot volume, ExitBootServices
-│   └── kernel/            # Bare-metal kernel
-│       ├── drivers/       # ATA, AHCI, NVMe, PCI, USB, PS/2, I2C-HID, display
-│       ├── fs/            # VFS, FAT16/32, exFAT, NTFS, partition tables
-│       ├── interrupts/    # GDT/IDT, APIC, preemption, SMP, fault handling
-│       ├── memory/        # Frame allocator, heap, page tables, KPTI
-│       ├── terminal/      # Terminal, editor, pager, dashboard, recovery commands
-│       ├── user/          # ELF loader, Ring 3 processes, capabilities, syscalls
-│       └── utils/         # Timer, ACPI, AML, CMOS, logging, ports, serial
-├── user/                  # Ring 3 crate: shell, chat, demos and syscall wrappers
-├── vendor/mindlm-core/    # MindLM inference engine (no_std, one dependency: libm)
-├── vendor/mindlm-host/    # Host measurement CLI for MindLM (not part of mind_os.efi)
-├── scripts/               # Build, QEMU stand, image and release tooling
-├── tests/                 # Python and Rust host tests
-├── docs/                  # This document, vision, report, measurements, screenshots
-├── build.rs               # Build stamp: source revision [-dirty] and UTC time
-├── run.py                 # Build and test console
-└── Cargo.toml             # Workspace and kernel dependencies
+├── blood/
+│   ├── kernel/            # Entry points of the kernel image
+│   ├── os/                # Kernel
+│   │   ├── drivers/       # ATA, AHCI, NVMe, PCI, USB, PS/2, I2C-HID, display
+│   │   ├── fs/            # VFS, FAT16/32, exFAT, NTFS, partition tables
+│   │   ├── memory/        # Frame allocator, page tables
+│   │   ├── terminal/      # Terminal, editor, pager, dashboard, recovery commands
+│   │   ├── user/          # ELF loader, Ring 3 processes, capabilities, syscalls
+│   │   ├── units/         # Tests that need several parts, fuzzing
+│   │   └── utils/         # Timer, ACPI, AML, CMOS, logging, serial
+│   ├── hw/                # The service through which the kernel touches the machine, locks
+│   ├── rt/                # Assembly and C: boot, interrupt and syscall entry, runtime host symbols
+│   ├── common/            # Shared by the kernel and Ring 3: messages, commands, palette
+│   ├── user/              # Ring 3 programs: shell, chat, demos and syscall wrappers
+│   ├── lm/                # MindLM inference engine
+│   ├── host/              # MindLM on the development machine (not part of BOOTX64.EFI)
+│   ├── rs/                # Helpers for text, numbers and lists
+│   ├── assets/fonts/      # Bitmap fonts from u8g2
+│   └── tools/             # Toolchain container, build helpers, boot and VM tests
+├── scripts/               # Build console, QEMU stand, image and release tooling
+├── tests/                 # Python tests of the tooling, images and source rules
+├── docs/                  # This document, decisions (adr/), security audit, report, measurements
+└── run.py                 # Build and test console
 ```
 
-Build identity comes from `build_support/build_stamp.rs` (`<hash>[-dirty] <UTC>`), passed to the kernel
-and the Ring 3 programs. `user/src/versions.rs` stores an independent SemVer for `chat`, `shell`,
+The kernel is Blood; [ADR 0001](adr/0001-blood-on-bare-metal.md) explains how it is built for UEFI and
+[ADR 0002](adr/0002-state-and-hardware-access.md) where its state lives.
+
+Build identity comes from `blood/tools/stamp.sh` (`<hash>[-dirty] <UTC>`), passed to the kernel
+and the Ring 3 programs. `blood/user/versions.blood` stores an independent SemVer for `chat`, `shell`,
 `init`, `hello` and `session`; an OS version bump does not change app versions. `chat --version`,
 the chat log header and `info`/`about` show them.
 
@@ -68,10 +74,10 @@ The firmware starts `BOOTX64.EFI` as a UEFI application.
 4. Write `MINDOS.LOG` (UEFI stage) and `MINDOS.ID` (the build stamp) to the boot volume.
 5. Read the UEFI memory map, record the loaded image base and size, and call
    `ExitBootServices`.
-6. Enter `kernel_main` with the framebuffer, memory map, ACPI pointer, boot volume identity,
+6. Enter the kernel with the framebuffer, memory map, ACPI pointer, boot volume identity,
    runtime services and image range.
 
-The kernel validates the memory map, reserves a 4 MiB heap, builds its own page tables, calibrates
+The kernel validates the memory map, reserves a heap of 64 MiB (less on small machines, at least 8 MiB), builds its own page tables, calibrates
 the timer and enables the interrupt controllers. It then paints the boot screen, initialises USB,
 I2C and storage, mounts the boot volume, writes the base `BOOT.LOG` snapshot and starts the shell
 or recovery console. `F11` during the boot screen enters recovery; a crash loop after three quick
@@ -80,18 +86,18 @@ failures also switches to recovery.
 ## Memory and paging
 
 - `memory::regions` translates the UEFI memory map into conventional RAM, executable, MMIO and
-  trampoline regions. The 4 MiB kernel heap prefers a large conventional region below 4 GiB and
+  trampoline regions. The kernel heap prefers a large conventional region below 4 GiB and
   above 1 MiB, which keeps 32-bit DMA controllers inside their address range and leaves low memory
   for the AP trampoline. The on-disk log records `MEM: heap <start>..<end>`.
-- `memory::frame` manages physical pages, freed-frame reuse and 2 MiB blocks. `memory::heap` is a
-  bounded `GlobalAlloc` implementation with per-class accounting, lost-byte diagnostics and
-  corruption checks.
+- `memory::frame` manages physical pages, freed-frame reuse and 2 MiB blocks. The heap hands
+  64 KiB granules to Blood's own allocator; running out of them halts the machine. Programs cannot take the
+  last frames: a reserve stays for the kernel.
 - `memory::paging` builds the kernel identity map with 2 MiB pages, marks non-executable ranges
   with NX, maps the framebuffer and MMIO as write-combining or uncached, and keeps the kernel image
   range executable independently of firmware memory types. Mutable page tables and TLB
-  invalidation are guarded by a `SpinMutex`.
+  invalidation are guarded by a lock.
 - `memory::paging::kpti` keeps per-CPU kernel/user CR3 pairs and switches address spaces at Ring 3
-  boundaries. Each process owns its page-table hierarchy and releases it in `Drop`.
+  boundaries. Each process owns its page-table hierarchy and releases it when it ends.
 
 ## Interrupts, timers and CPU state
 
@@ -114,7 +120,7 @@ failures also switches to recovery.
 
 ## Storage and filesystems
 
-- `drivers::block` is the common `BlockDevice` interface; `BlockDevice` implementations cover ATA
+- `os.drivers.block` is the common block device, an enum with one dispatching function per operation. It covers ATA
   PIO, AHCI (IDENTIFY/READ/WRITE DMA with MSI or polling), NVMe (admin/IO queues, PRP lists, MSI-X
   or polling) and USB mass storage.
 - AHCI and NVMe split 64-bit addresses for command tables and DMA buffers. The NVMe driver uses a
@@ -146,8 +152,8 @@ failures also switches to recovery.
 
 ## USB stack
 
-- Controllers are found through PCI class `0C/03`: UHCI, OHCI, EHCI and xHCI. Each HCD implements
-  the same `UsbHost` contract: port scan, control/bulk/interrupt transfers, address or slot
+- Controllers are found through PCI class `0C/03`: UHCI, OHCI, EHCI and xHCI. Each driver offers
+  the same operations: port scan, control/bulk/interrupt transfers, address or slot
   management, and port events.
 - Shared enumeration and the hub driver support nested hubs, FS/LS devices behind high-speed hubs
   (split transactions on EHCI), port power and reset, and device descriptors.
@@ -163,8 +169,8 @@ failures also switches to recovery.
 
 ## Ring 3 user space
 
-- `user` is a separate `#![no_std]` crate built for the hard-float SSE2 target
-  `x86_64-mindos-none`. It uses a bump allocator over `brk` with mark/reset boundaries.
+- `blood/user` is one Blood library; every program links it with its own entry point
+  ([ADR 0003](adr/0003-user-programs.md)). Its memory comes from `brk` and `mmap`.
 - The ELF64 PIE loader validates program headers, relocations, W^X permissions and address ranges
   before mapping a process, and places PIE images in one of 16,777,216 4 KiB-aligned slots in the
   64 GiB image window (24 bits of TSC-derived entropy). Each process has its own address space,
@@ -173,7 +179,8 @@ failures also switches to recovery.
   (`spawn`/`wait`/`exec`), memory (`brk`, anonymous `mmap`, `mmap_file`/`map_fill`), terminal
   control, input events, language, reboot, and read-only system queries. Capabilities gate
   machine-wide operations (`CAP_SYS_BOOT`, `CAP_SYS_RAWIO`, `CAP_SYS_MOUNT`, `CAP_SYS_TIME`,
-  `CAP_KILL`, `CAP_SYS_PTRACE`, `CAP_SYS_TTY_CONFIG`); a process can drop rights irreversibly.
+  `CAP_KILL`, `CAP_SYS_PTRACE`, `CAP_SYS_TTY_CONFIG`); a process can drop rights irreversibly, and
+  a program started by another one gets only `CAP_SYS_TTY_CONFIG`.
 - The shell, editor, file commands, model commands and `chat` are Ring 3 programs. The kernel
   editor is shared between the recovery console and Ring 3 through a kernel edit job, and the
   streaming file pager is shared the same way, so `cat`/`read` show long files page by page in both
@@ -186,10 +193,10 @@ failures also switches to recovery.
 
 - The terminal has a dashboard mode and a transcript mode, EN/UK message catalogues, line editing
   (cursor movement, Home/End, Backspace/Delete in the middle of a line), a pager with mouse selection,
-  the full-screen editor, a shared clipboard in `terminal/clipboard.rs`, mouse support, unique command
+  the full-screen editor, a shared clipboard in `terminal/clipboard.blood`, mouse support, unique command
   history and a chat prompt. The boot screen shows the four stages
   and can display the live boot journal while Shift is held. After boot the `hud` theme draws the
-  official dark cyan glow background and HUD corner brackets defined in `common/src/palette.rs` and
+  official dark cyan glow background and HUD corner brackets defined in `blood/common/palette.blood` and
   `docs/DESIGN.md`; `theme classic` switches to the flat original palette and solid background,
   while both themes share the same optimized redraw path.
 - `MINDOS.LOG` is written by the UEFI stage before `ExitBootServices`. `BOOT.LOG` is a kernel
@@ -226,7 +233,7 @@ failures also switches to recovery.
 - **Phi-4** (`phi3`): fused `attn_qkv` and `ffn_up` tensors through zero-copy row ranges, Silu,
   half-split RoPE and the `<|im_start|>role<|im_sep|>content<|im_end|>` chat format.
 
-`vendor/mindlm-core` is a `no_std` crate with `libm` as its only dependency. It parses single-file
+`blood/lm` depends on nothing but `rs`. It parses single-file
 GGUF v3 metadata and tensors with checked sizes, bounded arrays, strings, tensor and metadata counts,
 validated alignment and special-token ids inside the vocabulary. Byte-level BPE covers
 `gpt2`/`qwen2`, `gpt2`/`deepseek-r1-qwen` and `gpt2`/`llama-bpe` (NFC), `gpt2`/`dbrx` (no NFC and
@@ -239,9 +246,9 @@ GGUF files are rejected before weight loading.
 
 ### Compute and memory
 
-- SIMD tiers are selected at runtime: AVX2 with FMA/F16C, SSE4.1/AVX1, and scalar. The AVX2 tier
-  provides per-32-block int8 activation quantization (`maddubs`/`madd`) for Q4_0, Q5_0, Q8_0, Q4_K,
-  Q5_K and Q6_K; CPUs without AVX2 use the float kernels.
+- Inputs are rounded to 8 bits per block of 32 for Q4_0, Q5_0, Q8_0, Q4_K, Q5_K and Q6_K, on every CPU.
+  `chat` holds its inner half twice, for SSE2 and for AVX2 with FMA/F16C, and picks one when it starts
+  ([ADR 0004](adr/0004-one-int8-path.md)).
 - Ring 3 maps the model file read-only with `mmap_file`/`map_fill` (2 MiB pages above 2 MiB) and
   borrows tensor bytes directly. Before weights are mapped, GGUF metadata, architecture config and
   tokenizer are read through the streaming file source, so unsupported models fail without loading
@@ -252,21 +259,20 @@ GGUF files are rejected before weight loading.
   model's GGUF `context_length` and available memory, and values above the limit are rejected with a
   clear message. A hint under the loaded model shows the active context, model limit and the command
   to increase it.
-- On AVX2 CPUs the KV cache stores 16-bit floats with hardware F16C conversion; older CPUs keep the
-  32-bit cache. Attention traverses the cache by KV head so each key/value is loaded once per GQA
+- The KV cache stores 16-bit floats on every CPU, converted in hardware where F16C exists. Attention traverses the cache by KV head so each key/value is loaded once per GQA
   group, using AVX2/FMA dot, value accumulation and vectorized softmax on AVX2 CPUs. The attention
   code is split into cache, SIMD kernel and softmax modules.
 - When a process exits with at least 128 MiB of 4 KiB-mapped memory (for example an 18 GiB KV cache),
-  `ProgramMemory` drop starts the localized `UNLOAD` progress kind before freeing pages; the terminal
+  the teardown starts the localized `UNLOAD` progress kind before freeing pages; the terminal
   input row draws the unloading label with animated dots and elapsed seconds until teardown completes.
   With application processors online, CPU0 runs only the root process and child processes run on APs,
   so the terminal loop keeps repainting during teardown.
 
 ### Chat and sampling
 
-- Chat prompt and stop markers come from the shared `ChatFormat` in `mindlm-core`, chosen from
+- Chat prompt and stop markers come from the shared `ChatFormat` in `blood/lm`, chosen from
   `tokenizer.chat_template` markers with the architecture table as fallback.
-  `ChatFormat::thinking_mode` distinguishes optional thinking (Qwen3), always-on thinking (DeepSeek)
+  `ChatFormat.thinking_mode` distinguishes optional thinking (Qwen3), always-on thinking (DeepSeek)
   and no thinking hint (other formats).
 - The sampler supports temperature, top-k and top-p nucleus filtering and applies repetition penalty
   once per distinct token. `ChatFormat` supplies each model's recommended sampling profile, while
@@ -307,10 +313,13 @@ in one session; firmware NVRAM is not persistent with the default `-bios OVMF.fd
   waits for `BOOT.LOG` and verifies the FAT chain. The stand attaches an ATA whole-disk FAT32
   volume, an AHCI disk and an NVMe disk with marker files and 64-bit signatures. USB uses xHCI;
   EHCI, UHCI and OHCI paths are covered by separate QEMU configurations.
-- `python run.py --check` runs `cargo check` for the `x86_64-unknown-uefi` target.
-  `python -m pytest tests/` runs Python tooling tests and host unit tests compiled with `rustc
-  --test` for pure modules (math, layout, line editing, partitions, filesystem parsers, USB/OHCI,
-  HID and ACPI helpers).
+- `python run.py --check` checks the code and runs the unit tests (`make -C blood test`). Kernel code runs in
+  them against `blood/hw/host/fake.c`, where memory is real and ports do nothing. The tests also feed random
+  and damaged data to the parsers of disks, USB, HID, ACPI and AML.
+- `blood/tools/dev make -C blood vm-test` uses the system in QEMU like a person would: every kind of disk and
+  USB controller, hot-plug, exFAT and NTFS, programs, a hostile program, the editor, the mouse, recovery,
+  installation, and `chat` compared with the host tool when `target/models` has the model.
+- `blood/tools/dev python3 -m pytest tests/` checks the tooling, the images and rules about the source.
 - `python -m scripts.ui_probe` drives the QEMU monitor to send keys, capture screens and check the
   terminal; `scripts/timer_check.py` verifies the 100 Hz tick against the RTC second.
 - Verified hardware details and the current test matrix live in [README](../README.md) and

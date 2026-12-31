@@ -1,5 +1,8 @@
 # Mind OS
 
+> Note: this repository is a modified fork. It translates Mind OS from Rust to Blood (December 2026) and has only
+> been tested in QEMU. The text below describes the original project by Andrii Diakun; its links lead there.
+
 > Mind OS is a 64-bit operating system written from scratch in Rust: its own UEFI bootloader and
 > no_std kernel, FAT16/32 and exFAT write with NTFS read, ATA/AHCI/NVMe and a USB stack, a Ring 3
 > user space, and MindLM — the author's own from-scratch inference engine that runs GGUF language

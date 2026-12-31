@@ -102,7 +102,6 @@ pub fn OpenStream.finish(mut this: OpenStream) -> Result<(), os.fs.error.FsError
 }
 
 
-// From the Rust `Drop` impl.
 pub fn OpenStream.drop(mut this: OpenStream) needs { hw.Hw } {
     let _ = this.finish()
 }

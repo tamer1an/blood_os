@@ -4,23 +4,23 @@
 - [x] 1 rt + build: `make` gives BOOTX64.EFI, boot test asserts on serial output
 - [x] 2 common, with its Rust tests ported
 - [x] 3 fs parsers and VFS on memory disks, with the Rust tests, corruption tests; audit findings fixed
-- [ ] 4 user: ELF loader and rights (pure), with tests; audit findings fixed
-- [ ] 5 boot: GOP framebuffer, memory map, ExitBootServices
-- [ ] 6 memory: frames, paging, heap
-- [ ] 7 interrupts: GDT/IDT, exceptions, timer
-- [ ] Checkpoint: own kernel running after ExitBootServices with a timer tick
-- [ ] 8 utils: ACPI, AML, CMOS, logs
-- [ ] 9 storage: PCI, ATA, AHCI, NVMe
-- [ ] 10 fs on real block devices, BOOT.LOG written
-- [ ] 11 input: PS/2, HID core
-- [ ] 12 console
-- [ ] Checkpoint: recovery console usable in QEMU
-- [ ] 13 user processes, syscalls, scheduler, SMP, KPTI
-- [ ] 14 usb
-- [ ] 15 i2c hid
+- [x] 4 user: ELF loader and rights (pure), with tests; audit findings fixed
+- [x] 5 boot: GOP framebuffer, memory map, ExitBootServices
+- [x] 6 memory: frames, paging, heap
+- [x] 7 interrupts: GDT/IDT, exceptions, timer
+- [x] Checkpoint: own kernel running after ExitBootServices with a timer tick
+- [x] 8 utils: ACPI, AML, CMOS, logs
+- [x] 9 storage: PCI, ATA, AHCI, NVMe
+- [x] 10 fs on real block devices, BOOT.LOG written
+- [x] 11 input: PS/2, HID core
+- [x] 12 console
+- [x] Checkpoint: recovery console usable in QEMU
+- [x] 13 user processes, syscalls, scheduler, SMP, KPTI
+- [x] 14 usb
+- [x] 15 i2c hid
 - [x] 16a mindlm core, scalar kernels, with its Rust tests ported
-- [ ] 16b mindlm in the kernel, SIMD kernels, token parity with Rust
-- [ ] 17 programs
-- [ ] 18 install
-- [ ] 19 cutover: build, CI, docs, remove Rust
+- [x] 16b mindlm in the kernel, SIMD kernels, token parity with Rust
+- [x] 17 programs
+- [x] 18 install
+- [x] 19 cutover: build, CI, docs, remove Rust
 - [ ] 20 final review and security audit

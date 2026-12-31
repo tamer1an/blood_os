@@ -1,9 +1,9 @@
-# Security audit (in progress)
+# Security audit
 
-Defects found in the Rust kernel while porting it. The Blood port avoids each of them; the Rust code in
-`src/` is unchanged unless noted. Checked in QEMU and with unit tests only, not on hardware.
+Defects found in the Rust kernel while porting it. The Blood port avoids each of them. Numbers name
+defects, not commits. Checked in QEMU and with unit tests only, not on hardware.
 
-1. exFAT ignored the valid data length, so stale disk contents could be read (also fixed in Rust).
+1. exFAT ignored the valid data length, so stale disk contents could be read.
 2. AHCI write commands never set the Write bit.
 3. AHCI DMA went into caller memory, also after a timeout.
 4. NVMe reused DMA slots after a timeout.

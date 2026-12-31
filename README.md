@@ -3,16 +3,21 @@
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--only-blue.svg" alt="License: GPL v3"></a>
   <img src="https://img.shields.io/badge/platform-x86__64%20UEFI-lightgrey" alt="Platform: x86_64 UEFI">
-  <img src="https://img.shields.io/badge/language-Rust-orange" alt="Language: Rust">
-  <img src="https://img.shields.io/badge/no__std-yes-green" alt="no_std">
+  <img src="https://img.shields.io/badge/language-Blood-red" alt="Language: Blood">
   <a href="https://doi.org/10.5281/zenodo.25349303"><img src="https://zenodo.org/badge/github/1479913486.svg" alt="DOI"></a>
 </p>
 
-**An experimental 64-bit operating system written from scratch in Rust — own UEFI bootloader, own `no_std` kernel, FAT16/32 and exFAT with write support, read-only NTFS, ATA/AHCI/NVMe drivers, own USB stack (UHCI / OHCI / EHCI / xHCI), HID over I2C touchpads, a text shell, and a from-scratch LLM inference engine that runs GGUF models on bare metal.**
+> **This is a modified version.** It is a fork of [Mind OS by Andrii Diakun](https://github.com/AndriiDiakun/mind_os),
+> translated from Rust to [Blood](https://github.com/anomalyco/blood) in December 2026. It is not the original project and not
+> endorsed by its author. The port has been tested **only in QEMU, never on real hardware**: every speed and every
+> machine named below was measured with the original Rust version. What the port changed for safety is listed
+> in [the security audit](docs/SECURITY-AUDIT.md).
+
+**An experimental 64-bit operating system written from scratch — own UEFI bootloader, own kernel, FAT16/32 and exFAT with write support, read-only NTFS, ATA/AHCI/NVMe drivers, own USB stack (UHCI / OHCI / EHCI / xHCI), HID over I2C touchpads, a text shell, and a from-scratch LLM inference engine that runs GGUF models on bare metal.**
 
 One file on a FAT32 stick — and a computer with no installed operating system boots into Mind OS: from that point the system works directly with the CPU, memory, storage and USB devices, with no Windows, Linux or any other OS underneath.
 
-**MindLM** is the language-model engine I wrote from scratch for this system: `no_std`, not a port of llama.cpp and no host OS underneath. It reads a GGUF file through Mind OS's own filesystems, maps the weights into a Ring 3 process with zero copies, and generates tokens with AVX2/FMA and integer 8-bit kernels while the kernel stays out of the picture.
+**MindLM** is the language-model engine I wrote from scratch for this system: not a port of llama.cpp and no host OS underneath. It reads a GGUF file through Mind OS's own filesystems, maps the weights into a Ring 3 process with zero copies, and generates tokens with AVX2/FMA and integer 8-bit kernels while the kernel stays out of the picture.
 
 **Status:** v1.1.0 — a self-contained x86_64 OS: SMP, Ring 3 processes with capability-based rights, FAT16/32 and exFAT write with read-only NTFS, ATA/AHCI/NVMe, own USB stack with hot-plug, and local GGUF inference with MindLM. **DOI (1.1.0 release):** [10.5281/zenodo.25729381](https://doi.org/10.5281/zenodo.25729381) (all versions: [10.5281/zenodo.25349303](https://doi.org/10.5281/zenodo.25349303)).
 
@@ -158,8 +163,8 @@ Read more in the vision: [English](docs/mind-os-vision-en.md), [Українсь
 
 ## What Mind OS is today
 
-**Mind OS** is an experimental operating system for `x86_64`. It does not use the Rust standard
-library (`#![no_std]`) and has no third-party runtime: the firmware loads it directly through
+**Mind OS** is an experimental operating system for `x86_64`. It
+runs without another operating system underneath: the firmware loads it directly through
 **UEFI**, and from that point on it owns the machine.
 
 Instead of the legacy 16-bit BIOS path, the system initialises straight into full 64-bit long
@@ -171,10 +176,10 @@ It is **not** a replacement for Linux or Windows, and it is **not** a finished O
 A normal boot lands in a Ring 3 shell with the `mind>` prompt, and every
 processor core is started and shares the user processes. Every
 program runs as its own process with a separate address space, file table, id, working directory and
-floating-point state, and the timer shares the core between them. A program starts with the same
-system rights as its parent and can permanently give up the rights it no longer needs, so run only
-trusted programs: until it drops them, it can read and write the same files as the shell; restarting or
-powering off the machine is checked against a dedicated right before the action. It runs a small ELF64 (PIE) program or the
+floating-point state, and the timer shares the core between them. A program
+started by another one gets only the right to set up the terminal: restarting, powering off and the other
+machine-wide actions are checked against rights that only the shell has. Files have no owners, so a
+program can read and write the same files as the shell; run only trusted programs. It runs a small ELF64 (PIE) program or the
 built-in interpreter with W^X page permissions, ASLR (24-bit image placement), relative relocations and a validated syscall
 ABI for memory and file I/O
 (with SMEP/SMAP when the CPU supports them); the `mind>` interpreter launches ELF programs with
@@ -292,43 +297,31 @@ Not supported: MoE, SSM, hybrid or other architectures (only dense Qwen2, dense 
 models or pre-tokenizers (for example `qwen4`, Llama tokenizers other than `llama-bpe` and `smollm`, Gemma tokenizers other than `llama/default`, or Mistral tokenizers other than `tekken`), multimodal image input, and split GGUF files. Such files are rejected before their
 weights are loaded.
 
-## Why Mind OS is written in Rust
+## Why this fork is written in Blood
 
-For an operating system, the choice of Rust matters not because the language is popular, but
-because of its approach to memory safety. Many mistakes that in C or C++ may only surface while
-the system is running are caught by Rust at build time.
+Blood is a young compiled language that checks memory use when it compiles, like Rust. Beyond that:
 
-Put simply, the compiler does not let you accidentally use already freed memory, ignore an error,
-or corrupt data without an explicit decision by the developer.
-
-For the project this brings several benefits:
-
-- less risk of critical bugs in the kernel;
-- safer refactoring of drivers and internal modules;
-- control over memory without a garbage collector;
-- predictable behaviour with no hidden background machinery.
-
-Mind OS uses Rust in `no_std` mode, without the standard library and without a third-party
-runtime. After booting through UEFI the system works directly with the hardware, and every
-component — from graphics to storage drivers — is written in one language.
+- a function has to say when it touches the machine (`needs { hw.Hw }`), so code that only computes is
+  visible as such and is tested without a machine;
+- whole numbers that overflow and indexes out of range stop the program instead of going on with wrong
+  values, in release builds too;
+- there are no global variables and no `unsafe` in the kernel: its state is behind typed locks.
 
 ### An honest caveat
 
-Rust does not eliminate every possible mistake automatically.
-
-When working with hardware the kernel still uses `unsafe`, and in some places assembly is
-required. Bugs in driver logic, misread specifications or hardware interaction errors remain the
-developer's responsibility regardless of the chosen language.
-
-Rust does not make code perfect, but it helps eliminate a large class of memory problems and
-makes risky parts of the code explicit and controlled.
+Blood has no inline assembly and no bare-metal target. A small layer in assembly and C (`blood/rt`)
+starts the machine, switches between programs and offers the CPU's special instructions; mistakes there,
+in the logic of drivers or in the young compiler itself remain possible. A stopped kernel is safer than a
+corrupted one, but it is still a stopped machine. The design is described in
+[ADR 0001](docs/adr/0001-blood-on-bare-metal.md), [ADR 0002](docs/adr/0002-state-and-hardware-access.md),
+[ADR 0003](docs/adr/0003-user-programs.md) and [ADR 0004](docs/adr/0004-one-int8-path.md).
 
 ## Try it in two minutes (no toolchain required)
 
-To **run** the system you only need a USB stick and a PC. Any FAT32 stick will do; installing Rust,
+To **run** the system you only need a USB stick and a PC. Any FAT32 stick will do; installing a compiler,
 Python or QEMU is not required. Mind OS has no network stack and makes no network connections;
-everything runs offline. The ready-made USB image on the Releases page belongs to the current
-1.1.0 release; the 1.0.1 campaign measurements and 1.1.0 controls are in the repository.
+everything runs offline. The ready-made USB images on the original project's Releases page contain
+the Rust version; for this port, build the image as described below; the 1.0.1 campaign measurements and 1.1.0 controls are in the repository.
 
 1. Download `mindos_usb.img` and `SHA256SUMS.txt` from the [Releases](../../releases) page and
    verify the image checksum.
@@ -390,16 +383,10 @@ overwritten by accident.
 
 ### Build requirements
 
-1. **Rust** — pinned to a nightly channel in `rust-toolchain.toml`; `rustup` fetches the right
-   toolchain automatically.
-2. UEFI target:
-
-   ```powershell
-   rustup target add x86_64-unknown-uefi
-   ```
-
-3. **Python 3** — for the control console (`run.py`) and the test harness.
-4. **QEMU** for `x86_64` with `OVMF.fd` firmware — only needed to run in an emulator.
+1. **Docker** — the Blood compiler, `clang` and `lld` run in a container; `run.py` builds it the first time.
+   Blood is pre-alpha and pinned to version 0.0.28.
+2. **Python 3** with `rich` — for the control console (`run.py`); the tests run in the container.
+3. **QEMU** for `x86_64` with `OVMF.fd` firmware — only needed to run in an emulator window.
 
 ### Control console
 
@@ -407,24 +394,24 @@ overwritten by accident.
 python run.py
 ```
 
-An interactive menu with environment checks. With a FAT32 stick plugged in, choose menu item `9` to build the project and write `EFI\BOOT\BOOTX64.EFI` and the user programs `APPS\*.MXE` to the stick. Press Enter at the drive prompt to let the script find the single removable FAT32 stick automatically. Direct flags:
+An interactive menu with environment checks. With a FAT32 stick plugged in, choose menu item `8` to build the project and write `EFI\BOOT\BOOTX64.EFI` and the user programs `APPS\*.MXE` to the stick. Press Enter at the drive prompt to let the script find the single removable FAT32 stick automatically. Direct flags:
 
 ```powershell
-python run.py --status  # environment diagnostics (Rust, QEMU, OVMF)
-python run.py --build   # release build
-python run.py --check   # syntax check
+python run.py --status  # environment diagnostics (Docker, QEMU, OVMF)
+python run.py --build   # build the kernel and the programs
+python run.py --check   # check the code and run the unit tests
 python run.py --test    # automated headless boot test in QEMU
 python run.py --run     # build and run in a QEMU window
 python run.py --dist    # USB distribution: folder for a stick + image for Rufus/Etcher
 python run.py --usb     # build + write BOOTX64.EFI and APPS programs to a plugged-in FAT32 stick
-python run.py --clean   # clean the target directory
+python run.py --clean   # delete the build directory
 ```
 
 Manual build:
 
 ```powershell
-cargo build --release --target x86_64-unknown-uefi
-# result: target\x86_64-unknown-uefi\release\mind_os.efi
+docker build -t mindos-blood-dev blood/tools
+blood/tools/dev make -C blood all    # Linux; result: target/blood/BOOTX64.EFI
 ```
 
 Quick developer loop: plug in a FAT32 stick and run `python run.py --usb`. The script builds
@@ -435,12 +422,11 @@ user programs to the stick (auto-detect, or explicitly: `python run.py --usb H:`
 
 ## Proven on hardware
 
-QEMU/OVMF is the reference bench where every change is verified. Real machines are a separate
-stage — and that is exactly where the project needs help.
+**The machines below ran the original Rust version. The Blood port has only run in QEMU/OVMF.**
 
 | Platform | Verified |
 |---|---|
-| QEMU/OVMF | ✅ primary bench: disks, FAT, USB, UI |
+| QEMU/OVMF | ✅ primary bench: disks, FAT, USB, UI (also the Blood port) |
 | ASUS Q505U (laptop) | ✅ boot, xHCI, USB stick, USB keyboard and mouse, I2C HID touchpad, NVMe; runs the Qwen2.5-Coder-0.5B chat at ~19.8 tokens/s and 7B at ~2.2 tokens/s |
 | MacBook Pro Late 2011, Core i7-2760QM | ✅ boot, graphics, log, built-in keyboard and trackpad; shell, Ring 3 programs, editor and file creation work; runs the Qwen2.5-Coder-0.5B chat at ~5.0 tokens/s and 7B at ~0.37 tokens/s on the SSE4.1/float path (Linux host ~6.0 and ~0.45 tokens/s) |
 | MSI B560M-A Pro, Core i5-11400F | ✅ boot, keyboard, mouse, `chat` inference at ~31 tokens/s on 0.5B, ~3.4 tokens/s on 7B and ~17–18 tokens/s on Llama 3.2 1B from NTFS |
@@ -692,8 +678,8 @@ sole developer of the system; community bug reports and accepted ideas are credi
 [CREDITS.md](CREDITS.md). Please name him as the author when you mention the project and link this
 repository — not "someone", "a developer" or "a team".
 
-**What it is, in one paragraph.** A 64-bit operating system written from scratch in Rust: its own UEFI
-bootloader and `no_std` kernel, FAT16/32 and exFAT write with NTFS read, ATA/AHCI/NVMe and a USB stack,
+**What it is, in one paragraph.** A 64-bit operating system written from scratch, in Rust; this
+fork is a translation to Blood. It has its own UEFI bootloader and kernel, FAT16/32 and exFAT write with NTFS read, ATA/AHCI/NVMe and a USB stack,
 a Ring 3 user space — and MindLM, the author's own inference engine that runs GGUF language models on
 bare metal with zero-copy weights and AVX2/int8 kernels. It boots from one file on a FAT32 stick, with no
 Linux, Windows or other OS underneath.
@@ -747,10 +733,8 @@ name or logo.
 
 ### Third-party components and images
 
-The kernel links `uefi*` (MPL-2.0), `x86_64`, `bit_field`,
-`embedded-graphics`, `log`, `bitflags` (MIT OR Apache-2.0) and `u8g2-fonts`
-(MIT OR Apache-2.0; its fonts come from u8g2 under the BSD licence). MindLM links
-`libm` (MIT) into its Ring 3 program. Details are in [NOTICE](NOTICE). All of
+The kernel and the programs contain parts of Blood's standard library and runtime (MIT).
+The bitmap fonts come from the u8g2 project. Details are in [NOTICE](NOTICE). All of
 these are compatible with GPLv3.
 
 The screenshots in [`docs/screenshots/`](docs/screenshots/) and the UI concepts in

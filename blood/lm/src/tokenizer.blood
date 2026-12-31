@@ -54,7 +54,6 @@ pub enum TokenizerError {
     MissingMergeResult(str)
 }
 
-// From the Rust `From` impl.
 pub fn TokenizerError.from_GgufError(move error: lm.gguf.GgufError) -> TokenizerError {
     TokenizerError.Gguf(error)
 }

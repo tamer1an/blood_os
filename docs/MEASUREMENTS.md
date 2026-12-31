@@ -1,5 +1,8 @@
 # Measurement protocol
 
+> These are measurements of the original Rust version, with its commands and paths. The Blood port in this
+> repository has not been measured on these machines; see [REPRODUCE](REPRODUCE.md).
+
 This document defines how the numbers in `docs/PAPER.md` and in the README are produced. The 1.0.1
 campaign series come first, followed by the separate 1.1.0 control check; the earlier
 battery-disconnected MacBook runs and the pilot observations are retained at the end as historical

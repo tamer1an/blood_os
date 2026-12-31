@@ -27,19 +27,16 @@ impl std.Show for ModelError {
     }
 }
 
-// From the Rust `From` impl.
 pub fn ModelError.from_GgufError(move error: lm.gguf.GgufError) -> ModelError {
     ModelError.Gguf(error)
 }
 
 
-// From the Rust `From` impl.
 pub fn ModelError.from_ConfigError(move error: lm.model.config.ConfigError) -> ModelError {
     ModelError.Config(error)
 }
 
 
-// From the Rust `From` impl.
 pub fn ModelError.from_TensorError(move error: lm.tensor.TensorError) -> ModelError {
     ModelError.Tensor(error)
 }

@@ -23,13 +23,11 @@ impl std.Show for TensorError {
     }
 }
 
-// From the Rust `From` impl.
 pub fn TensorError.from_GgufError(move error: lm.gguf.GgufError) -> TensorError {
     TensorError.Gguf(error)
 }
 
 
-// From the Rust `From` impl.
 pub fn TensorError.from_QuantError(move error: lm.quant.QuantError) -> TensorError {
     TensorError.Quant(error)
 }

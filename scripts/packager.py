@@ -113,8 +113,8 @@ APPS/CHAT.MXE             Локальний AI-чат на MindLM: chat qwen
 """
 
 
-def package_usb(config: ProjectConfig, release: bool = True) -> bool:
-    src_efi = config.efi_binary(release=release)
+def package_usb(config: ProjectConfig) -> bool:
+    src_efi = config.efi_binary()
     if not src_efi.is_file():
         log_error(f"File {src_efi} was not found. Build the project first.")
         return False
@@ -133,8 +133,8 @@ def package_usb(config: ProjectConfig, release: bool = True) -> bool:
         return False
 
 
-def package_usb_image(config: ProjectConfig, release: bool = True) -> bool:
-    src_efi = config.efi_binary(release=release)
+def package_usb_image(config: ProjectConfig) -> bool:
+    src_efi = config.efi_binary()
     if not src_efi.is_file():
         log_error(f"File {src_efi} was not found. Build the project first.")
         return False
@@ -148,8 +148,8 @@ def package_usb_image(config: ProjectConfig, release: bool = True) -> bool:
         return False
 
 
-def package_assets(config: ProjectConfig, release: bool = True) -> bool:
-    src_efi = config.efi_binary(release=release)
+def package_assets(config: ProjectConfig) -> bool:
+    src_efi = config.efi_binary()
     if not src_efi.is_file():
         log_error(f"File {src_efi} was not found. Build the project first.")
         return False
@@ -177,11 +177,11 @@ def package_assets(config: ProjectConfig, release: bool = True) -> bool:
         return False
 
 
-def package_all(config: ProjectConfig, release: bool = True) -> bool:
+def package_all(config: ProjectConfig) -> bool:
     return (
-        package_usb(config, release=release)
-        and package_usb_image(config, release=release)
-        and package_assets(config, release=release)
+        package_usb(config)
+        and package_usb_image(config)
+        and package_assets(config)
     )
 
 
@@ -234,7 +234,7 @@ def _deploy_program(source: Path, destination: Path) -> bool:
 
 
 def deploy_usb(config: ProjectConfig, letter: str | None = None) -> bool:
-    src_efi = config.efi_binary(release=True)
+    src_efi = config.efi_binary()
     if not src_efi.is_file():
         log_error(f"File {src_efi} was not found. Build the project first (--build).")
         return False

@@ -1,6 +1,6 @@
 # Spec: Mind OS in Blood — V1
 
-Status: in progress. Approval gate: the owner of this fork approved the work up front and asked for
+Status: implemented in December 2026; only tested in QEMU. Approval gate: the owner of this fork approved the work up front and asked for
 no pauses, so the per-phase review stops of the workflow are waived. Everything else applies.
 
 ## Objective
@@ -31,7 +31,6 @@ the way. Original authorship, licence and notices stay.
     blood/<module>  one Blood namespace directory per module of the capability map
     blood/tools/    container, clang wrapper, boot test
     spec/ tasks/    this spec, the capability map, plan and task list
-    src/ common/ user/ vendor/   Rust original: the reference until cutover, then removed
 
 ## Code style
 
@@ -50,7 +49,7 @@ the way. Original authorship, licence and notices stay.
 
 ## Boundaries
 
-- Always: tests and boot test before each commit; keep the Rust build working until cutover.
+- Always: tests and boot test before each commit.
 - Ask first: pushing, opening pull requests, contacting the original author.
 - Never: weaken a test to get a pass; claim hardware support that only QEMU has shown.
 
@@ -60,6 +59,8 @@ the way. Original authorship, licence and notices stay.
 2. The image boots under OVMF to the `mind>` shell; the README command set works.
 3. FAT16/32, exFAT and NTFS tests pass; AHCI, NVMe, ATA and USB disks work in QEMU.
 4. MindLM loads the test GGUF and produces the same tokens as the Rust engine.
+   Result: met for the test GGUF and short greedy answers. Long answers of real models can differ, because the integer
+   kernels round differently (ADR 0004).
 5. Every finding in `docs/SECURITY-AUDIT.md` is fixed with a test, or listed as accepted with a reason.
 
 ## Out of scope (deferred)

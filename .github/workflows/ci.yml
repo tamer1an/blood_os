@@ -5,26 +5,60 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
-      - name: Install pinned toolchain from rust-toolchain.toml
-        run: rustup show
+      - name: Toolchain container (Blood is pinned by version and checksum)
+        run: docker build -t mindos-blood-dev blood/tools
 
-      - name: Add UEFI target
-        run: rustup target add x86_64-unknown-uefi
+      - name: Check, unit tests and fuzzing
+        run: blood/tools/dev make -C blood test
 
-      - name: Build kernel (release)
-        run: cargo build --release
+      - name: Build the kernel and the programs
+        run: blood/tools/dev make -C blood all
 
-      - name: Verify the EFI binary exists
-        run: test -f target/x86_64-unknown-uefi/release/mind_os.efi
+      - name: Tooling, image and source rule tests
+        run: blood/tools/dev python3 -m pytest tests -q -p no:cacheprovider
 
-      - name: Python tooling tests
-        run: |
-          python3 -m pip install --upgrade pip pytest
-          python3 -m pytest tests -q
+      - name: Boot in QEMU
+        run: blood/tools/dev make -C blood boot-test
+
+  vm:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Let the tests use KVM
+        run: sudo chmod 666 /dev/kvm || true
+
+      - name: Toolchain container
+        run: docker build -t mindos-blood-dev blood/tools
+
+      - name: Use the system in QEMU
+        run: blood/tools/dev make -C blood vm-test
+
+      - name: Keep the screenshots of a failed run
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vm
+          path: |
+            target/blood/vm/**/*.png
+            target/blood/vm/*.txt

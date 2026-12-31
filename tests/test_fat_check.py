@@ -8,10 +8,9 @@ from scripts.mkfat_image import build_image
 
 def make_image(tmp_path: Path, efi_size: int = 600 * 1024, extra=()) -> bytes:
     config = ProjectConfig(root_dir=tmp_path)
-    release = config.target_dir / "release"
-    release.mkdir(parents=True, exist_ok=True)
+    config.target_dir.mkdir(parents=True, exist_ok=True)
     payload = bytes((i * 7 + 13) % 256 for i in range(efi_size))
-    (release / "mind_os.efi").write_bytes(payload)
+    config.efi_binary().write_bytes(payload)
     image_path = tmp_path / "fat.img"
     build_image(image_path, config, extra=list(extra))
     return image_path.read_bytes()

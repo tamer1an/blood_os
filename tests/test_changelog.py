@@ -1,11 +1,10 @@
 import re
 from pathlib import Path
 
-from tests.rust_unit import ROOT
-
+ROOT = Path(__file__).resolve().parents[1]
 CHANGELOG = ROOT / "CHANGELOG.md"
 FEATURES = ROOT / "FEATURES.md"
-CARGO = ROOT / "Cargo.toml"
+PACKAGE = ROOT / "blood" / "os" / "package.blood"
 
 VERSION_HEADING = re.compile(r"(?m)^## (\d+\.\d+\.\d+)\b")
 ANY_HEADING = re.compile(r"(?m)^## .+$")
@@ -26,8 +25,8 @@ def changelog_versions() -> list[str]:
 
 
 def manifest_version() -> str:
-    text = CARGO.read_text(encoding="utf-8")
-    return re.search(r'(?m)^version = "([^"]+)"', text).group(1)
+    text = PACKAGE.read_text(encoding="utf-8")
+    return re.search(r'(?m)^\s*version: "([^"]+)"', text).group(1)
 
 
 def test_newest_changelog_version_matches_manifest() -> None:

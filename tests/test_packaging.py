@@ -7,8 +7,7 @@ from scripts.packager import _deploy_program
 
 def test_demo_files_include_every_user_program(tmp_path: Path) -> None:
     config = ProjectConfig(root_dir=tmp_path)
-    target = tmp_path / "target"
-    target.mkdir()
+    config.user_program.parent.mkdir(parents=True)
     expected = {}
     for name, attribute in USER_PROGRAMS:
         program = getattr(config, attribute)
@@ -23,8 +22,7 @@ def test_demo_files_include_every_user_program(tmp_path: Path) -> None:
 
 def test_release_files_skip_test_fixtures(tmp_path: Path) -> None:
     config = ProjectConfig(root_dir=tmp_path)
-    target = tmp_path / "target"
-    target.mkdir()
+    config.user_program.parent.mkdir(parents=True)
     for _, attribute in USER_PROGRAMS:
         getattr(config, attribute).write_bytes(b"PROGRAM")
 

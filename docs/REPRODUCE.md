@@ -1,5 +1,9 @@
 # Reproducing Mind OS
 
+> This fork is a port from Rust to Blood. The published numbers belong to the Rust version; to reproduce them
+> exactly, use the [original repository](https://github.com/AndriiDiakun/mind_os). The port was only measured in
+> passing: on one AVX2 machine its host tool reached about 87% of the Rust one's speed on the 0.5B model.
+
 The steps below rebuild Mind OS, run the test bench and repeat the measurement procedure behind the
 numbers in the README and `docs/PAPER.md`. The full protocol, per-run values, environments and
 limitations are in `docs/MEASUREMENTS.md`; raw machine log files from the campaign are not included
@@ -7,24 +11,18 @@ in this repository. Mind OS is a single UEFI file; nothing else is installed on 
 
 ## 1. Toolchain
 
-- Rust, pinned by `rust-toolchain.toml` (`rustup` installs it automatically);
-- the UEFI target:
-
-  ```powershell
-  rustup target add x86_64-unknown-uefi
-  ```
-
-- Python 3 for `run.py` and the test harness;
+- Docker, for the container with Blood 0.0.28, `clang` and `lld` (`blood/tools/Dockerfile`; `run.py` builds it);
+- Python 3 with `rich` for `run.py`;
 - QEMU for `x86_64` with `OVMF.fd` — only for the emulator bench.
 
 ## 2. Build
 
 ```powershell
-python run.py --status   # Rust, QEMU and OVMF present?
-python run.py --build    # release build
+python run.py --status   # Docker, QEMU and OVMF present?
+python run.py --build    # kernel and programs
 ```
 
-Result: `target\x86_64-unknown-uefi\release\mind_os.efi` — the whole operating system, about 2 MB.
+Result: `target/blood/BOOTX64.EFI` — the whole operating system, about 4 MB.
 The build stamp (`BUILD: mind_os <hash> <time>`) is printed at boot and written to `BOOT.LOG`, so a
 log always identifies the build it came from.
 
@@ -35,7 +33,9 @@ python run.py --test              # headless boot test, writes ✅ SUCCESS
 python run.py --run               # interactive window
 python -m scripts.ui_probe        # scripted user-session frames into target/ui_probe/
 python -m scripts.ui_probe --recovery
-python -m pytest tests/           # unit and image tests
+python run.py --check             # unit tests
+blood/tools/dev python3 -m pytest tests          # tooling and image tests (Linux)
+blood/tools/dev make -C blood vm-test            # every VM scenario (Linux, takes long)
 ```
 
 The QEMU bench is the reference for every change: disks (ATA, AHCI, NVMe), FAT/exFAT/NTFS images, USB
@@ -98,30 +98,18 @@ off; other models without thinking report that thinking is not supported.
 with the prompt, response, prefill, generated tokens, speed, context and ids; create the folder first
 with `mkdir LOGS`.
 
-**Host arm (same engine).** Build the included `mindlm-host` harness from the same `mindlm-core`
-sources, enable the integer kernels and run the same prompt and settings:
+**Host arm (same engine).** Build the `mindlm` tool from the same engine sources and run the same prompt and
+settings:
 
-```powershell
-cargo build --release --manifest-path vendor\mindlm-host\Cargo.toml --target x86_64-pc-windows-msvc
-$env:MINDOS_LM_INT8 = "all"
-.\vendor\mindlm-host\target\x86_64-pc-windows-msvc\release\mindlm-host.exe chat QWEN.GGUF --max-tokens 128 --temperature 0 --seed 42 --repeat-penalty 1.3 --repeat-last-n 96 --ctx 2048 --ids "Write a Rust function that adds two numbers"
+```sh
+blood/tools/dev make -C blood "$PWD/target/blood/mindlm"
+target/blood/mindlm chat QWEN.GGUF --max-tokens 128 --temperature 0 --seed 42 --repeat-penalty 1.3 --repeat-last-n 96 --ctx 2048 --ids "Write a Rust function that adds two numbers"
 ```
 
-`MINDOS_LM_INT8=off` (or unset) gives the float control; `--ids` prints token ids for the equivalence
-check. Record the binary SHA-256, size and `backend` line with every run. The harness source is in
-`vendor/mindlm-host`; it is not part of the `mind_os.efi` boot image. The repository's
-`.cargo/config.toml` selects the `x86_64-unknown-uefi` target for Mind OS, so pass the host target
-explicitly (on Linux use `--target x86_64-unknown-linux-gnu` and the matching
-`vendor/mindlm-host/target/x86_64-unknown-linux-gnu/release/mindlm-host` binary).
-
-**Host microbenchmark.** With the AVX2 backend and the same built harness, compare identical byte
-streams across float and int8 kernels:
-
-```powershell
-.\vendor\mindlm-host\target\x86_64-pc-windows-msvc\release\mindlm-host.exe microbench --mib 128 --runs 5 --passes 4
-```
-
-The tool prints TSV rows with mean/min/max milliseconds, GB/s, ns/block and int8 speedup per type.
+It is built for CPUs with AVX2; `MINDLM_CPU=generic` after `make` builds it for any x86-64. `--ids` prints token
+ids for the equivalence check. Its other commands (`inspect`, `scan`, `dequant`, `tensor`, `tokenize`,
+`logits`) show what is in a model file and what the engine makes of it. The integer kernels round differently
+from the Rust ones, so token ids of long answers can differ from the published ones.
 
 **Reference arm (Ollama/llama.cpp).** CPU-only, one thread, `/api/generate` with `num_gpu: 0`,
 `num_thread: 1`, `num_predict: 128`, `num_ctx: 2048`, `temperature: 0`, `seed: 42`,
@@ -200,5 +188,5 @@ valuable contribution.
   SHA-256 values were not recorded separately; the saved Ollama logs have no backend/GPU flag and
   no `ollama ps` snapshot; the exact upstream model revision, bundled llama.cpp commit and some
   active CPU frequencies and temperatures were not logged. For future series record
-  `rustc -Vv`, `cargo --version`, the built binary SHA-256 and size, the model SHA-256, and
+  the Blood version (`blood --version`), the built binary SHA-256 and size, the model SHA-256, and
   `ollama ps` or the server log with each machine's environment notes.

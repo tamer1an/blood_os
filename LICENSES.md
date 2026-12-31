@@ -5,11 +5,11 @@ same thing, and images are not code.
 
 | Material | Licence | File |
 |---|---|---|
-| Source code (`src/`, `common/`, `user/`, `scripts/`, `build_support/`, `tests/`, `vendor/`, `run.py`, `build.rs`) | GNU GPL v3.0 only | [LICENSE](LICENSE) |
-| Documentation and text (`README.md`, `README.uk.md`, `FEATURES.md`, `CHANGELOG.md`, `CREDITS.md`, `NOTICE`, `CITATION.cff`, `.zenodo.json`, `llms.txt`, `docs/INTERNALS.md`, `docs/MEASUREMENTS.md`, `docs/REPRODUCE.md`, `docs/mind-os-vision-*.md`) | GNU GPL v3.0 only | [LICENSE](LICENSE) |
+| Source code (`blood/`, `scripts/`, `tests/`, `run.py`) | GNU GPL v3.0 only | [LICENSE](LICENSE) |
+| Documentation and text (`README.md`, `README.uk.md`, `FEATURES.md`, `CHANGELOG.md`, `CREDITS.md`, `NOTICE`, `CITATION.cff`, `.zenodo.json`, `llms.txt`, `docs/INTERNALS.md`, `docs/MEASUREMENTS.md`, `docs/REPRODUCE.md`, `docs/SECURITY-AUDIT.md`, `docs/adr/`, `docs/mind-os-vision-*.md`) | GNU GPL v3.0 only | [LICENSE](LICENSE) |
 | Technical report (`docs/PAPER.md`) | CC BY 4.0 | this file |
 | Images: UI concepts (`docs/concepts/`), screenshots and photos (`docs/screenshots/`) | CC BY 4.0 | this file |
-| Third-party crates | MPL-2.0, MIT OR Apache-2.0 or MIT | [NOTICE](NOTICE) |
+| Blood runtime, bitmap fonts | MIT; public domain and SIL OFL 1.1 | [NOTICE](NOTICE) |
 
 ## Code — GPL-3.0-only
 

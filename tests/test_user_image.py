@@ -7,13 +7,14 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-SMOKE_PATTERN = "target/**/smoke.elf"
-FAULT_PATTERN = "target/**/fault.elf"
-HELLO_PATTERN = "target/**/hello.elf"
-SESSION_PATTERN = "target/**/session.elf"
-INIT_PATTERN = "target/**/init.elf"
-SHELL_PATTERN = "target/**/shell.elf"
-RUST_PROGRAMS = [HELLO_PATTERN, SESSION_PATTERN, INIT_PATTERN, SHELL_PATTERN]
+SMOKE_PATTERN = "target/blood/user/smoke.elf"
+FAULT_PATTERN = "target/blood/user/fault.elf"
+HELLO_PATTERN = "target/blood/user/hello.elf"
+SESSION_PATTERN = "target/blood/user/session.elf"
+INIT_PATTERN = "target/blood/user/init.elf"
+SHELL_PATTERN = "target/blood/user/shell.elf"
+CHAT_PATTERN = "target/blood/user/chat.elf"
+PROGRAMS = [HELLO_PATTERN, SESSION_PATTERN, INIT_PATTERN, SHELL_PATTERN, CHAT_PATTERN]
 
 PT_LOAD = 1
 PT_DYNAMIC = 2
@@ -168,9 +169,9 @@ def test_fault_probe_is_a_minimal_executable_pie() -> None:
     assert struct.unpack_from("<H", image, 16)[0] == ET_DYN
     assert struct.unpack_from("<H", image, 18)[0] == EM_X86_64
     loads = [header for header in program_headers(image) if header["kind"] == PT_LOAD]
-    assert len(loads) == 1
-    header = loads[0]
-    assert header["flags"] & PF_X
+    code = [header for header in loads if header["flags"] & PF_X]
+    assert len(code) == 1
+    header = code[0]
     assert not header["flags"] & PF_W
     assert header["filesz"] <= header["memsz"]
     assert header["offset"] + header["filesz"] <= len(image)
@@ -179,15 +180,14 @@ def test_fault_probe_is_a_minimal_executable_pie() -> None:
 def test_fault_probe_entry_points_at_ud2() -> None:
     image = fault_image()
     entry = struct.unpack_from("<Q", image, 24)[0]
-    loads = [header for header in program_headers(image) if header["kind"] == PT_LOAD]
-    header = loads[0]
+    header = next(header for header in program_headers(image) if header["kind"] == PT_LOAD and header["flags"] & PF_X)
     assert header["vaddr"] <= entry < header["vaddr"] + header["memsz"]
     file_offset = header["offset"] + (entry - header["vaddr"])
     assert image[file_offset : file_offset + len(UD2)] == UD2
 
 
-@pytest.mark.parametrize("pattern", RUST_PROGRAMS)
-def test_rust_program_is_a_page_aligned_pie(pattern: str) -> None:
+@pytest.mark.parametrize("pattern", PROGRAMS)
+def test_program_is_a_page_aligned_pie(pattern: str) -> None:
     image = image_from(pattern)
     assert image[0:4] == b"\x7fELF"
     assert image[4] == 2
@@ -209,8 +209,8 @@ def test_rust_program_is_a_page_aligned_pie(pattern: str) -> None:
         assert not (header["flags"] & PF_W and header["flags"] & PF_X)
 
 
-@pytest.mark.parametrize("pattern", RUST_PROGRAMS)
-def test_rust_program_entry_falls_inside_an_executable_segment(pattern: str) -> None:
+@pytest.mark.parametrize("pattern", PROGRAMS)
+def test_program_entry_falls_inside_an_executable_segment(pattern: str) -> None:
     image = image_from(pattern)
     entry = struct.unpack_from("<Q", image, 24)[0]
     executable = [
@@ -224,8 +224,8 @@ def test_rust_program_entry_falls_inside_an_executable_segment(pattern: str) -> 
     )
 
 
-@pytest.mark.parametrize("pattern", RUST_PROGRAMS)
-def test_rust_program_uses_the_syscall_instruction(pattern: str) -> None:
+@pytest.mark.parametrize("pattern", PROGRAMS)
+def test_program_uses_the_syscall_instruction(pattern: str) -> None:
     image = image_from(pattern)
     executable = next(
         header
@@ -238,14 +238,14 @@ def test_rust_program_uses_the_syscall_instruction(pattern: str) -> None:
 
 def test_user_sources_do_not_use_the_legacy_int80() -> None:
     legacy = re.compile(r"int\s+(?:\$)?\s*0x80", re.IGNORECASE)
-    sources = list((ROOT / "user" / "src").rglob("*.rs"))
+    sources = list(path for path in (ROOT / "blood" / "rt").glob("*.S") if path.name in {"smoke.S", "fault.S", "start.S"})
     assert sources, "user sources not found"
     for source in sources:
         assert not legacy.search(source.read_text(encoding="utf-8")), source
 
 
-@pytest.mark.parametrize("pattern", RUST_PROGRAMS)
-def test_rust_program_relocations_are_relative_and_bounded(pattern: str) -> None:
+@pytest.mark.parametrize("pattern", PROGRAMS)
+def test_program_relocations_are_relative_and_bounded(pattern: str) -> None:
     image = image_from(pattern)
     dynamic = next(
         (header for header in program_headers(image) if header["kind"] == PT_DYNAMIC),

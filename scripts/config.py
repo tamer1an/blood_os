@@ -19,12 +19,11 @@ APPS_DIR = "APPS"
 @dataclass(frozen=True)
 class ProjectConfig:
     root_dir: Path
-    target_triple: str = "x86_64-unknown-uefi"
     esp_dir_name: str = "esp"
 
     @property
     def target_dir(self) -> Path:
-        return self.root_dir / "target" / self.target_triple
+        return self.root_dir / "target" / "blood"
 
     @property
     def esp_dir(self) -> Path:
@@ -36,31 +35,31 @@ class ProjectConfig:
 
     @property
     def user_program(self) -> Path:
-        return self.root_dir / "target" / "smoke.elf"
+        return self.target_dir / "user" / "smoke.elf"
 
     @property
     def fault_program(self) -> Path:
-        return self.root_dir / "target" / "fault.elf"
+        return self.target_dir / "user" / "fault.elf"
 
     @property
     def hello_program(self) -> Path:
-        return self.root_dir / "target" / "hello.elf"
+        return self.target_dir / "user" / "hello.elf"
 
     @property
     def session_program(self) -> Path:
-        return self.root_dir / "target" / "session.elf"
+        return self.target_dir / "user" / "session.elf"
 
     @property
     def init_program(self) -> Path:
-        return self.root_dir / "target" / "init.elf"
+        return self.target_dir / "user" / "init.elf"
 
     @property
     def shell_program(self) -> Path:
-        return self.root_dir / "target" / "shell.elf"
+        return self.target_dir / "user" / "shell.elf"
 
     @property
     def chat_program(self) -> Path:
-        return self.root_dir / "target" / "chat.elf"
+        return self.target_dir / "user" / "chat.elf"
 
     @property
     def ahci_disk_image(self) -> Path:
@@ -90,18 +89,11 @@ class ProjectConfig:
     def boot_efi_file(self) -> Path:
         return self.boot_dir / "BOOTX64.EFI"
 
-    def efi_binary(self, release: bool = True) -> Path:
-        profile = "release" if release else "debug"
-        return self.target_dir / profile / "mind_os.efi"
+    def efi_binary(self) -> Path:
+        return self.target_dir / "BOOTX64.EFI"
 
-    def find_cargo(self) -> Path | None:
-        return self._find_tool("cargo", [Path.home() / ".cargo" / "bin" / "cargo.exe"])
-
-    def find_rustc(self) -> Path | None:
-        return self._find_tool("rustc", [Path.home() / ".cargo" / "bin" / "rustc.exe"])
-
-    def find_rustup(self) -> Path | None:
-        return self._find_tool("rustup", [Path.home() / ".cargo" / "bin" / "rustup.exe"])
+    def find_docker(self) -> Path | None:
+        return self._find_tool("docker", [Path("C:/Program Files/Docker/Docker/resources/bin/docker.exe")])
 
     def find_qemu(self) -> Path | None:
         env_val = os.environ.get("QEMU_PATH")
@@ -130,6 +122,7 @@ class ProjectConfig:
             Path("C:/dev/software/qemu/OVMF.fd"),
             Path("C:/dev/qemu/OVMF.fd"),
             Path("C:/Program Files/qemu/share/OVMF.fd"),
+            Path("/usr/share/ovmf/OVMF.fd"),
         ])
         for cand in candidates:
             if cand.is_file():

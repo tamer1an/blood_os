@@ -259,8 +259,8 @@ def test_old_cpu():
 
 
 def test_real_model():
-    """The kernel's answer is the host tool's. Needs a model in target/blood/models."""
-    model = OUT / "models" / "smollm2-135m-q4_k_m.gguf"
+    """The kernel's answer is the host tool's. Needs a model in target/models."""
+    model = OUT.parent / "models" / "smollm2-135m-q4_k_m.gguf"
     if not model.exists():
         print(f"skip real_model: no {model}")
         return
@@ -269,7 +269,7 @@ def test_real_model():
     question = "What is the capital of France?"
     lines = [("chat smol -v -i --bench -n 24 -l chat.log", 8), (question, 12 if KVM else 60), ("exit", 6)]
     log = talk("real_model", path, lines, memory="1G")
-    answer = run(OUT / "mindlm", "chat", model, "-n", "24", question)
+    answer = run(OUT / "mindlm", "chat", model, "--ids", "-n", "24", question)
     expected = [line.split(":")[1].strip() for line in answer.splitlines() if line.startswith("ids")][0]
     assert f"ids: {expected}\n" in log, (expected, log)
 

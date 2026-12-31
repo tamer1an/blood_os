@@ -4,7 +4,7 @@ ARG BLOOD_VERSION=0.0.28
 ARG BLOOD_SHA256=6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates clang-19 curl dosfstools exfatprogs git libc6-dev lld-19 llvm-19 make mtools musl-dev ntfs-3g ovmf \
-      python3 python3-pil python3-pytest qemu-system-x86 \
+      python3 python3-pil python3-pytest python3-rich qemu-system-x86 \
  && rm -rf /var/lib/apt/lists/* \
  && ln -s /usr/bin/lld-link-19 /usr/local/bin/lld-link \
  && ln -s /usr/bin/ld.lld-19 /usr/local/bin/ld.lld \

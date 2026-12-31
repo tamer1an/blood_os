@@ -74,9 +74,8 @@ small programs. It is not a replacement for Windows, macOS or Linux yet.
 - Programs run separately from the system core and cannot read or change its memory.
 - A program cannot run memory it has just written, and each launch is placed at a random address so programs do not share fixed locations.
 - Every program has its own number, memory and open files.
-- A program starts with the same system rights as the shell, so run only trusted programs; it can
-  give up rights it no longer needs, and restarting or powering off is checked against a dedicated
-  right.
+- A program may set up the terminal, but not restart or power off the machine; only the shell has those
+  rights. It can read and write the same files as the shell, so run only trusted programs.
 - Each program's calculations stay separate when the system switches between programs.
 - Several programs can run at once and share processor time, so a program that never finishes cannot
   freeze the shell.

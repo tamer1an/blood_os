@@ -1,4 +1,4 @@
-# Run through blood/tools/dev from the repository root: make -C blood [build|test|boot-test]
+# Run through blood/tools/dev from the repository root: make -C blood [build|all|test|boot-test|vm-test]
 ROOT := $(abspath ..)
 OUT := $(ROOT)/target/blood
 CC := clang-19 --target=x86_64-unknown-windows
@@ -13,8 +13,10 @@ PROGRAMS := smoke fault hello session init shell
 DISK_PROGRAMS := $(OUT)/user/hello.elf $(OUT)/user/session.elf $(OUT)/user/chat.elf
 CARRIED := $(PROGRAMS:%=$(OUT)/user/%.elf) $(OUT)/user/none
 
-.PHONY: build test boot-test vm-test clean
+.PHONY: build all test boot-test vm-test clean
 build: $(OUT)/BOOTX64.EFI
+# With the programs that go on the disk.
+all: build $(DISK_PROGRAMS)
 
 $(OUT)/%.obj: rt/%.c
 	@mkdir -p $(OUT)

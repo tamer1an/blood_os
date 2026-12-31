@@ -11,8 +11,8 @@ AHCI_MARKER = ("AHCI.TXT", b"Read via the AHCI driver, not ATA PIO.\n")
 NVME_MARKER = ("NVME.TXT", b"Read via the NVMe polling driver, drive C.\n")
 
 
-def prepare_boot_disk(config: ProjectConfig, release: bool = True) -> bool:
-    src_efi = config.efi_binary(release=release)
+def prepare_boot_disk(config: ProjectConfig) -> bool:
+    src_efi = config.efi_binary()
     if not src_efi.is_file():
         log_error(f"File {src_efi} was not found. Build the project first.")
         return False
@@ -28,8 +28,8 @@ def prepare_boot_disk(config: ProjectConfig, release: bool = True) -> bool:
         return False
 
 
-def prepare_esp_disk(config: ProjectConfig, release: bool = True) -> bool:
-    src_efi = config.efi_binary(release=release)
+def prepare_esp_disk(config: ProjectConfig) -> bool:
+    src_efi = config.efi_binary()
     if not src_efi.is_file():
         log_error(f"File {src_efi} was not found. Build the project first.")
         return False
@@ -55,7 +55,6 @@ def prepare_esp_disk(config: ProjectConfig, release: bool = True) -> bool:
 
 def qemu_command(
     config: ProjectConfig,
-    release: bool = True,
     headless: bool = False,
 ) -> list[str] | None:
     qemu = config.find_qemu()
@@ -80,7 +79,7 @@ def qemu_command(
         ])
     else:
         log_warning("OVMF.fd was not found; trying a direct -drive boot.")
-        cmd.extend(["-drive", f"format=raw,file={config.efi_binary(release=release)}"])
+        cmd.extend(["-drive", f"format=raw,file={config.efi_binary()}"])
     if headless:
         cmd.extend(["-display", "none"])
     return cmd
@@ -98,11 +97,10 @@ def stop_qemu(proc: subprocess.Popen) -> None:
 
 def launch_qemu(
     config: ProjectConfig,
-    release: bool = True,
     headless: bool = False,
     timeout_sec: int | None = None,
 ) -> bool:
-    cmd = qemu_command(config, release=release, headless=headless)
+    cmd = qemu_command(config, headless=headless)
     if cmd is None:
         return False
     log_step("Starting QEMU virtual machine")
@@ -142,9 +140,9 @@ def wait_for_boot_log(config: ProjectConfig, proc: subprocess.Popen, timeout_sec
 
 def run_system_test(config: ProjectConfig, timeout_sec: int = 120) -> bool:
     log_step("Running automated Bare Metal OS boot test")
-    if not prepare_boot_disk(config, release=True):
+    if not prepare_boot_disk(config):
         return False
-    cmd = qemu_command(config, release=True, headless=True)
+    cmd = qemu_command(config, headless=True)
     if cmd is None:
         return False
     log_step("Starting QEMU virtual machine")
