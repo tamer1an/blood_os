@@ -64,3 +64,9 @@ test "dropping nothing succeeds" {
     assert caps == CapSet.all_()
 }
 
+
+test "a started program gets the terminal at most" {
+    assert CapSet.all_().for_child().bits() == CAP_SYS_TTY_CONFIG
+    assert CapSet.from_bits(CAP_SYS_BOOT).for_child().bits() == 0
+    assert CapSet.from_bits(0).for_child().bits() == 0
+}

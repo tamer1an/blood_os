@@ -258,3 +258,40 @@ test "a single page region disappears when reserved" {
     }
 }
 
+
+test "programs cannot take the kernel's reserve" {
+    provide { hw.Hw } {
+        let arena = Arena.large()
+        let allocator = allocator_of(arena)
+        let reserve = arena.pages / RESERVE_SHARE
+        let taken: Vec<u64> = Vec.new()
+        while allocator.allocate_user_frame() is .Some(frame) {
+            taken.push(frame)
+        }
+        assert taken.len() == arena.pages - reserve
+        assert allocator.user_free() == 0
+        assert allocator.allocate_user_large_page().is_none()
+        for _ in 0..reserve {
+            assert allocator.allocate_frame().is_some()
+        }
+        assert allocator.allocate_frame().is_none()
+        for frame in taken {
+            assert allocator.deallocate_frame(frame)
+        }
+        assert allocator.allocate_user_frame().is_some()
+        arena.release()
+    }
+}
+
+test "a large page for a program leaves the reserve alone" {
+    provide { hw.Hw } {
+        let arena = Arena.large()
+        let allocator = allocator_of(arena)
+        for _ in 0..LARGE_PAGES - 1 {
+            assert allocator.allocate_user_large_page().is_some()
+        }
+        assert allocator.allocate_user_large_page().is_none()
+        assert allocator.allocate_large_page().is_some()
+        arena.release()
+    }
+}

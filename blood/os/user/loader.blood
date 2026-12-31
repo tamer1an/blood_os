@@ -233,7 +233,7 @@ priv fn merge_permissions(mut pages: [Page], ranges: [(u64, u64, u32)]) -> Resul
 /// Gives every page zeroed memory. After a failure some pages have it: `release_pages`.
 pub fn allocate_frames(mut pages: [Page]) -> bool needs { hw.Hw } {
     for i in 0..pages.len() {
-        let .Some(frame) = os.memory.allocate_zeroed_frame() else {
+        let .Some(frame) = os.memory.allocate_user_frame() else {
             return false
         }
         pages[i].frame = frame

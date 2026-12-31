@@ -32,6 +32,12 @@ pub fn CapSet.bits(this: CapSet) -> u64 {
     this.f0
 }
 
+/// What a program started by this one may do. Programs come from disks anyone can write to, so they
+/// get the terminal and never the machine: no restart, no raw drives.
+pub fn CapSet.for_child(this: CapSet) -> CapSet {
+    CapSet { f0: this.f0 & CAP_SYS_TTY_CONFIG }
+}
+
 pub fn CapSet.contains(this: CapSet, capability: u64) -> bool {
     capability != 0 && this.f0 & capability == capability
 }

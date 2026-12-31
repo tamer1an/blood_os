@@ -6,6 +6,9 @@ pub const BUTTON_MASK: u8 = 0x07
 
 priv const MOUSE_SATURATION: i32 = 127
 
+/// No mouse moves further in one report. A descriptor may claim 32 bits, and sums of those overflow.
+priv const REPORT_LIMIT: i32 = 32767
+
 pub struct MouseBatch {
     pub dx: i32
     pub dy: i32
@@ -31,20 +34,25 @@ pub fn MouseBatch.push_boot_report(mut this: MouseBatch, report: [u8]) {
     this.push_motion(dx, dy, wheel)
 }
 
+priv fn limited(value: i32) -> i32 {
+    std.num.max(-REPORT_LIMIT, std.num.min(value, REPORT_LIMIT))
+}
+
 pub fn MouseBatch.push_motion(mut this: MouseBatch, dx: i32, dy: i32, wheel: i32) {
-    this.dx += dx
-    this.dy += dy
-    this.wheel += wheel
+    let (x, y) = (limited(dx), limited(dy))
+    this.dx = this.dx.saturating_add(x)
+    this.dy = this.dy.saturating_add(y)
+    this.wheel = this.wheel.saturating_add(limited(wheel))
     this.reports += 1
-    if rs.abs_i32(dx) >= MOUSE_SATURATION || rs.abs_i32(dy) >= MOUSE_SATURATION {
+    if rs.abs_i32(x) >= MOUSE_SATURATION || rs.abs_i32(y) >= MOUSE_SATURATION {
         this.saturated += 1
     }
 }
 
 pub fn MouseBatch.absorb(mut this: MouseBatch, move other: MouseBatch) {
-    this.dx += other.dx
-    this.dy += other.dy
-    this.wheel += other.wheel
+    this.dx = this.dx.saturating_add(other.dx)
+    this.dy = this.dy.saturating_add(other.dy)
+    this.wheel = this.wheel.saturating_add(other.wheel)
     this.buttons |= other.buttons
     this.reports += other.reports
     this.saturated += other.saturated

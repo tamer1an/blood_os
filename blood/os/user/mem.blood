@@ -128,9 +128,9 @@ pub fn ProgramMemory.fill_file_pages(this: ProgramMemory, addr: u64, data: [u8])
             os.user.memory.write_user_readonly(va, chunk)?
         } else {
             let block: Option<u64> = if page_size == PAGE {
-                os.memory.allocate_zeroed_frame()
+                os.memory.allocate_user_frame()
             } else {
-                os.memory.FRAME_ALLOCATOR.with({ mut g => g.allocate_zeroed_large_page() })
+                os.memory.FRAME_ALLOCATOR.with({ mut g => g.allocate_user_large_page() })
             }
             let .Some(frame) = block else {
                 return .Err(os.user.abi.ENOMEM)
@@ -277,6 +277,10 @@ pub fn ProgramMemory.release(mut this: ProgramMemory) needs { hw.Hw } {
 
 
 pub fn ProgramMemory.map_range(this: ProgramMemory, start: u64, pages: u64, writable: bool, executable: bool) -> bool needs { hw.Hw } {
+    // Filling memory only to give it all back would take seconds.
+    if pages > os.memory.user_free_frames() {
+        return false
+    }
     let mapped: u64 = 0u64
     while mapped < pages {
         let va = start + mapped * PAGE
@@ -290,7 +294,7 @@ pub fn ProgramMemory.map_range(this: ProgramMemory, start: u64, pages: u64, writ
 }
 
 pub fn ProgramMemory.map_zeroed(this: ProgramMemory, va: u64, writable: bool, executable: bool) -> bool needs { hw.Hw } {
-    let .Some(frame) = os.memory.allocate_zeroed_frame() else {
+    let .Some(frame) = os.memory.allocate_user_frame() else {
         return false
     }
     if os.memory.paging.map_user_page(this.pdpt, va, frame, writable, executable) {

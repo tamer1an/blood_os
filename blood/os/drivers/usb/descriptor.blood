@@ -102,7 +102,8 @@ pub fn parse_interfaces(data: [u8]) -> Vec<InterfaceDescriptor> {
                 }
             }
             os.drivers.usb.protocol.DESCRIPTOR_ENDPOINT if length >= os.drivers.usb.protocol.ENDPOINT_DESCRIPTOR_SIZE => {
-                if !interfaces.is_empty() {
+                // Number 0 belongs to the control pipe; a device that names it here is lying.
+                if !interfaces.is_empty() && body[2] & 0x0F != 0 {
                     interfaces[interfaces.len() - 1].endpoints.push(EndpointDescriptor {
                         address: body[2],
                         transfer_type: body[3] & os.drivers.usb.protocol.ENDPOINT_TRANSFER_MASK,

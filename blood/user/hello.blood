@@ -94,13 +94,13 @@ priv fn probe_caps() needs { user.sys.Sys } {
         return
     }
     let after = user.sys.cap_get()
-    if before & user.sys.CAP_SYS_BOOT == 0 || after & user.sys.CAP_SYS_BOOT != 0 {
+    if after != before & ~user.sys.CAP_SYS_BOOT {
         user.sys.println("capability state unexpected: 0x${rs.hex(after, 0)}")
         return
     }
     let denied = user.sys.reboot(0)
     if denied == -(common.errno.EPERM.to_i64()) {
-        user.sys.println("reboot denied after dropping CAP_SYS_BOOT")
+        user.sys.println("reboot denied without CAP_SYS_BOOT")
     } else {
         user.sys.println("reboot not denied: ${denied}")
     }

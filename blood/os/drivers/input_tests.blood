@@ -1,0 +1,13 @@
+namespace os.drivers.input
+
+test "movements at the limits of a number add up without a trap" {
+    let batch = MouseBatch.new()
+    for value in [std.i32.MIN, std.i32.MIN, std.i32.MAX, -1, 5] {
+        batch.push_motion(value, value, value)
+    }
+    assert batch.dx == -REPORT_LIMIT + 4 && batch.wheel == batch.dx
+    assert batch.saturated == 3
+    let sum = MouseBatch { dx: std.i32.MAX, dy: std.i32.MIN, ..MouseBatch.new() }
+    sum.absorb(MouseBatch { dx: 9, dy: -9, ..MouseBatch.new() })
+    assert sum.dx == std.i32.MAX && sum.dy == std.i32.MIN
+}

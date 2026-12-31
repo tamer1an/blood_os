@@ -164,3 +164,28 @@ test "survives truncated descriptors" {
     }
 }
 
+
+test "damaged descriptors and reports never trap" {
+    let seed: u64 = 0xA076_1D64_78BD_642F
+    let pointers: u64 = 0
+    for round in 0..6000 {
+        let good: [u8] = if round % 2 == 0 { MOUSE_DESCRIPTOR } else { TOUCHPAD_DESCRIPTOR }
+        let set = parse(os.units.mutate.mutate(good, mut seed))
+        let _ = Hidi2cDescriptor.parse(os.units.mutate.noise(30, mut seed))
+        if !set.has_pointer() {
+            continue
+        }
+        pointers += 1
+        let state = PointerState.new()
+        for step in 0..12 {
+            let report = os.units.mutate.noise(1 + os.units.mutate.roll(mut seed) % 40, mut seed)
+            let ids = set.layouts()
+            report[0] = if step % 3 == 0 { report[0] } else { ids[step % ids.len()].id }
+            let delta = set.decode(report, 1280, 800, mut state)
+            let batch = os.drivers.input.MouseBatch.new()
+            batch.push_motion(delta.dx, delta.dy, delta.wheel)
+            batch.push_motion(delta.dx, delta.dy, delta.wheel)
+        }
+    }
+    assert pointers > 1000
+}

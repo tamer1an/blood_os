@@ -33,6 +33,17 @@ Defects found in the Rust kernel while porting it. The Blood port avoids each of
     one, so it could overwrite other systems' boot entries. Not tested against real firmware variables.
 28. FAT32: `..` of a folder in the root pointed at the root's cluster instead of 0, and the count of free
     clusters was never updated. `fsck.vfat` rejects both; found by the tests in `blood/tools/vm_test.py`.
+29. Programs could take every free page. The kernel now keeps a sixteenth of memory (16 MiB at most).
+30. A program started from a disk inherited the rights to restart the machine and to read raw drives. It now
+    gets the terminal only.
+31. A USB or I2C mouse whose descriptor claims 32 bit movement could overflow the sum of movements, which
+    halts a kernel with checked arithmetic. Found by fuzzing.
+32. A USB device could declare endpoint 0 as a data endpoint and so share the control pipe's slot.
+33. `cp` to the same file by another path (`apps/../x`) emptied the source.
+34. The indicator of a program's progress stayed on the screen after the program had ended.
 
-Open: programs can take all free frames; children inherit all rights by default; running out of heap traps.
-Not yet fuzzed: USB descriptors, HID reports, ACPI/AML, system calls.
+Fuzzed without a trap: FAT32, exFAT, NTFS, partition tables, USB, HID, ACPI and AML data (unit tests), and
+30000 system calls with bad arguments (`torture` in `blood/tools/vm_test.py`).
+
+Open: running out of kernel heap halts the machine. Replies inside the USB storage and controller drivers were
+only reviewed, not fuzzed.

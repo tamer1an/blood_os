@@ -1,0 +1,36 @@
+/// Damaged data for the tests of everything that reads what a device or the firmware sent.
+namespace os.units.mutate
+
+pub fn roll(mut seed: u64) -> u64 {
+    seed ^= seed << 13u32
+    seed ^= seed >> 7u32
+    seed ^= seed << 17u32
+    seed
+}
+
+/// A copy with some bytes changed, cut short or repeated; values prefer the edges of a byte.
+pub fn mutate(good: [u8], mut seed: u64) -> Vec<u8> {
+    let edges: [u8; 8] = [0x00, 0x01, 0x7F, 0x80, 0xFE, 0xFF, 0x20, 0x10]
+    let out = rs.vec_of(good)
+    for _ in 0..1 + roll(mut seed) % 5 {
+        if out.is_empty() {
+            break
+        }
+        let at = roll(mut seed) % out.len()
+        match roll(mut seed) % 8 {
+            0 => out.truncate(at)
+            1 => {
+                let tail = rs.vec_of(out[at..])
+                rs.extend(mut out, tail)
+            }
+            2 => { let _ = rs.remove(mut out, at) }
+            3 | 4 | 5 => { out[at] = edges[roll(mut seed) % 8] }
+            _ => { out[at] = roll(mut seed).to_u8() }
+        }
+    }
+    out
+}
+
+pub fn noise(len: u64, mut seed: u64) -> Vec<u8> {
+    [roll(mut seed).to_u8() for _ in 0..len]
+}

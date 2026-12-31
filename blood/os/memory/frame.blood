@@ -35,6 +35,11 @@ priv const LARGE_BLOCK_PAGES: u64 = 512
 
 priv const LARGE_BLOCK_BYTES: u64 = LARGE_BLOCK_PAGES * PAGE_SIZE
 
+/// Programs may not take the last of the memory: page tables, stacks and drivers still need some.
+priv const RESERVE_SHARE: u64 = 16
+
+priv const RESERVE_PAGES_MAX: u64 = 4096
+
 priv const NO_LARGE_REGION: u64 = std.u64.MAX
 
 priv fn align_down(value: u64, align: u64) -> u64 {
@@ -54,6 +59,8 @@ pub struct FrameAllocator {
     pub current_region: u64
     pub current_page: u64
     pub allocated_frames: u64
+    /// Allocation for a program fails once this many frames are in use.
+    pub user_limit: u64
     pub free_head: u64
     pub low_page: u64
     pub large_region: u64
@@ -68,6 +75,7 @@ pub fn FrameAllocator.empty() -> FrameAllocator {
         current_region: 0,
         current_page: 0,
         allocated_frames: 0,
+        user_limit: 0,
         free_head: FREE_NONE,
         low_page: 0,
         large_region: NO_LARGE_REGION,
@@ -113,6 +121,8 @@ pub fn FrameAllocator.init(mut this: FrameAllocator, regions: [PhysicalMemoryReg
     this.current_region = 0
     this.current_page = 0
     this.allocated_frames = 0
+    let total = this.stats().total
+    this.user_limit = total - std.num.min(total / RESERVE_SHARE, RESERVE_PAGES_MAX)
     this.free_head = FREE_NONE
     this.large_region = NO_LARGE_REGION
     this.large_free.clear()
@@ -201,6 +211,26 @@ pub fn FrameAllocator.allocate_zeroed_large_page(mut this: FrameAllocator) -> Op
         hw.Hw.mem_fill(block, 0, LARGE_BLOCK_BYTES)
     }
     .Some(block)
+}
+
+/// How many frames programs may still take.
+pub fn FrameAllocator.user_free(this: FrameAllocator) -> u64 {
+    this.user_limit.saturating_sub(this.allocated_frames)
+}
+
+/// A zeroed frame for a program, as long as the kernel's reserve stays untouched.
+pub fn FrameAllocator.allocate_user_frame(mut this: FrameAllocator) -> Option<u64> needs { hw.Hw } {
+    if this.user_free() == 0 {
+        return .None
+    }
+    this.allocate_zeroed_frame()
+}
+
+pub fn FrameAllocator.allocate_user_large_page(mut this: FrameAllocator) -> Option<u64> needs { hw.Hw } {
+    if this.user_free() < LARGE_BLOCK_PAGES {
+        return .None
+    }
+    this.allocate_zeroed_large_page()
 }
 
 pub fn FrameAllocator.deallocate_large_page(mut this: FrameAllocator, block: u64) -> bool needs { hw.Hw } {

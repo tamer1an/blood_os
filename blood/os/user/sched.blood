@@ -160,7 +160,7 @@ priv fn run() -> bool needs { hw.Hw } {
     let wake: Option<u64> = .None
     match event {
         .Yielded => {}
-        .Spawn { path, args } => { wake = .Some(result(spawn(owner, path, args, process.space.fs, process.caps, vfs))) }
+        .Spawn { path, args } => { wake = .Some(result(spawn(owner, path, args, process.space.fs, process.caps.for_child(), vfs))) }
         .Wait(target) => { status = .Waiting(target) }
         .Exec(path) => match exec(vfs, process.space.fs, path) {
             .Ok(space) => {
@@ -248,6 +248,7 @@ priv fn reaped(parent: u32, pid: u32, code: u64) needs { hw.Hw } {
 /// Tells the session and a waiting parent that a process has ended.
 priv fn end(owner: os.user.table.Owner, code: u64, fault: Option<os.user.fault.Fault>) needs { hw.Hw } {
     os.services.console.clear_session_text()
+    os.services.console.clear_progress()
     os.services.console.set_input_hold(true)
     SESSION.with({ mut s =>
         if s.root_ticket == owner.ticket && !s.tables.is_empty() {

@@ -73,7 +73,7 @@ boot-test: build
 # MindLM for the development machine, for comparisons and measurements.
 $(OUT)/mindlm: $(shell find host rs lm -name '*.blood')
 	BLOOD_CPU=$(or $(MINDLM_CPU),x86-64-v3) blood build host --release -o $@
-vm-test: build $(DISK_PROGRAMS) $(OUT)/mindlm
+vm-test: build $(DISK_PROGRAMS) $(OUT)/user/torture.elf $(OUT)/mindlm
 	python3 tools/vm_test.py $(OUT)
 clean:
 	rm -rf $(OUT)

@@ -1,0 +1,60 @@
+/// A USB device is free to send anything. None of it may stop the kernel.
+namespace os.units.device_data
+
+priv const ROUNDS: u64 = 4000
+
+/// Two interfaces: a boot keyboard and a mouse, each with a HID descriptor and an endpoint.
+priv const CONFIGURATION: [u8; 59] = [
+    9, 2, 59, 0, 2, 1, 0, 0xA0, 50,
+    9, 4, 0, 0, 1, 3, 1, 1, 0, 9, 0x21, 0x11, 1, 0, 1, 0x22, 63, 0, 7, 5, 0x81, 3, 8, 0, 10,
+    9, 4, 1, 0, 1, 3, 1, 2, 0, 9, 0x21, 0x11, 1, 0, 1, 0x22, 52, 0, 7, 5, 0x82, 3, 4, 0, 10,
+]
+
+test "descriptors in good order" {
+    let interfaces = os.drivers.usb.descriptor.parse_interfaces(CONFIGURATION)
+    assert interfaces.len() == 2
+    assert interfaces[1].report_descriptor_len == 52
+    assert interfaces[1].endpoints[0].address == 0x82
+}
+
+test "an endpoint cannot claim the control pipe" {
+    let data = rs.vec_of(CONFIGURATION)
+    data[29] = 0x80
+    let interfaces = os.drivers.usb.descriptor.parse_interfaces(data)
+    assert interfaces[0].endpoints.is_empty() && interfaces[1].endpoints.len() == 1
+}
+
+test "damaged descriptors never trap" {
+    let seed: u64 = 0xD1B5_4A32_D192_ED03
+    let kept: u64 = 0
+    for round in 0..ROUNDS {
+        let data = if round % 4 == 0 { os.units.mutate.noise(round % 300, mut seed) } else { os.units.mutate.mutate(CONFIGURATION, mut seed) }
+        let _ = os.drivers.usb.descriptor.DeviceDescriptor.parse(data)
+        let _ = os.drivers.usb.descriptor.ConfigDescriptor.parse(data)
+        let _ = os.drivers.usb.hub.HubInfo.parse(data)
+        if os.drivers.usb.hub.PortStatus.parse(data) is .Some(status) {
+            let _ = status.speed()
+            let _ = status.describe()
+        }
+        kept += os.drivers.usb.descriptor.parse_interfaces(data).len()
+    }
+    assert kept > ROUNDS / 2
+}
+
+test "damaged firmware tables never trap" {
+    let seed: u64 = 0x2545_F491_4F6C_DD1D
+    let bus: [u8; 25] = [0x8E, 22, 0, 1, 0, 1, 2, 0, 0, 1, 6, 0, 0x80, 0x1A, 6, 0, 0x2C, 0, 92, 73, 50, 67, 49, 0, 0]
+    for round in 0..ROUNDS {
+        let fadt = os.units.mutate.noise(round % 280, mut seed)
+        let _ = os.utils.acpi_fadt.dsdt_address(fadt)
+        let _ = os.utils.acpi_fadt.pm1a_cnt_block(fadt)
+        let _ = os.utils.acpi_fadt.pm1b_cnt_block(fadt)
+        let resources = if round % 2 == 0 { rs.vec_of(fadt) } else { os.units.mutate.mutate(bus, mut seed) }
+        let _ = os.utils.acpi_i2c.parse(resources, 0)
+        let _ = os.utils.aml.memory_ranges(resources)
+        let (raw, small) = (os.units.mutate.roll(mut seed), os.units.mutate.roll(mut seed) % 5000)
+        let _ = os.utils.acpi_table.bounded_length(raw.to_u32(), small)
+        let _ = os.utils.acpi_table.entry_end(raw, small, small * 2)
+        let _ = os.utils.acpi_table.valid_entry_address(raw, raw)
+    }
+}

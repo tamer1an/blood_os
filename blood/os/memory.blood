@@ -76,6 +76,16 @@ pub fn allocate_zeroed_frame() -> Option<u64> needs { hw.Hw } {
     FRAME_ALLOCATOR.with({ mut frames => frames.allocate_zeroed_frame() })
 }
 
+/// A zeroed frame for a program: fails while the kernel still has its reserve.
+pub fn allocate_user_frame() -> Option<u64> needs { hw.Hw } {
+    FRAME_ALLOCATOR.with({ mut frames => frames.allocate_user_frame() })
+}
+
+/// How many frames programs may still take.
+pub fn user_free_frames() -> u64 needs { hw.Hw } {
+    FRAME_ALLOCATOR.with({ mut frames => frames.user_free() })
+}
+
 pub fn free_frame(frame: u64) needs { hw.Hw } {
     let _ = FRAME_ALLOCATOR.with({ mut frames => frames.deallocate_frame(frame) })
 }

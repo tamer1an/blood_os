@@ -141,6 +141,31 @@ def test_programs():
     assert run("mtype", "-i", path, "::/target.txt") == "other\n"
 
 
+def test_torture():
+    """A hostile program: takes all memory, then 30000 system calls with bad arguments."""
+    path = disk("torture")
+    run("mcopy", "-i", path, OUT / "user" / "torture.elf", "::/APPS/TORTURE.MXE")
+    with Machine(OUT, "torture", [*drive(path, "d0"), "-device", "nvme,serial=A,drive=d0"]) as m:
+        m.wait("USER: prompt")
+        time.sleep(0.5)
+        command(m, "torture", 0)
+        try:
+            m.wait("USER: pid 2 exited 0x7e57", 120)
+        except RuntimeError:
+            m.shot("stuck")
+            raise
+        time.sleep(1)
+        command(m, "lang en")
+        command(m, "write after.txt still here", 1)
+        m.shot("after")
+        healthy(m)
+        command(m, "shutdown", 0)
+        m.process.wait(20)
+    run("fsck.vfat", "-n", path)
+    assert run("mtype", "-i", path, "::/FULL.TXT") == "written with no memory left\n"
+    assert run("mtype", "-i", path, "::/after.txt") == "still here\n"
+
+
 def test_chat():
     """Two turns with a generated model; the log says what was made."""
     path = disk("chat")

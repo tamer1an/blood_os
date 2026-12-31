@@ -348,3 +348,30 @@ test "reads memory ranges from fixed descriptor" {
     assert ranges == [(0xEF23_7000, 0x1000)]
 }
 
+
+test "damaged tables never trap" {
+    provide { hw.Hw } {
+        let seed: u64 = 0xE703_7ED1_A0B4_28DB
+        let crs = rs.vec_of(single("_CRS"))
+        rs.extend(mut crs, buffer([0x86, 9, 0, 0, 0, 0, 0, 0xFE, 0, 16, 0, 0, 0x79, 0]))
+        let named: Vec<u8> = [NAME_OP]
+        rs.extend(mut named, crs)
+        rs.extend(mut named, name(["_CID"], package([string("PNP0C50"), dword(0x41D0_0C50)])))
+        rs.extend(mut named, method(single("_DSM"), [0xA4, 0]))
+        rs.extend(mut named, name(["_ADR"], dword(0x0015_0001)))
+        let body = scope_(absolute(["_SB_"]), device(single("PCI0"), device(single("I2C1"), named)))
+        rs.extend(mut body, name(["_S5_"], package([[0x0A, 5], [0x0A, 5]])))
+        let found: u64 = 0
+        for _ in 0..4000 {
+            let space = parse_tree(os.units.mutate.mutate(body, mut seed))
+            let _ = space.sleep_types()
+            let _ = space.device_at(0, 60)
+            let _ = space.method_at(0, 90)
+            for node in space.nodes() {
+                let _ = space.nearest_with_adr(node.path)
+                found += 1
+            }
+        }
+        assert found > 4000
+    }
+}

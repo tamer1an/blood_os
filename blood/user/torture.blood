@@ -1,0 +1,97 @@
+// A program that means harm, for `tools/vm_test.py`: it is on no disk but the test's.
+namespace user.torture
+
+pub const SURVIVED: u64 = 0x7e57
+
+priv const CALLS: u64 = 30000
+priv const PAGE: u64 = 4096
+
+priv const SYS_READ: u64 = 0
+priv const SYS_MUNMAP: u64 = 8
+priv const SYS_REBOOT: u64 = 19
+priv const SYS_DRIVE: u64 = 23
+/// These end the program, wait for a person or for a child.
+priv const SKIPPED: [u64; 6] = [2, 25, 26, 27, 32, 45]
+
+priv const EPERM: i64 = -1
+
+priv fn next(mut state: u64) -> u64 {
+    state = state ^ (state << 13)
+    state = state ^ (state >> 7)
+    state = state ^ (state << 17)
+    state
+}
+
+/// Numbers at the edges of what a call accepts; `page` is two pages the program really has.
+priv fn nasty(mut state: u64, page: u64) -> u64 {
+    let values = [0u64, 1, 2, 3, 7, 16, 64, 255, 1024, 1025, PAGE - 1, PAGE, PAGE + 1, 2 * 1024 * 1024,
+        page, page + 1, page + PAGE - 1, page + 2 * PAGE - 1, page + 2 * PAGE, page + 0x10_0000,
+        0x1000, 0xb8000, 0x10_0000, 0xfee0_0000, 0x7fff_ffff_ffff, 0x8000_0000_0000, 0xffff_8000_0000_0000,
+        0x2000_0000_0000, 1u64 << 31, 1u64 << 32, 1u64 << 36, 1u64 << 63, u64.MAX - PAGE, u64.MAX - 1, u64.MAX]
+    let pick = next(mut state)
+    if pick % 8 == 0 { next(mut state) } else { values[(pick >> 8) % values.len()] }
+}
+
+/// Takes memory until the kernel refuses, uses the kernel once more, and gives it back.
+priv fn exhaust() -> bool needs { user.sys.Sys } {
+    let before = user.sys.available_bytes()
+    if user.sys.mmap(0, before + 1024 * 1024, user.sys.PROT_READ | user.sys.PROT_WRITE) >= 0 {
+        return false
+    }
+    let taken: Vec<(u64, u64)> = Vec.new()
+    let size = 64u64 * 1024 * 1024
+    while size >= PAGE {
+        let at = user.sys.mmap(0, size, user.sys.PROT_READ | user.sys.PROT_WRITE)
+        if at < 0 {
+            size /= 2
+        } else {
+            taken.push((at.to_u64(), size))
+        }
+    }
+    let left = user.sys.available_bytes()
+    let fd = user.sys.open("FULL.TXT", user.sys.O_CREAT | user.sys.O_WRONLY)
+    let wrote = user.sys.write(fd.to_u64(), rs.bytes_of("written with no memory left\n"))
+    let closed = user.sys.close(fd.to_u64())
+    for (at, len) in taken {
+        if user.sys.munmap(at, len) != 0 {
+            return false
+        }
+    }
+    left < 1024 * 1024 && wrote == 28 && closed == 0 && user.sys.available_bytes() + 1024 * 1024 > before
+}
+
+priv fn run() -> u64 needs { user.sys.Sys } {
+    if user.sys.cap_get() & ~64 != 0 {
+        return 1
+    }
+    if user.sys.reboot(0) != EPERM || user.sys.Sys.plain(SYS_DRIVE, 0, 0, 0, 0) != EPERM {
+        return 2
+    }
+    if !exhaust() {
+        return 3
+    }
+    let page = user.sys.mmap(0, 2 * PAGE, user.sys.PROT_READ | user.sys.PROT_WRITE).to_u64()
+    let state: u64 = 0x9e37_79b9_7f4a_7c15
+    for _ in 0..CALLS {
+        let call = next(mut state) % 50
+        let (a, b) = (nasty(mut state, page), nasty(mut state, page))
+        // Giving back its own memory would end the test early.
+        let own = call == SYS_MUNMAP && a < page + 2 * PAGE && a.saturating_add(b) > page
+        if rs.any(SKIPPED, { n => n == call }) || call == SYS_READ && a == 0 || own {
+            continue
+        }
+        user.sys.poke(page + next(mut state) % (2 * PAGE), (next(mut state) % 256).to_u8())
+        let (c, d) = (nasty(mut state, page), nasty(mut state, page))
+        let _ = user.sys.Sys.plain(call, a, b, c, d)
+    }
+    SURVIVED
+}
+
+@export("torture_main")
+pub fn torture_main() -> u64 {
+    let code: u64 = 0
+    provide { user.sys.Sys } {
+        code = run()
+    }
+    code
+}
