@@ -7,6 +7,8 @@ import uuid
 import zlib
 from pathlib import Path
 
+from PIL import Image
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 import test_model as tiny_model
 from vm import KVM, Machine
@@ -354,6 +356,29 @@ def test_mouse():
         time.sleep(0.3)
         m.click(639, 33)
         m.shot("home")
+        healthy(m)
+
+
+def test_theme():
+    """The background is the picture of the original's screenshots, also after the theme changed and back."""
+    reference = Image.open(Path(__file__).resolve().parents[2] / "docs/screenshots/home-qemu.png").convert("RGB")
+    points = [(1270, 100), (1050, 172), (640, 500), (5, 795), (200, 650), (5, 100)]
+    path = disk("theme")
+    with Machine(OUT, "theme", [*drive(path, "d0"), "-device", "nvme,serial=A,drive=d0"]) as m:
+        m.wait("USER: prompt")
+        time.sleep(0.5)
+
+        def seen(name: str) -> list[tuple[int, int, int]]:
+            shot = Image.open(m.shot(name)).convert("RGB")
+            assert shot.size == reference.size, shot.size
+            return [shot.getpixel(point) for point in points]
+
+        gradient = [reference.getpixel(point) for point in points]
+        assert seen("hud") == gradient, seen("hud")
+        command(m, "theme classic")
+        assert seen("classic") == [(17, 17, 27)] * len(points), seen("classic")
+        command(m, "theme hud")
+        assert seen("again") == gradient, seen("again")
         healthy(m)
 
 

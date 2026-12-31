@@ -109,6 +109,7 @@ priv struct Loop {
 /// Starts the drivers and the console. Never returns.
 pub fn run(move boot: os.uefi.BootInfo) needs { hw.Hw } {
     let display = os.drivers.display.KernelDisplay.new(boot.fb, boot.backbuffer, boot.background)
+    display.prepare_background()
     display.fill_background()
     let w = boot.fb.width.to_i32()
     let h = boot.fb.height.to_i32()
@@ -477,6 +478,7 @@ priv fn Loop.paint(mut this: Loop) needs { hw.Hw } {
     let theme = os.terminal.theme.active_kind()
     if theme != this.theme {
         this.theme = theme
+        this.display.prepare_background()
         this.terminal.invalidate()
     }
     let caret = os.utils.timer.uptime_ms() / CARET_BLINK_MS % 2 == 0
