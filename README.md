@@ -106,7 +106,7 @@ Kraplia (крапля, "drop") and everything on the screen are drawn by the ker
 
 ## Documentation
 
-- [docs/REPORT.md](docs/REPORT.md): the technical report about the port.
+- [docs/REPORT.md](docs/REPORT.md): the technical report about the port ([PDF](docs/report/blood-os-report.pdf)).
 - [docs/INTERNALS.md](docs/INTERNALS.md): how the system is built.
 - [docs/adr](docs/adr): decisions and what was rejected.
 - [docs/SECURITY-AUDIT.md](docs/SECURITY-AUDIT.md): defects found and fixed.

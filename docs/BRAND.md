@@ -105,7 +105,7 @@ On light ground it works as it is, because the ink outline carries it.
 operating system with a UEFI loader, isolated programs and local AI models. Not the original project, not endorsed by
 its author. Tested in QEMU."
 
-**Topics:** `operating-system` `osdev` `blood-lang` `uefi` `x86-64` `kernel` `fork` `port` `gguf` `bare-metal`
+**Topics:** `operating-system` `osdev` `blood-lang` `uefi` `x86-64` `kernel` `fork` `language-port` `gguf` `bare-metal`
 
 ## Rights
 

@@ -1,8 +1,8 @@
 blank_issues_enabled: false
 contact_links:
-  - name: Discord
-    url: https://discord.gg/JSpQKqyJym
-    about: Quick questions, boot photos and live help with a stick that refuses to boot.
   - name: Architecture notes
-    url: https://github.com/AndriiDiakun/mind_os/blob/main/docs/INTERNALS.md
+    url: https://github.com/tamer1an/blood_os/blob/main/docs/INTERNALS.md
     about: How the kernel, drivers, filesystems and the boot log work.
+  - name: Mind OS, the original project
+    url: https://github.com/AndriiDiakun/mind_os
+    about: For ideas about the system itself. Its author does not support this port.

@@ -106,7 +106,7 @@ Blood перевіряє індекси й арифметику під час р
 
 ## Документація
 
-- [docs/REPORT.md](docs/REPORT.md): технічний звіт про порт.
+- [docs/REPORT.md](docs/REPORT.md): технічний звіт про порт ([PDF](docs/report/blood-os-report.pdf)).
 - [docs/INTERNALS.md](docs/INTERNALS.md): як побудовано систему.
 - [docs/adr](docs/adr): рішення та відкинуті варіанти.
 - [docs/SECURITY-AUDIT.md](docs/SECURITY-AUDIT.md): знайдені й виправлені дефекти.

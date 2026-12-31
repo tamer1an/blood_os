@@ -109,4 +109,4 @@ small programs. It is not a replacement for Windows, macOS or Linux yet.
 
 - A first start on a real computer, with a stick, and a list of machines that work.
 - Running out of kernel memory should stop one task and not the machine.
-- Faster answers: the engine is slower than the original's on processors with AVX2.
+- Faster answers: on recent processors the engine is slower than the original's.
