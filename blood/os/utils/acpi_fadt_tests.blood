@@ -1,0 +1,32 @@
+namespace os.utils.acpi_fadt
+
+priv fn fadt(len: u64, legacy: u32, extended: u64) -> Vec<u8> {
+    let bytes: Vec<u8> = Vec.filled(len, 0u8)
+    if len >= FADT_LEGACY_LENGTH {
+        rs.copy(mut bytes[LEGACY_DSDT_OFFSET..FADT_LEGACY_LENGTH], rs.to_le_bytes_u32(legacy))
+    }
+    if len >= FADT_EXTENDED_LENGTH {
+        rs.copy(mut bytes[EXTENDED_DSDT_OFFSET..EXTENDED_DSDT_OFFSET + 8], rs.to_le_bytes_u64(extended))
+    }
+    bytes
+}
+
+test "the DSDT is where the FADT says" {
+    assert dsdt_address(fadt(FADT_LEGACY_LENGTH, 0x12345678, 0)) == .Some(0x12345678)
+    assert dsdt_address(fadt(FADT_EXTENDED_LENGTH, 0x12345678, 0x123456789)) == .Some(0x123456789)
+    assert dsdt_address(fadt(FADT_EXTENDED_LENGTH, 0x0ABCDEF0, 0)) == .Some(0x0ABCDEF0)
+}
+
+test "a FADT without a DSDT" {
+    assert dsdt_address(fadt(FADT_LEGACY_LENGTH - 1, 0, 0)).is_none()
+    assert dsdt_address(fadt(FADT_EXTENDED_LENGTH, 0, 0)).is_none()
+}
+
+test "reads PM1 control blocks" {
+    let bytes: Vec<u8> = Vec.filled(92, 0u8)
+    rs.copy(mut bytes[PM1A_CNT_BLK_OFFSET..PM1A_CNT_BLK_OFFSET + 4], rs.to_le_bytes_u32(0x0604))
+    assert pm1a_cnt_block(bytes).is_none()
+    bytes[PM1_CNT_LEN_OFFSET] = 2
+    assert pm1a_cnt_block(bytes) == .Some(0x0604)
+    assert pm1b_cnt_block(bytes).is_none()
+}

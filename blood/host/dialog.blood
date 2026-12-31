@@ -1,0 +1,61 @@
+/// What was said so far, and what the model has to read next.
+namespace host.dialog
+
+pub struct Turn {
+    pub role: lm.chat.Role
+    pub text: str
+}
+
+pub enum Plan {
+    /// The model still remembers the conversation; these tokens go after it.
+    Continue(Vec<u32>)
+    /// It must forget everything and read these.
+    Restart(Vec<u32>)
+}
+
+pub struct Dialog {
+    pub system: Option<str>
+    pub format: lm.chat.ChatFormat
+    pub thinking: bool
+    pub turns: Vec<Turn>
+}
+
+pub fn Dialog.new(system: Option<str>, format: lm.chat.ChatFormat, thinking: bool) -> Dialog {
+    Dialog { system: system.clone(), format, thinking, turns: Vec.new() }
+}
+
+/// Leaves out the oldest turns until the rest, `prompt` and `reserve` tokens fit into `capacity`.
+pub fn Dialog.plan(mut this: Dialog, prompt: str, used: u64, capacity: u64, reserve: u64, encode: (str) -> Vec<u32>) -> Result<Plan, str> {
+    let next = if this.turns.is_empty() {
+        encode(this.format.prompt_with(this.system, prompt, this.thinking))
+    } else {
+        encode(this.format.continuation_with(prompt, this.thinking))
+    }
+    if used.saturating_add(next.len()).saturating_add(reserve) <= capacity {
+        return .Ok(Plan.Continue(next))
+    }
+    let skip: u64 = 0
+    loop {
+        let turns: Vec<(lm.chat.Role, str)> = [(turn.role, turn.text.clone()) for turn in this.turns[skip..]]
+        let tokens = encode(this.format.transcript_with(this.system, turns, prompt, this.thinking))
+        let needed = tokens.len().saturating_add(reserve)
+        if needed <= capacity {
+            this.turns.drop_front(skip)
+            return .Ok(Plan.Restart(tokens))
+        }
+        if skip == this.turns.len() {
+            return .Err("the conversation needs ${needed} tokens but --ctx is ${capacity}")
+        }
+        // A question goes together with its answer.
+        skip = std.num.min(skip + 2, this.turns.len())
+    }
+}
+
+pub fn Dialog.complete(mut this: Dialog, prompt: str, answer: str) {
+    this.turns.push(Turn { role: lm.chat.Role.User, text: prompt.clone() })
+    this.turns.push(Turn { role: lm.chat.Role.Assistant, text: answer.clone() })
+}
+
+pub fn Dialog.reset(mut this: Dialog) {
+    this.turns.clear()
+}

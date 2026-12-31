@@ -1,0 +1,166 @@
+// One reply, or a conversation, with the model.
+namespace host.chat
+
+priv const MEMORY_LIMIT: u64 = 24 * 1024 * 1024 * 1024
+
+/// What stays the same from turn to turn.
+priv struct Session {
+    tokenizer: lm.tokenizer.Tokenizer
+    stops: Vec<u32>
+    model: lm.model.Model
+    sampler: lm.sampler.Sampler
+    logits: Vec<f32>
+    recent: Vec<u32>
+}
+
+/// How many tokens the context needs for one prompt and its reply.
+pub fn room(prompt: u64, reply: u64, wanted: Option<u64>) -> Result<u64, str> {
+    let .Ok(needed) = try prompt.checked_add(reply) else { return .Err("prompt and reply length overflows") }
+    let capacity = wanted ?? needed
+    if needed > capacity {
+        return .Err("--ctx ${capacity} is smaller than the prompt and reply (${needed} tokens)")
+    }
+    .Ok(capacity)
+}
+
+priv fn sampler(options: host.args.Options) -> Result<lm.sampler.Sampler, lm.sampler.SamplerError> {
+    let sampler = lm.sampler.Sampler.new(options.temperature, options.top_k, options.seed)?
+    if options.top_p is .Some(top_p) {
+        sampler = sampler.with_top_p(top_p)?
+    }
+    sampler.with_repeat_penalty(options.repeat_penalty, options.repeat_last_n)
+}
+
+pub fn run(image: [u8], options: host.args.Options) -> Result<(), str> needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let gguf = lm.gguf.Gguf.open(image).map_err({ move error => "${error}" })?
+    let tokenizer = lm.tokenizer.Tokenizer.from_gguf(gguf).map_err({ move error => "${error}" })?
+    let format = lm.chat.ChatFormat.from_gguf(gguf).map_err({ move error => "${error}" })?
+    let config = lm.model.config.Config.from_gguf(gguf).map_err({ move error => "${error}" })?
+    let stops = host.args.stop_ids(
+        format.stop_ids(tokenizer).map_err({ move error => "${error}" })?,
+        options.stop,
+        { text => tokenizer.token_id(text) },
+        tokenizer.token_count(),
+    )?
+    let sampler = sampler(options).map_err({ move error => "${error}" })?
+    let first = if options.dialog && options.prompt_file.is_none() { options.text.clone() } else { host.io.prompt(options)? }
+    let tokens: Vec<u32> = Vec.new()
+    let wanted = options.ctx
+    if !options.dialog {
+        tokens = tokenizer.encode_to_vec(if options.raw { first.clone() } else { format.prompt_with(options.system, first, options.think) })
+        if tokens.is_empty() {
+            return .Err("the prompt encodes to no tokens")
+        }
+        wanted = .Some(room(tokens.len(), options.max_tokens, options.ctx)?)
+    }
+    let capacity = lm.model.context.resolve_capacity(config, wanted, MEMORY_LIMIT).map_err({ move error => "${error}" })?
+    let model = lm.model.Model.from_mapped(image, capacity).map_err({ move error => "${error}" })?
+    let logits = model.logits_buffer().map_err({ move error => "${error}" })?
+    let session = Session { tokenizer, stops, model, sampler, logits, recent: Vec.new() }
+    if options.dialog {
+        return session.talk(image, format, options, first, capacity)
+    }
+    let ns = session.read(image, tokens)?
+    let _ = session.reply(image, options.max_tokens, options.ids, "prompt     : ${tokens.len()} tokens, prefill ${host.show.seconds(ns)}")?
+    .Ok(())
+}
+
+/// Shows `tokens` to the model. Returns the time it took.
+priv fn Session.read(mut this: Session, image: [u8], tokens: [u32]) -> Result<u64, str> needs { std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    this.model.forward_batch(image, tokens, { => false }).map_err({ move error => "${error}" })?
+    this.model.logits(image, mut this.logits).map_err({ move error => "${error}" })?
+    this.remember(tokens)
+    .Ok(std.sys.Clock.now() - start)
+}
+
+priv fn Session.remember(mut this: Session, tokens: [u32]) {
+    let keep = this.sampler.repeat_window()
+    if keep == 0 {
+        return
+    }
+    rs.extend(mut this.recent, tokens)
+    this.recent.drop_front(this.recent.len().saturating_sub(keep))
+}
+
+/// Prints the reply as it comes, and the measurements after it.
+priv fn Session.reply(mut this: Session, image: [u8], limit: u64, show_ids: bool, prefill: str) -> Result<str, str> needs { std.sys.Stdio, std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    let decoder = this.tokenizer.stream()
+    let ids: Vec<u32> = Vec.new()
+    let text: str = ""
+    while ids.len() < limit {
+        let next = this.sampler.pick_with_history(mut this.logits, this.recent).map_err({ move error => "${error}" })?
+        if rs.has(this.stops, next) {
+            break
+        }
+        ids.push(next)
+        this.remember([next])
+        let piece = decoder.push(next)
+        host.io.say(piece)?
+        text.push(piece)
+        this.model.forward(image, next, { => false }).map_err({ move error => "${error}" })?
+        if ids.len() < limit {
+            this.model.logits(image, mut this.logits).map_err({ move error => "${error}" })?
+        }
+    }
+    let ns = std.sys.Clock.now() - start
+    let tail = decoder.finish()
+    text.push(tail)
+    host.io.say("${tail}\n")?
+    if show_ids {
+        host.io.say("ids        : ${host.show.numbers(ids, " ")}\n")?
+    }
+    host.io.note("${prefill}\ngenerated  : ${ids.len()} tokens, ${host.show.seconds(ns)} (${host.show.rate(ids.len(), ns)} tok/s)")
+    .Ok(text)
+}
+
+priv fn Session.talk(mut this: Session, image: [u8], format: lm.chat.ChatFormat, options: host.args.Options, first: str, capacity: u64) -> Result<(), str> needs { std.sys.Stdio, std.sys.Clock } {
+    let trailer = this.tokenizer.encode_to_vec(format.turn_end())
+    let reserve = options.max_tokens + trailer.len()
+    if reserve >= capacity {
+        return .Err("--ctx must be larger than --max-tokens")
+    }
+    let dialog = host.dialog.Dialog.new(options.system, format, options.think)
+    let lines = std.io.StdinLineReader.new(std.io.Options {})
+    let line = first.trim().clone()
+    if line.is_empty() {
+        host.io.note("dialog: type /exit to quit, /reset to clear the context")
+    }
+    loop {
+        if line == "/exit" || line == "/quit" {
+            return .Ok(())
+        }
+        if line == "/reset" {
+            this.model.reset()
+            dialog.reset()
+            this.recent.clear()
+            host.io.note("context reset")
+        } else if !line.is_empty() {
+            this.turn(image, mut dialog, line, options, trailer, capacity)?
+        }
+        host.io.ask("mindlm> ")?
+        let read: Option<Option<str>> = try lines.next_line()
+        let .Some(next) = read else { return .Err("cannot read stdin") }
+        let .Some(next) = next else { return .Ok(()) }
+        line = next.trim().clone()
+    }
+}
+
+priv fn Session.turn(mut this: Session, image: [u8], mut dialog: host.dialog.Dialog, prompt: str, options: host.args.Options, trailer: [u32], capacity: u64) -> Result<(), str> needs { std.sys.Stdio, std.sys.Clock } {
+    let plan = dialog.plan(prompt, this.model.position(), capacity, options.max_tokens + trailer.len(), { text => this.tokenizer.encode_to_vec(text) })?
+    let tokens = match plan {
+        host.dialog.Plan.Continue(tokens) => tokens
+        host.dialog.Plan.Restart(tokens) => {
+            this.model.reset()
+            this.recent.clear()
+            tokens
+        }
+    }
+    let ns = this.read(image, tokens)?
+    let prefill = "context    : ${this.model.position()} tokens, prefill ${tokens.len()} new in ${host.show.seconds(ns)}"
+    let answer = this.reply(image, options.max_tokens, options.ids, prefill)?
+    let _ = this.read(image, trailer)?
+    dialog.complete(prompt, answer)
+    .Ok(())
+}

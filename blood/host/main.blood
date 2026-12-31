@@ -2,118 +2,153 @@
 namespace host
 
 priv const USAGE: str = "usage:
-  mindlm chat <model.gguf> [-n TOKENS] [-c CONTEXT] [--think] <text>
-  mindlm tokenize <model.gguf> <text>
-  mindlm logits <model.gguf> <text>
-"
+  mindlm inspect <model.gguf> [--tensors]
+  mindlm scan <model.gguf>
+  mindlm dequant <model.gguf> --all
+  mindlm dequant <model.gguf> <tensor> [--raw <file>]
+  mindlm tensor <model.gguf> <tensor> [--row N | --rows N]
+  mindlm tokenize <model.gguf> [--json] [--tokens] [--stdin] [--batch] [text...]
+  mindlm logits <model.gguf> [--top N] [--chat] [--json] [--stdin] [text...]
+  mindlm chat <model.gguf> [-n | --max-tokens N] [-c | --ctx N] [--temperature F] [--top-p F]
+              [--top-k N] [--repeat-penalty F] [--repeat-last-n N] [--seed N] [--system TEXT]
+              [--stop TOKEN] [--dialog] [--raw] [--stdin] [--prompt-file PATH] [--ids] [--think]
+              [text...]"
 
-fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+priv const COMMANDS: [str; 7] = ["inspect", "scan", "dequant", "tensor", "tokenize", "logits", "chat"]
+
+fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
     let words: Vec<str> = Vec.new()
-    let limit: u64 = 128
-    let context: u64 = 2048
-    let think = false
-    let at: u64 = 0
-    while std.sys.Env.arg(at) is .Some(word) {
-        at += 1
-        if word == "-n" || word == "-c" {
-            let value = rs.parse_u64(std.sys.Env.arg(at) ?? "").ok() ?? 0
-            at += 1
-            if word == "-n" { limit = value } else { context = value }
-        } else if word == "--think" {
-            think = true
-        } else {
-            words.push(word)
-        }
+    while std.sys.Env.arg(words.len()) is .Some(word) {
+        words.push(word)
     }
-    if words.len() < 3 {
-        say(USAGE)?
+    if words.len() < 2 || !rs.any(COMMANDS, { command => command == words[0] }) {
+        host.io.note(USAGE)
+        std.sys.Process.exit(2)
         return
     }
-    let image = std.sys.Fs.read(words[1])?
-    let text = rs.join(words[2..], " ")
-    let result: Result<str, str> = match words[0] {
-        "chat" => chat(image, text, limit, context, think)
-        "tokenize" => tokenize(image, text)
-        "logits" => logits(image, text)
-        _ => .Err(USAGE)
+    let options = match host.args.parse(words[0], words[2..]) {
+        .Ok(options) => options
+        .Err(why) => {
+            host.io.note("${why}\n${USAGE}")
+            std.sys.Process.exit(2)
+            return
+        }
     }
-    match result {
-        .Ok(line) => say("${line}\n")?
-        .Err(why) => say("error: ${why}\n")?
+    if run(words[0], words[1], options) is .Err(why) {
+        host.io.note(why)
+        std.sys.Process.exit(1)
     }
 }
 
-priv fn say(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out(std.bytes.of_str(text))?
+priv fn run(command: str, path: str, options: host.args.Options) -> Result<(), str> needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    let image = (try std.sys.Fs.read(path)).map_err({ move error => "cannot open ${path}: ${error}" })?
+    let ns = std.sys.Clock.now() - start
+    let shown = match command {
+        "inspect" => host.inspect.inspect(image, path, options.tokens)?
+        "scan" => host.inspect.scan(image, path, ns)
+        "dequant" => if options.all { host.inspect.dequant_all(image)? } else { host.inspect.dequant(image, options.text, options.raw_file)? }
+        "tensor" => host.inspect.tensor(image, options)?
+        "tokenize" => tokenize(image, options)?
+        "logits" => logits(image, options)?
+        _ => return host.chat.run(image, options)
+    }
+    host.io.say("${shown}\n")
 }
 
-priv fn tokenize(image: [u8], text: str) -> Result<str, str> {
+priv fn tokenize(image: [u8], options: host.args.Options) -> Result<str, str> needs { std.sys.Fs, std.sys.Stdio } {
     let gguf = lm.gguf.Gguf.open(image).map_err({ move error => "${error}" })?
     let tokenizer = lm.tokenizer.Tokenizer.from_gguf(gguf).map_err({ move error => "${error}" })?
-    .Ok(numbers(tokenizer.encode_to_vec(text)))
+    if options.batch {
+        let lines: Vec<str> = Vec.new()
+        for text in frames(host.io.input()?)? {
+            lines.push(tokens_json(tokenizer, tokenizer.encode_to_vec(text), options.tokens))
+        }
+        return .Ok(rs.join(lines, "\n"))
+    }
+    let text = if options.stdin { host.io.text(host.io.input()?, "stdin")? } else { options.text.clone() }
+    let ids = tokenizer.encode_to_vec(text)
+    if options.json {
+        return .Ok(tokens_json(tokenizer, ids, options.tokens))
+    }
+    let lines = rs.vec_of([host.show.numbers(ids, " ")])
+    if options.tokens {
+        let pieces: Vec<str> = [tokenizer.decode([id]) for id in ids]
+        lines.push("tokens     : ${rs.join(pieces, " | ")}")
+    }
+    rs.extend(mut lines, [
+        "count      : ${ids.len()}",
+        "vocabulary : ${tokenizer.token_count()}",
+        "merges     : ${tokenizer.merge_count()}",
+        "specials   : ${tokenizer.special_count()}",
+    ])
+    .Ok(rs.join(lines, "\n"))
 }
 
-priv fn numbers(ids: [u32]) -> str {
-    let shown: Vec<str> = ["${id}" for id in ids]
-    rs.join(shown, " ")
+/// Texts with their length as a little-endian `u32` in front of each.
+pub fn frames(data: [u8]) -> Result<Vec<str>, str> {
+    let texts: Vec<str> = Vec.new()
+    let at: u64 = 0
+    while at < data.len() {
+        if data.len() - at < 4 {
+            return .Err("truncated frame header")
+        }
+        let length = rs.u32_le(data[at..at + 4]).to_u64()
+        at += 4
+        if data.len() - at < length {
+            return .Err("truncated frame body")
+        }
+        let .Ok(text) = rs.from_utf8(data[at..at + length]) else { return .Err("frame is not valid UTF-8") }
+        texts.push(text)
+        at += length
+    }
+    .Ok(texts)
 }
 
-/// The ten likeliest tokens after `text`.
-priv fn logits(image: [u8], text: str) -> Result<str, str> {
+priv fn tokens_json(tokenizer: lm.tokenizer.Tokenizer, ids: [u32], tokens: bool) -> str {
+    let list = host.show.numbers(ids, ",")
+    if !tokens {
+        return "{\"ids\":[${list}]}"
+    }
+    let names: Vec<str> = [host.show.json(tokenizer.token(id) ?? "") for id in ids]
+    "{\"ids\":[${list}],\"tokens\":[${rs.join(names, ",")}]}"
+}
+
+/// The likeliest tokens after the text.
+priv fn logits(image: [u8], options: host.args.Options) -> Result<str, str> needs { std.sys.Fs, std.sys.Stdio } {
+    let text = host.io.prompt(options)?
     let gguf = lm.gguf.Gguf.open(image).map_err({ move error => "${error}" })?
     let tokenizer = lm.tokenizer.Tokenizer.from_gguf(gguf).map_err({ move error => "${error}" })?
+    if options.chat {
+        text = lm.chat.ChatFormat.from_gguf(gguf).map_err({ move error => "${error}" })?.prompt(.None, text)
+    }
     let tokens = tokenizer.encode_to_vec(text)
-    let model = lm.model.Model.from_mapped(image, tokens.len() + 1).map_err({ move error => "${error}" })?
+    if tokens.is_empty() {
+        return .Err("the prompt encodes to no tokens")
+    }
+    let model = lm.model.Model.from_mapped(image, tokens.len()).map_err({ move error => "${error}" })?
     let values = model.logits_buffer().map_err({ move error => "${error}" })?
     model.forward_batch(image, tokens, { => false }).map_err({ move error => "${error}" })?
     model.logits(image, mut values).map_err({ move error => "${error}" })?
     let lines: Vec<str> = Vec.new()
-    for _ in 0..10 {
+    for _ in 0..std.num.min(options.top, values.len()) {
         let best: u64 = 0
         for id in 0..values.len() {
             if values[id] > values[best] {
                 best = id
             }
         }
-        lines.push("${best} ${rs.fixed(values[best], 4)}")
+        let name = host.show.json(tokenizer.decode([best.to_u32()]))
+        let value = rs.fixed(values[best], 6)
+        lines.push(if options.json {
+            "{\"id\":${best},\"logit\":${value},\"token\":${name}}"
+        } else {
+            "${rs.pad_left("${best}", 8)}  ${rs.pad_left(value, 13)}  ${name}"
+        })
         values[best] = std.f32.NEG_INFINITY
     }
-    .Ok(rs.join(lines, "\n"))
-}
-
-/// The likeliest answer, its token numbers and the time it took.
-priv fn chat(image: [u8], text: str, limit: u64, context: u64, think: bool) -> Result<str, str> needs { std.sys.Clock } {
-    let gguf = lm.gguf.Gguf.open(image).map_err({ move error => "${error}" })?
-    let tokenizer = lm.tokenizer.Tokenizer.from_gguf(gguf).map_err({ move error => "${error}" })?
-    let format = lm.chat.ChatFormat.from_gguf(gguf).map_err({ move error => "${error}" })?
-    let stops = format.stop_ids(tokenizer).map_err({ move error => "${error}" })?
-    let model = lm.model.Model.from_mapped(image, context).map_err({ move error => "${error}" })?
-    let values = model.logits_buffer().map_err({ move error => "${error}" })?
-    let sampler = lm.sampling.SamplingProfile.bench().sampler().map_err({ move error => "${error}" })?
-    let tokens = tokenizer.encode_to_vec(format.prompt_with(.None, text, think))
-    let start = std.sys.Clock.now()
-    model.forward_batch(image, tokens, { => false }).map_err({ move error => "${error}" })?
-    model.logits(image, mut values).map_err({ move error => "${error}" })?
-    let ready = std.sys.Clock.now()
-    let ids: Vec<u32> = Vec.new()
-    let decoder = tokenizer.stream()
-    let reply: str = ""
-    while ids.len() < limit && model.position() < context {
-        let next = sampler.pick_with_history(mut values, []).map_err({ move error => "${error}" })?
-        if rs.has(stops, next) {
-            break
-        }
-        ids.push(next)
-        reply.push(decoder.push(next))
-        model.forward(image, next, { => false }).map_err({ move error => "${error}" })?
-        model.logits(image, mut values).map_err({ move error => "${error}" })?
+    if options.json {
+        return .Ok("{\"tokens\":[${host.show.numbers(tokens, ",")}],\"logits\":[${rs.join(lines, ",")}]}")
     }
-    reply.push(decoder.finish())
-    let done = std.sys.Clock.now()
-    .Ok("${reply}\nids        : ${numbers(ids)}\nprompt     : ${tokens.len()} tokens, ${rate(tokens.len(), ready - start)}\ngenerated  : ${ids.len()} tokens, ${rate(ids.len(), done - ready)}")
-}
-
-priv fn rate(tokens: u64, ns: u64) -> str {
-    let seconds = std.num.max(ns, 1).to_f64() / 1e9
-    "${rs.fixed(seconds.to_f32(), 2)} s (${rs.fixed((tokens.to_f64() / seconds).to_f32(), 2)} tok/s)"
+    .Ok("prompt     : ${tokens.len()} tokens\n${rs.pad_left("id", 8)}  ${rs.pad_left("logit", 13)}  token\n${rs.join(lines, "\n")}")
 }

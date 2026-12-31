@@ -1,0 +1,130 @@
+/// The host tool's options and dialog.
+namespace host.tests
+
+priv fn encode(text: str) -> Vec<u32> {
+    [byte.to_u32() for byte in std.bytes.of_str(text)]
+}
+
+/// What the model would read, with ">" in front if it has to forget the rest first.
+priv fn planned(mut dialog: host.dialog.Dialog, prompt: str, used: u64, capacity: u64) -> str {
+    match dialog.plan(prompt, used, capacity, 16, { text => encode(text) }) {
+        .Ok(host.dialog.Plan.Continue(tokens)) => text_of(tokens)
+        .Ok(host.dialog.Plan.Restart(tokens)) => ">${text_of(tokens)}"
+        .Err(why) => why
+    }
+}
+
+priv fn text_of(tokens: [u32]) -> str {
+    let bytes: Vec<u8> = [token.to_u8() for token in tokens]
+    std.text.from_utf8_lossy(bytes)
+}
+
+priv const FULL: u64 = 1 << 40
+
+test "a first turn is a full prompt" {
+    for format in [lm.chat.ChatFormat.ChatMl, lm.chat.ChatFormat.Llama3] {
+        let dialog = host.dialog.Dialog.new(.None, format, false)
+        assert planned(mut dialog, "Hi", 0, 1024) == format.prompt(.None, "Hi")
+    }
+}
+
+test "later turns go on from what the model remembers" {
+    let format = lm.chat.ChatFormat.ChatMl
+    let dialog = host.dialog.Dialog.new(.Some("Rules"), format, false)
+    dialog.complete("Hi", "Hello")
+    assert planned(mut dialog, "Next", 0, 1024) == format.continuation("Next")
+}
+
+test "a full context loses its oldest turn" {
+    let format = lm.chat.ChatFormat.ChatMl
+    let dialog = host.dialog.Dialog.new(.Some("Rules"), format, false)
+    dialog.complete("first", "one")
+    dialog.complete("second", "two")
+    let kept = [(lm.chat.Role.User, "second"), (lm.chat.Role.Assistant, "two")]
+    let expected = format.transcript(.Some("Rules"), kept, "third")
+    assert planned(mut dialog, "third", FULL, expected.len() + 16) == ">${expected}"
+    assert dialog.turns.len() == 2
+    assert dialog.turns[0].text == "second"
+}
+
+test "the system text stays when all turns go" {
+    let format = lm.chat.ChatFormat.Llama3
+    let dialog = host.dialog.Dialog.new(.Some("Rules"), format, false)
+    dialog.complete("first", "one")
+    let expected = format.transcript(.Some("Rules"), [], "second")
+    assert planned(mut dialog, "second", FULL, expected.len() + 16) == ">${expected}"
+    assert dialog.turns.is_empty()
+}
+
+test "Qwen3 thinks only when asked to" {
+    let off = host.dialog.Dialog.new(.None, lm.chat.ChatFormat.Qwen3, false)
+    let on = host.dialog.Dialog.new(.None, lm.chat.ChatFormat.Qwen3, true)
+    let start = "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n"
+    assert planned(mut off, "Hi", 0, 1024) == "${start}<think>\n\n</think>\n\n"
+    assert planned(mut on, "Hi", 0, 1024) == start
+}
+
+test "a turn that can never fit is an error" {
+    let dialog = host.dialog.Dialog.new(.None, lm.chat.ChatFormat.ChatMl, false)
+    assert planned(mut dialog, "Hi", 0, 4).ends_with("--ctx is 4")
+}
+
+test "a reset keeps the system text" {
+    let format = lm.chat.ChatFormat.ChatMl
+    let dialog = host.dialog.Dialog.new(.Some("Rules"), format, false)
+    dialog.complete("Hi", "Hello")
+    dialog.reset()
+    assert planned(mut dialog, "Again", 0, 1024) == format.prompt(.Some("Rules"), "Again")
+}
+
+priv fn refused(command: str, words: [str]) -> bool {
+    host.args.parse(command, words).is_err()
+}
+
+test "options of a chat" {
+    let options = rs.unwrap_ok(host.args.parse("chat", ["--max-tokens", "128", "--ids", "Write", "a -b", "--repeat-penalty", "1.3", "--stop", "x"]))
+    assert options.max_tokens == 128 && options.ids && options.text == "Write a -b"
+    assert options.repeat_penalty == 1.3 && options.stop == ["x"]
+}
+
+test "options that make no sense are refused" {
+    assert refused("chat", ["--max-tokens", "0"])
+    assert refused("chat", ["--max-tokens", "1048577"])
+    assert refused("chat", ["--max-tokens"])
+    assert refused("chat", ["--seed", "x"])
+    assert refused("chat", ["--row", "1"])
+    assert refused("chat", ["--prompt-file", "p.txt", "--stdin"])
+    assert refused("chat", ["--prompt-file", "p.txt", "text"])
+    assert refused("chat", ["--dialog", "--raw"])
+}
+
+priv fn stops(wanted: [str]) -> Result<Vec<u32>, str> {
+    host.args.stop_ids(rs.vec_of([2u32]), wanted, { text => if text == "<end>" { .Some(7) } else if text == "5" { .Some(9) } else { .None } }, 100)
+}
+
+test "stop markers are tokens or token numbers" {
+    assert rs.unwrap_ok(stops(["<end>", " <end> ", "2"])) == [2, 7]
+    assert rs.unwrap_ok(stops(["42"])) == [2, 42]
+    assert rs.unwrap_ok(stops(["5"])) == [2, 9]
+    assert stops(["100"]).is_err()
+    assert stops(["nothing"]).is_err()
+    assert stops([" "]).is_err()
+}
+
+test "a reply needs room in the context" {
+    assert rs.unwrap_ok(host.chat.room(10, 20, .None)) == 30
+    assert rs.unwrap_ok(host.chat.room(10, 20, .Some(64))) == 64
+    assert host.chat.room(10, 20, .Some(29)).is_err()
+    assert host.chat.room(~0, 1, .None).is_err()
+}
+
+test "numbers in scientific notation" {
+    assert host.show.scientific(0.0, 9) == "0.000000000e0"
+    assert host.show.scientific(-1234.5, 3) == "-1.234e3" || host.show.scientific(-1234.5, 3) == "-1.235e3"
+    assert host.show.scientific(0.00125, 2) == "1.25e-3"
+    assert host.show.scientific(9.9999, 2) == "1.00e1"
+}
+
+test "text inside JSON" {
+    assert host.show.json("a\"b\\c\n\u{1}") == "\"a\\\"b\\\\c\\n\\u0001\""
+}

@@ -1,0 +1,241 @@
+// What is in a model file: inspect, scan, dequant and tensor.
+namespace host.inspect
+
+priv const PREVIEW: u64 = 72
+
+/// Tensors shown from the start and from the end without `--tensors`.
+priv const HEAD: u64 = 8
+priv const TAIL: u64 = 4
+
+pub fn inspect(image: [u8], path: str, all: bool) -> Result<str, str> {
+    let gguf = lm.gguf.Gguf.open(image).map_err({ move error => "${error}" })?
+    let used = rs.fold(gguf.tensors(), 0, { sum, tensor => sum + (tensor.byte_len() ?? 0) })
+    let lines = rs.vec_of([
+        "model        : ${path}",
+        "size         : ${host.show.size(image.len())}",
+        "format       : GGUF v${gguf.version()}",
+        "architecture : ${gguf.find_str("general.architecture") ?? "?"}",
+        "name         : ${gguf.find_str("general.name") ?? "?"}",
+    ])
+    if gguf.find_u64("general.file_type") is .Some(kind) {
+        lines.push("file type    : ${lm.gguf.types.file_type_name(kind) ?? "unknown"} (${kind})")
+    }
+    rs.extend(mut lines, [
+        "alignment    : ${gguf.alignment()}",
+        "metadata     : ${gguf.metadata().len()} keys",
+        "tensors      : ${gguf.tensors().len()}",
+        "data start   : ${gguf.data_offset()}",
+        "data size    : ${host.show.size(gguf.data_len())}",
+        "accounted    : ${host.show.size(used)} of ${host.show.size(gguf.data_len())}, gap ${gguf.data_len().saturating_sub(used)}",
+        "",
+        "metadata",
+    ])
+    for entry in gguf.metadata() {
+        lines.push("  ${rs.pad_right(entry.key, 44)}  ${value_text(entry.value)}")
+    }
+    lines.push("")
+    lines.push("quantization mix")
+    let kinds: Vec<(lm.gguf.types.TensorType, u64, u64)> = Vec.new()
+    for tensor in gguf.tensors() {
+        let bytes = tensor.byte_len() ?? 0
+        if rs.position(kinds, { entry => entry.0 == tensor.kind }) is .Some(at) {
+            kinds[at].1 += 1
+            kinds[at].2 += bytes
+        } else {
+            kinds.push((tensor.kind, 1, bytes))
+        }
+    }
+    kinds.sort_by_key({ entry => ~entry.2 })
+    for (kind, count, bytes) in kinds {
+        lines.push("  ${rs.pad_right(kind.name(), 7)}  ${rs.pad_left("${count}", 4)} tensors  ${rs.pad_left(host.show.size(bytes), 13)}")
+    }
+    lines.push("")
+    lines.push("tensors")
+    lines.push(row("name", "dims", "type", "bytes", "offset"))
+    let count = gguf.tensors().len()
+    for i in 0..count {
+        if !all && count > HEAD + TAIL && i >= HEAD && i < count - TAIL {
+            if i == HEAD {
+                lines.push("  … ${count - HEAD - TAIL} more, use --tensors")
+            }
+            continue
+        }
+        let tensor = gguf.tensors()[i]
+        lines.push(row(tensor.name, host.show.dimensions(tensor.dimensions()), tensor.kind.name(), "${tensor.byte_len() ?? 0}", "${tensor.offset}"))
+    }
+    lines.push("  total ${used} bytes")
+    .Ok(rs.join(lines, "\n"))
+}
+
+priv fn row(name: str, sizes: str, kind: str, bytes: str, offset: str) -> str {
+    "  ${rs.pad_right(name, 40)}  ${rs.pad_left(sizes, 20)}  ${rs.pad_right(kind, 7)}  ${rs.pad_left(bytes, 13)}  ${rs.pad_left(offset, 13)}"
+}
+
+priv fn value_text(value: lm.gguf.value.MetaValue) -> str {
+    if value.as_str() is .Some(text) {
+        let shown: str = ""
+        for ch in rs.str_chars(text) {
+            if rs.char_count(shown) == PREVIEW {
+                return "${host.show.json(shown)}…"
+            }
+            shown.push_scalar(ch)
+        }
+        return host.show.json(shown)
+    }
+    if value.as_array() is .Some((kind, count, _)) {
+        return "[${kind.name()}; ${count}]"
+    }
+    if value.as_bool() is .Some(flag) {
+        return "${flag}"
+    }
+    match value {
+        lm.gguf.value.MetaValue.F32(number) => "${number}"
+        lm.gguf.value.MetaValue.F64(number) => "${number}"
+        lm.gguf.value.MetaValue.I8(number) => "${number}"
+        lm.gguf.value.MetaValue.I16(number) => "${number}"
+        lm.gguf.value.MetaValue.I32(number) => "${number}"
+        lm.gguf.value.MetaValue.I64(number) => "${number}"
+        _ => "${value.as_u64() ?? 0}"
+    }
+}
+
+/// The checksum of the file as it was read, and how fast that was.
+pub fn scan(image: [u8], path: str, ns: u64) -> str {
+    let crc = lm.crc32.Crc32.new()
+    crc.update(image)
+    let seconds = std.num.max(ns, 1).to_f64() / 1e9
+    let speed = image.len().to_f64() / seconds / 1048576.0
+    "file      : ${path}\nbytes     : ${image.len()}\ncrc32     : ${rs.hex(crc.finish().to_u64(), 8)}\nelapsed   : ${rs.fixed64(seconds, 3)} s\nthroughput: ${rs.fixed64(speed, 1)} MiB/s"
+}
+
+priv struct Stats {
+    count: u64
+    min: f32
+    max: f32
+    mean: f64
+    rms: f64
+    crc: u32
+}
+
+/// Unpacks a whole tensor; `raw` gets its values as little-endian `f32`.
+priv fn measure(gguf: lm.gguf.Gguf<[u8]>, image: [u8], tensor: lm.gguf.TensorInfo, mut raw: Option<Vec<u8>>) -> Result<Stats, str> {
+    let layout = tensor.kind.layout()
+    let .Some((from, to)) = gguf.tensor_range(tensor) else { return .Err("tensor ${tensor.name} has no byte size") }
+    let chunk = std.num.max((1 << 20) / layout.bytes, 1)
+    let values: Vec<f32> = Vec.filled(chunk * layout.elements, 0.0f32)
+    let crc = lm.crc32.Crc32.new()
+    let stats = Stats { count: 0, min: std.f32.INFINITY, max: std.f32.NEG_INFINITY, mean: 0.0, rms: 0.0, crc: 0 }
+    let at = from
+    while at + layout.bytes <= to {
+        let blocks = std.num.min(chunk, (to - at) / layout.bytes)
+        let count = blocks * layout.elements
+        lm.quant.dequantize(tensor.kind, image[at..at + blocks * layout.bytes], mut values[..count]).map_err({ move error => "cannot decode ${tensor.name}: ${error}" })?
+        for value in values[..count] {
+            stats.min = if value < stats.min { value } else { stats.min }
+            stats.max = if value > stats.max { value } else { stats.max }
+            stats.mean += value.to_f64()
+            stats.rms += value.to_f64() * value.to_f64()
+            let bytes = rs.to_le_bytes_u32(value.to_bits())
+            crc.update(bytes)
+            rs.on_some(mut raw, { mut out => rs.extend(mut out, bytes) })
+        }
+        stats.count += count
+        at += blocks * layout.bytes
+    }
+    let count = std.num.max(stats.count, 1).to_f64()
+    stats.mean /= count
+    stats.rms = (stats.rms / count).sqrt()
+    stats.crc = crc.finish()
+    .Ok(stats)
+}
+
+/// One line for every tensor: what its values are like after unpacking.
+pub fn dequant_all(image: [u8]) -> Result<str, str> {
+    let gguf = lm.gguf.Gguf.open(image).map_err({ move error => "${error}" })?
+    let lines: Vec<str> = Vec.new()
+    let raw: Option<Vec<u8>> = .None
+    for tensor in gguf.tensors() {
+        let stats = measure(gguf, image, tensor, mut raw)?
+        lines.push(rs.join([
+            tensor.name.clone(),
+            tensor.kind.name(),
+            "${stats.count}",
+            host.show.scientific(stats.min.to_f64(), 9),
+            host.show.scientific(stats.max.to_f64(), 9),
+            host.show.scientific(stats.mean, 9),
+            host.show.scientific(stats.rms, 9),
+            rs.hex(stats.crc.to_u64(), 8),
+        ], "\t"))
+    }
+    .Ok(rs.join(lines, "\n"))
+}
+
+pub fn dequant(image: [u8], name: str, file: Option<str>) -> Result<str, str> needs { std.sys.Fs } {
+    let gguf = lm.gguf.Gguf.open(image).map_err({ move error => "${error}" })?
+    let .Some(tensor) = gguf.tensor(name) else { return .Err("tensor ${name} is not in the model") }
+    let raw: Option<Vec<u8>> = if file.is_some() { .Some(Vec.new()) } else { .None }
+    let stats = measure(gguf, image, tensor, mut raw)?
+    let layout = tensor.kind.layout()
+    let lines = rs.vec_of([
+        "tensor     : ${name}",
+        "type       : ${tensor.kind.name()}",
+        "dims       : ${host.show.dimensions(tensor.dimensions())}",
+        "elements   : ${stats.count}",
+        "blocks     : ${stats.count / layout.elements} x ${layout.bytes} B = ${host.show.size(tensor.byte_len() ?? 0)}",
+        "min        : ${host.show.scientific(stats.min.to_f64(), 9)}",
+        "max        : ${host.show.scientific(stats.max.to_f64(), 9)}",
+        "mean       : ${host.show.scientific(stats.mean, 9)}",
+        "rms        : ${host.show.scientific(stats.rms, 9)}",
+        "crc32      : ${rs.hex(stats.crc.to_u64(), 8)}",
+    ])
+    if file is .Some(path) {
+        (try std.sys.Fs.write(path, raw ?? Vec.new())).map_err({ move error => "cannot write ${path}: ${error}" })?
+        lines.push("written    : ${path} (${host.show.size(stats.count * 4)})")
+    }
+    .Ok(rs.join(lines, "\n"))
+}
+
+/// The input every row is multiplied with, the same in every run.
+priv fn input(count: u64) -> Vec<f32> {
+    [((i % 17).to_f32() - 8.0) * 0.125 for i in 0..count]
+}
+
+/// Rows times a fixed input: `rows` of them, or one compared with the plain way of doing it.
+pub fn tensor(image: [u8], options: host.args.Options) -> Result<str, str> {
+    let gguf = lm.gguf.Gguf.open(image).map_err({ move error => "${error}" })?
+    let tensor = lm.tensor.Tensor.load(gguf, options.text).map_err({ move error => "${error}" })?
+    let input = input(tensor.row_len())
+    let lines: Vec<str> = Vec.new()
+    if options.rows is .Some(count) {
+        for i in 0..std.num.min(count, tensor.rows() ?? 0) {
+            let value = tensor.dot_row([], i, input).map_err({ move error => "${error}" })?
+            lines.push("${i}\t${host.show.scientific(value.to_f64(), 9)}")
+        }
+        return .Ok(rs.join(lines, "\n"))
+    }
+    let dot = tensor.dot_row([], options.row, input).map_err({ move error => "${error}" })?
+    let values: Vec<f32> = Vec.filled(tensor.row_len(), 0.0f32)
+    tensor.dequantize_row([], options.row, mut values).map_err({ move error => "${error}" })?
+    let naive: f32 = 0.0
+    for i in 0..values.len() {
+        naive += values[i] * input[i]
+    }
+    let delta = (dot - naive).abs()
+    let same = delta <= 1e-4 * (1.0 + naive.abs())
+    let shown = rs.join([
+        "tensor     : ${tensor.name()}",
+        "type       : ${tensor.stored_kind().name()}",
+        "compute    : ${tensor.kind().name()}",
+        "dims       : ${host.show.dimensions(tensor.dims())}",
+        "elements   : ${tensor.elements()}",
+        "rows       : ${tensor.rows() ?? 0}",
+        "row bytes  : ${tensor.row_bytes()}",
+        "stored     : ${host.show.size(tensor.bytes([]).len())}",
+        "row        : ${options.row}",
+        "dot        : ${host.show.scientific(dot.to_f64(), 9)}",
+        "naive      : ${host.show.scientific(naive.to_f64(), 9)}",
+        "delta      : ${host.show.scientific(delta.to_f64(), 3)}",
+        "match      : ${if same { "yes" } else { "no" }}",
+    ], "\n")
+    if same { .Ok(shown) } else { .Err(shown) }
+}

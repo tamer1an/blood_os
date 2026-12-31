@@ -1,0 +1,72 @@
+/// Numbers and text the way the host tool prints them.
+namespace host.show
+
+/// `1.250e-3`: one digit, `digits` more, and the power of ten.
+pub fn scientific(value: f64, digits: u64) -> str {
+    if !value.is_finite() {
+        return "${value}"
+    }
+    let size = value.abs()
+    let power: i64 = 0
+    while size >= 10.0 {
+        size /= 10.0
+        power += 1
+    }
+    while size > 0.0 && size < 1.0 {
+        size *= 10.0
+        power -= 1
+    }
+    let shown = rs.fixed64(size, digits)
+    if shown.starts_with("10") {
+        shown = rs.fixed64(1.0, digits)
+        power += 1
+    }
+    let sign = if value < 0.0 { "-" } else { "" }
+    "${sign}${shown}e${power}"
+}
+
+/// `text` as a JSON string.
+pub fn json(text: str) -> str {
+    let out: str = "\""
+    for ch in rs.str_chars(text) {
+        match ch {
+            '"' => out.push("\\\"")
+            '\\' => out.push("\\\\")
+            '\n' => out.push("\\n")
+            '\r' => out.push("\\r")
+            '\t' => out.push("\\t")
+            _ => if ch < ' ' { out.push("\\u${rs.hex(ch.to_u64(), 4)}") } else { out.push_scalar(ch) }
+        }
+    }
+    out.push("\"")
+    out
+}
+
+pub fn numbers(ids: [u32], between: str) -> str {
+    let shown: Vec<str> = ["${id}" for id in ids]
+    rs.join(shown, between)
+}
+
+pub fn seconds(ns: u64) -> str {
+    "${rs.fixed64(ns.to_f64() / 1e9, 2)} s"
+}
+
+pub fn rate(count: u64, ns: u64) -> str {
+    rs.fixed64(count.to_f64() * 1e9 / std.num.max(ns, 1).to_f64(), 2)
+}
+
+pub fn dimensions(sizes: [u64]) -> str {
+    let shown: Vec<str> = ["${size}" for size in sizes]
+    rs.join(shown, "x")
+}
+
+pub fn size(bytes: u64) -> str {
+    let units = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"]
+    let value = bytes.to_f64()
+    let unit: u64 = 0
+    while value >= 1024.0 && unit + 1 < units.len() {
+        value /= 1024.0
+        unit += 1
+    }
+    if unit == 0 { "${bytes} B" } else { "${bytes} B (${rs.fixed64(value, 1)} ${units[unit]})" }
+}
