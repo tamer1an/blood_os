@@ -20,7 +20,7 @@ test "formats header with app version and build" {
         profile: "qwen3",
     }
     let text = format_header("chat", "1.0.1", "abc1234 2026-12-26T10:00Z", "QWEN.GGUF", "128", true, sampling)
-    assert text.starts_with("MINDOS CHAT LOG\napp: chat 1.0.1\n")
+    assert text.starts_with("BLOOD OS CHAT LOG\napp: chat 1.0.1\n")
     assert text.contains("\nbuild: abc1234 2026-12-26T10:00Z\nmodel: QWEN.GGUF\n")
     assert text.contains("\nmax_tokens: 128\nids: yes\n")
     assert text.contains("sampling: temperature=0.60 top_p=0.95 top_k=20 seed=42 repeat_penalty=1.30 repeat_last_n=96 profile=qwen3\n")

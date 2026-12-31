@@ -31,7 +31,7 @@ class ProjectConfig:
 
     @property
     def fat_disk_image(self) -> Path:
-        return self.root_dir / "target" / "mindos_fat32.img"
+        return self.root_dir / "target" / "bloodos_fat32.img"
 
     @property
     def user_program(self) -> Path:
@@ -63,11 +63,11 @@ class ProjectConfig:
 
     @property
     def ahci_disk_image(self) -> Path:
-        return self.root_dir / "target" / "mindos_ahci.img"
+        return self.root_dir / "target" / "bloodos_ahci.img"
 
     @property
     def nvme_disk_image(self) -> Path:
-        return self.root_dir / "target" / "mindos_nvme.img"
+        return self.root_dir / "target" / "bloodos_nvme.img"
 
     @property
     def dist_dir(self) -> Path:
@@ -79,7 +79,7 @@ class ProjectConfig:
 
     @property
     def usb_disk_image(self) -> Path:
-        return self.dist_dir / "mindos_usb.img"
+        return self.dist_dir / "bloodos_usb.img"
 
     @property
     def boot_dir(self) -> Path:

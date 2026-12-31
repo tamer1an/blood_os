@@ -142,7 +142,7 @@ pub fn os.terminal.KernelTerminal.close_session(mut this: os.terminal.KernelTerm
     this.clear_tail()
     this.session_exec = false
     os.services.console.set_input_hold(false)
-    this.push_line(os.utils.i18n.tr(common.i18n.Msg.SessionStopped), os.terminal.theme.overlay())
+    this.push_line(os.utils.i18n.tr(common.i18n.Msg.SessionStopped), os.terminal.theme.note())
     this.dirty.full = true
     true
 }
@@ -211,7 +211,7 @@ priv fn os.terminal.KernelTerminal.send_line(mut this: os.terminal.KernelTermina
     let tail = os.services.console.take_tail()
     if !this.input.is_empty() {
         if this.session_hint.is_empty() {
-            this.push_line("${this.session_prompt}${tail.text}${this.input}", os.terminal.theme.teal())
+            this.push_line("${this.session_prompt}${tail.text}${this.input}", os.terminal.theme.accent())
             this.push_line("", os.terminal.theme.text())
         }
         os.terminal.history.remember(mut this.session_history, this.input.clone())
@@ -312,12 +312,12 @@ pub fn os.terminal.KernelTerminal.tick_session(mut this: os.terminal.KernelTermi
         let (name, rip) = (os.user.fault.name(fault.kind), rs.hex(fault.rip, 0))
         let (addr, error) = (rs.hex(fault.address, 0), rs.hex(fault.error, 0))
         os.utils.bootlog.log("USER: fault kind=${name} error=0x${error} rip=0x${rip} addr=0x${addr}\n")
-        this.push_line("${os.utils.i18n.tr(common.i18n.Msg.UserFault)}: ${name} @ 0x${rip} addr 0x${addr} err 0x${error}", os.terminal.theme.red())
+        this.push_line("${os.utils.i18n.tr(common.i18n.Msg.UserFault)}: ${name} @ 0x${rip} addr 0x${addr} err 0x${error}", os.terminal.theme.bad())
         return .Some(SessionEnd.Fault)
     }
     let code = step.exit ?? 0
     if code != 0 {
-        this.push_line("${os.utils.i18n.tr(common.i18n.Msg.UserExitPrefix)}: 0x${rs.hex(code, 0)}", os.terminal.theme.overlay())
+        this.push_line("${os.utils.i18n.tr(common.i18n.Msg.UserExitPrefix)}: 0x${rs.hex(code, 0)}", os.terminal.theme.note())
     }
     .Some(SessionEnd.Exit(code))
 }

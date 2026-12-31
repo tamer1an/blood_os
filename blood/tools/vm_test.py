@@ -36,7 +36,7 @@ def disk(name: str, megabytes: int = 64, boot: bool = True, kind: str = "fat") -
         note.write_text("kept on ntfs\n")
         run("ntfscp", "-q", path, note, "note.txt")
     else:
-        run("mkfs.vfat", "-F", "32", "-n", "MINDOS", path)
+        run("mkfs.vfat", "-F", "32", "-n", "BLOODOS", path)
         (path.with_suffix(".txt")).write_text("line one\nline two\n")
         run("mcopy", "-i", path, path.with_suffix(".txt"), "::/note.txt")
     if boot:
@@ -128,7 +128,7 @@ def test_ahci():
 
 def test_nvme():
     path = disk("nvme")
-    files_survive("nvme", [*drive(path, "d0"), "-device", "nvme,serial=MINDOS,drive=d0"], path)
+    files_survive("nvme", [*drive(path, "d0"), "-device", "nvme,serial=BLOODOS,drive=d0"], path)
 
 
 def test_ata():
@@ -164,7 +164,7 @@ def test_programs():
         command(m, "n")
         command(m, "cp target.txt apps/../TARGET.TXT -y")
         m.shot("copies")
-        for line in ["lang uk", "theme classic", "info", "lang en", "theme hud", "about", "cp none.txt x.txt",
+        for line in ["lang uk", "theme classic", "info", "lang en", "theme toon", "about", "cp none.txt x.txt",
                      "rmdir apps", "drive 9", "uptime", "ram on", "nonsense"]:
             command(m, line)
         m.shot("answers")
@@ -179,7 +179,7 @@ def test_programs():
     run("fsck.vfat", "-n", path)
     listing = run("mdir", "-b", "-/", "-i", path)
     assert "HELLO_DIR" in listing, listing
-    assert run("mtype", "-i", path, "::/USER.TXT") == "mind os file io\n"
+    assert run("mtype", "-i", path, "::/USER.TXT") == "blood os file io\n"
     assert run("mtype", "-i", path, "::/two words.txt") == "kept text\n"
     assert run("mtype", "-i", path, "::/target.txt") == "other\n"
 
@@ -232,7 +232,7 @@ def test_chat():
         command(m, "shutdown", 0)
         m.process.wait(20)
     log = run("mtype", "-i", path, "::/chat.log")
-    assert log.startswith("MINDOS CHAT LOG\napp: chat 0.1.11\n"), log
+    assert log.startswith("BLOOD OS CHAT LOG\napp: chat 0.1.11\n"), log
     assert log.count("--- turn ---") == 2 and log.count("generated: 12 tokens") == 2, log
 
 
@@ -294,7 +294,7 @@ def test_install():
         command(m, "shutdown", 0)
         m.process.wait(20)
     image = f"{target}@@{ESP_START * 512}"
-    assert "MindOS" in run("mdir", "-b", "-/", "-i", image)
+    assert "BloodOS" in run("mdir", "-b", "-/", "-i", image)
     installed = [*drive(target, "d1"), "-device", "nvme,serial=B,drive=d1"]
     with Machine(OUT, "installed", installed, variables=OUT / "vm" / "install" / "vars.fd") as m:
         recovery(m)
@@ -360,9 +360,9 @@ def test_mouse():
 
 
 def test_theme():
-    """The background is the picture of the original's screenshots, also after the theme changed and back."""
-    reference = Image.open(Path(__file__).resolve().parents[2] / "docs/screenshots/home-qemu.png").convert("RGB")
-    points = [(1270, 100), (1050, 172), (640, 500), (5, 795), (200, 650), (5, 100)]
+    """Every tone of the landscape is where it belongs, also after the theme changed and back."""
+    tones = {(5, 100): (35, 20, 43), (990, 240): (52, 31, 61), (1155, 300): (44, 26, 53), (5, 795): (26, 13, 33), (1270, 100): (35, 20, 43)}
+    points, landscape = list(tones), list(tones.values())
     path = disk("theme")
     with Machine(OUT, "theme", [*drive(path, "d0"), "-device", "nvme,serial=A,drive=d0"]) as m:
         m.wait("USER: prompt")
@@ -370,15 +370,44 @@ def test_theme():
 
         def seen(name: str) -> list[tuple[int, int, int]]:
             shot = Image.open(m.shot(name)).convert("RGB")
-            assert shot.size == reference.size, shot.size
+            assert shot.size == (1280, 800), shot.size
             return [shot.getpixel(point) for point in points]
 
-        gradient = [reference.getpixel(point) for point in points]
-        assert seen("hud") == gradient, seen("hud")
+        assert seen("toon") == landscape, seen("toon")
         command(m, "theme classic")
         assert seen("classic") == [(17, 17, 27)] * len(points), seen("classic")
-        command(m, "theme hud")
-        assert seen("again") == gradient, seen("again")
+        command(m, "theme toon")
+        assert seen("again") == landscape, seen("again")
+        healthy(m)
+
+
+def test_pictures():
+    """Takes the pictures for docs/screenshots: the start, the shell and the recovery console."""
+    path = disk("pictures")
+    for name in ("Доповідь про форк.txt", "a rather long file name.txt"):
+        run("mcopy", "-i", path, path.with_suffix(".txt"), f"::/{name}")
+    args = [*drive(path, "d0"), "-device", "nvme,serial=BLOODOS,drive=d0"]
+    with Machine(OUT, "pictures", args) as m:
+        m.wait("BOOT: journal enabled")
+        for step in range(24):
+            m.shot(f"boot{step:02}")
+            if "BOOT: terminal ready" in m.text():
+                break
+            time.sleep(0.15)
+        m.wait("USER: prompt")
+        time.sleep(0.5)
+        command(m, "help", 1)
+        m.shot("terminal")
+        command(m, "clear")
+        command(m, "ls", 1)
+        m.shot("fs")
+        command(m, "clear")
+        command(m, "about", 1)
+        m.shot("about")
+        healthy(m)
+    with Machine(OUT, "pictures-home", args) as m:
+        recovery(m)
+        m.shot("home")
         healthy(m)
 
 
@@ -386,7 +415,7 @@ def test_usb_input():
     """Keyboard and mouse on USB only, on xHCI."""
     path = disk("usbinput")
     args = ["-device", "qemu-xhci,id=xhci", "-device", "usb-kbd,bus=xhci.0", "-device", "usb-mouse,bus=xhci.0",
-            *drive(path, "d0"), "-device", "nvme,serial=MINDOS,drive=d0"]
+            *drive(path, "d0"), "-device", "nvme,serial=BLOODOS,drive=d0"]
     with Machine(OUT, "usbinput", args) as m:
         m.wait("USER: prompt")
         time.sleep(0.5)
@@ -403,7 +432,7 @@ def test_usb_input():
 
 def test_hotplug():
     path, extra = disk("hotplug"), disk("plugged", boot=False)
-    args = ["-device", "qemu-xhci,id=xhci", *drive(path, "d0"), "-device", "nvme,serial=MINDOS,drive=d0", *drive(extra, "d1")]
+    args = ["-device", "qemu-xhci,id=xhci", *drive(path, "d0"), "-device", "nvme,serial=BLOODOS,drive=d0", *drive(extra, "d1")]
     with Machine(OUT, "hotplug", args) as m:
         m.wait("USER: prompt")
         at = len(m.text())

@@ -1,5 +1,11 @@
 namespace common.credits
 
+/// Where the source of this port is.
+pub const SOURCE: str = "https://github.com/tamer1an/blood_os"
+
+/// The project it was ported from.
+pub const UPSTREAM: str = "https://github.com/AndriiDiakun/mind_os"
+
 pub struct Credit {
     pub name_en: str
     pub name_uk: str
@@ -22,12 +28,18 @@ pub fn Credit.role(this: Credit, lang: common.i18n.Lang) -> str {
 }
 
 
-pub const THANKS: [Credit; 1] = [
+pub const THANKS: [Credit; 2] = [
     Credit {
     name_en: "Andrii Diakun",
     name_uk: "Андрій Дякун",
-    role_en: "Creator, architect and sole developer",
-    role_uk: "творець, архітектор і єдиний розробник",
+    role_en: "Author, architect and sole developer of Mind OS and MindLM",
+    role_uk: "автор, архітектор і єдиний розробник Mind OS та MindLM",
+},
+    Credit {
+    name_en: "Andrii Trybynenko",
+    name_uk: "Андрій Трибиненко",
+    role_en: "Port from Rust to Blood",
+    role_uk: "порт із Rust на Blood",
 },
 ]
 

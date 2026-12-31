@@ -30,7 +30,8 @@ pub fn about(lang: common.i18n.Lang, app: str, version: str) needs { user.sys.Sy
     for credit in common.credits.THANKS {
         user.output.line(common.style.Style.Text, "  ${credit.name(lang)} - ${credit.role(lang)}")
     }
-    user.output.prefixed(common.style.Style.Accent, common.i18n.Msg.AboutSourcePrefix, "https://github.com/AndriiDiakun/mind_os", lang)
+    user.output.prefixed(common.style.Style.Accent, common.i18n.Msg.AboutSourcePrefix, common.credits.SOURCE, lang)
+    user.output.prefixed(common.style.Style.Accent, common.i18n.Msg.AboutUpstreamPrefix, common.credits.UPSTREAM, lang)
     let (_, stamp) = build()
     user.output.prefixed(common.style.Style.Text, common.i18n.Msg.AboutBuildPrefix, stamp, lang)
     user.output.prefixed(common.style.Style.Text, common.i18n.Msg.AboutAppPrefix, common.version.label(app, version, user.sys.build_stamp()), lang)
@@ -39,7 +40,7 @@ pub fn about(lang: common.i18n.Lang, app: str, version: str) needs { user.sys.Sy
 pub fn theme(rest: str, lang: common.i18n.Lang) needs { user.sys.Sys } {
     if rest.trim().is_empty() {
         let id = std.num.max(user.sys.theme_get(), 0).to_u64()
-        let current = common.theme.ThemeKind.from_id(id) ?? common.theme.ThemeKind.Hud
+        let current = common.theme.ThemeKind.from_id(id) ?? common.theme.ThemeKind.Toon
         user.output.prefixed(common.style.Style.Text, common.i18n.Msg.ThemeNowPrefix, current.name(), lang)
         return
     }

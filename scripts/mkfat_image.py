@@ -244,8 +244,8 @@ def demo_files(config, extra=(), test_files: bool = True) -> list[tuple[str, byt
         "Другий рядок українською мовою.\n"
         "This English line verifies Latin rendering inside an LFN file.\n"
     ).encode("utf-8-sig")
-    readme = "Вітаємо у файловій системі Mind OS!\nПряме читання секторів ATA PIO та FAT працює успішно.\n".encode("utf-8")
-    cfg = "OS=mind_os\nVERSION=1.1.0\nARCH=x86_64\nMODE=Ring3\nVFS=FAT32\n".encode("ascii")
+    readme = "Вітаємо у файловій системі Blood OS!\nПряме читання секторів ATA PIO та FAT працює успішно.\n".encode("utf-8")
+    cfg = "OS=blood_os\nVERSION=0.1.0\nARCH=x86_64\nMODE=Ring3\nVFS=FAT32\n".encode("ascii")
     files = [
         ("EFI/BOOT/BOOTX64.EFI", efi_bytes),
         ("README.TXT", readme),
@@ -256,10 +256,10 @@ def demo_files(config, extra=(), test_files: bool = True) -> list[tuple[str, byt
     ]
     if test_files:
         biglog = "\n".join(
-            f"line {i:06d}: mind_os streaming cat pager test, heap-safe reading of arbitrarily large FAT files"
+            f"line {i:06d}: blood_os streaming cat pager test, heap-safe reading of arbitrarily large FAT files"
             for i in range(5000)
         ).encode("ascii") + b"\n"
-        fragmented_line = b"fragmented chain: mind_os follows FAT links across gaps\n"
+        fragmented_line = b"fragmented chain: blood_os follows FAT links across gaps\n"
         fragmented = fragmented_line * (4_000_000 // len(fragmented_line))
         files.append(("BIGLOG.TXT", biglog))
         files.append(("FRAGMENTED.BIN", fragmented))
@@ -309,7 +309,7 @@ def build_vbr() -> bytes:
     vbr[64] = 0x80
     vbr[66] = 0x29
     struct.pack_into("<I", vbr, 67, 0x19991024)
-    vbr[71:82] = b"MIND_OS    "
+    vbr[71:82] = b"BLOOD_OS   "
     vbr[82:90] = b"FAT32   "
     vbr[510:512] = b"\x55\xAA"
     return bytes(vbr)

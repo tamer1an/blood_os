@@ -1,4 +1,4 @@
-// Slice and Vec helpers shared by every Mind OS package.
+// Slice and Vec helpers shared by every Blood OS package.
 namespace rs
 
 pub fn at<T: std.Clone>(v: [T], i: u64) -> Option<T> {

@@ -2,9 +2,9 @@
 /// and the volume the kernel came from, leaves a log file there and takes the machine over.
 namespace os.uefi
 
-pub const LOG_NAME: str = "MINDOS.LOG"
+pub const LOG_NAME: str = "BLOODOS.LOG"
 
-priv const ID_NAME: str = "MINDOS.ID"
+priv const ID_NAME: str = "BLOODOS.ID"
 
 priv const DEFAULT_IMAGE_PATH: str = "\\EFI\\BOOT\\BOOTX64.EFI"
 
@@ -172,7 +172,7 @@ priv fn Firmware.pages(this: Firmware, bytes: u64) -> u64 needs { hw.Hw } {
 pub fn start(image: u64, systab: u64) -> Result<BootInfo, u64> needs { hw.Hw } {
     let fw = Firmware { image, systab, services: hw.Hw.r64(systab + BOOT_SERVICES) }
     os.efi.RUNTIME.store(hw.Hw.r64(systab + RUNTIME_SERVICES))
-    log("mind_os: UEFI stage start\n")
+    log("blood_os: UEFI stage start\n")
     fw.log_time()
     let fb = match fw.find_screen() {
         .Ok(fb) => fb
@@ -323,9 +323,9 @@ priv fn read_flag(name: str) -> Option<bool> needs { hw.Hw } {
 
 /// Was a recovery start asked for? The request counts once.
 priv fn take_recovery_request() -> bool needs { hw.Hw } {
-    let requested = read_flag("MindOsRecovery") ?? false
+    let requested = read_flag("BloodOsRecovery") ?? false
     if requested {
-        let _ = os.efi.set_variable("MindOsRecovery", os.efi.GLOBAL_VARIABLE, os.efi.VARIABLE_KEPT, [])
+        let _ = os.efi.set_variable("BloodOsRecovery", os.efi.GLOBAL_VARIABLE, os.efi.VARIABLE_KEPT, [])
     }
     requested
 }

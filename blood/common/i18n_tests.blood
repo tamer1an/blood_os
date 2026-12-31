@@ -26,7 +26,7 @@ test "ukrainian ui labels are translated" {
     assert text(Msg.CpuPrefix, Lang.Uk) == "Процесор: "
     assert text(Msg.LabelBoot, Lang.Uk) == "ЗАВАНТАЖЕННЯ"
     assert text(Msg.LabelBuild, Lang.Uk) == "ЗБІРКА"
-    assert text(Msg.AboutCopyright, Lang.Uk) == "Автор: Андрій Дякун, 2026"
+    assert text(Msg.AboutCopyright, Lang.Uk) == "Mind OS (C) 2026 Андрій Дякун; порт на Blood (C) 2026 Андрій Трибиненко"
     assert text(Msg.MemFreeOf, Lang.Uk).contains("вільно")
     assert text(Msg.InfoHeapSuffix, Lang.Uk).contains("розподілювач")
     assert text(Msg.PasteUseEditor, Lang.Uk).contains("редактор")
@@ -36,7 +36,7 @@ test "english ui labels stay english" {
     assert text(Msg.CpuPrefix, Lang.En) == "CPU: "
     assert text(Msg.LabelBoot, Lang.En) == "BOOT"
     assert text(Msg.LabelBuild, Lang.En) == "BUILD"
-    assert text(Msg.AboutCopyright, Lang.En) == "Copyright (C) 2026 Andrii Diakun"
+    assert text(Msg.AboutCopyright, Lang.En) == "Mind OS Copyright (C) 2026 Andrii Diakun; Blood port Copyright (C) 2026 Andrii Trybynenko"
     assert text(Msg.MemFreeOf, Lang.En).contains("free")
 }
 

@@ -42,7 +42,7 @@ pub fn bring_up(boot: os.uefi.BootInfo) -> Result<(), str> needs { hw.Hw } {
     os.memory.paging.kpti.set_fpu_mask(os.fpu.mask())
     let protections = os.drivers.cpu_.enable_protections()
     log("CPU: SMEP ${on(protections.smep)}, SMAP ${on(protections.smap)}\n")
-    log("BUILD: mind_os ${os.utils.buildinfo.stamp()}\n")
+    log("BUILD: blood_os ${os.utils.buildinfo.stamp()}\n")
     if os.utils.cmos.now() is .Some(t) {
         log("SESSION: ${t.year}-${two(t.month.to_u64())}-${two(t.day.to_u64())} ${two(t.hour.to_u64())}:${two(t.minute.to_u64())}:${two(t.second.to_u64())} (RTC local)\n")
     } else {

@@ -23,7 +23,7 @@ priv fn os.terminal.KernelTerminal.show_editor(mut this: os.terminal.KernelTermi
         }
         .Err(why) => {
             let msg = if why == os.terminal.editor.EditorError.TooLarge { common.i18n.Msg.EditorTooLarge } else { common.i18n.Msg.EditorBinary }
-            this.push_line(os.utils.i18n.tr(msg), os.terminal.theme.red())
+            this.push_line(os.utils.i18n.tr(msg), os.terminal.theme.bad())
             .Err(why)
         }
     }
@@ -70,7 +70,7 @@ pub fn os.terminal.KernelTerminal.handle_editor_key(mut this: os.terminal.Kernel
     if key == os.drivers.keys.Key.Escape {
         if this.editor is .Some(editor) && editor.modified() && !this.editor_esc_pending {
             this.editor_esc_pending = true
-            this.editor_notice = .Some((os.utils.i18n.tr(common.i18n.Msg.EditorUnsaved), os.terminal.theme.lavender()))
+            this.editor_notice = .Some((os.utils.i18n.tr(common.i18n.Msg.EditorUnsaved), os.terminal.theme.heading()))
             this.mark_editor(this.editor_status_rect())
             return
         }
@@ -110,7 +110,7 @@ pub fn os.terminal.KernelTerminal.handle_editor_key(mut this: os.terminal.Kernel
         os.drivers.keys.Key.Copy => {
             let end = if row + 1 < lines { "\n" } else { "" }
             this.clipboard.set("${editor.line(row)}${end}")
-            this.editor_notice = .Some((os.utils.i18n.tr(common.i18n.Msg.EditorCopied), os.terminal.theme.teal()))
+            this.editor_notice = .Some((os.utils.i18n.tr(common.i18n.Msg.EditorCopied), os.terminal.theme.accent()))
             true
         }
         _ => false
@@ -141,10 +141,10 @@ priv fn os.terminal.KernelTerminal.save_editor(mut this: os.terminal.KernelTermi
     let context = if this.edit_session is .Some(session) { session.context.clone() } else { vfs.current_context() }
     let saved = vfs.write_file_in(context, editor.path(), data)
     if saved is .Err(why) {
-        this.editor_notice = .Some((os.fs.error.err_text(why), os.terminal.theme.red()))
+        this.editor_notice = .Some((os.fs.error.err_text(why), os.terminal.theme.bad()))
     } else {
         editor.mark_saved()
-        this.editor_notice = .Some(("${os.utils.i18n.tr(common.i18n.Msg.EditorSavedPrefix)}${editor.path()}", os.terminal.theme.green()))
+        this.editor_notice = .Some(("${os.utils.i18n.tr(common.i18n.Msg.EditorSavedPrefix)}${editor.path()}", os.terminal.theme.good()))
     }
     this.editor = .Some(editor)
     this.editor_esc_pending = false
@@ -259,13 +259,13 @@ priv fn os.terminal.KernelTerminal.paint_editor_line(this: os.terminal.KernelTer
     let text_x = this.editor_text_x()
     let available = std.num.max(this.screen_w - text_x - this.metrics.scale(40), 1)
     let (start, end) = os.terminal.line_edit.visible_window(line, cursor, available, { ch => this.metrics.terminal_char_w(ch) })
-    let color = if active { os.terminal.theme.teal() } else { os.terminal.theme.overlay() }
+    let color = if active { os.terminal.theme.accent() } else { os.terminal.theme.note() }
     let number = "${index + 1}"
     this.write_at(display, this.left_x(), baseline, "${std.text.repeat("0", number_width(editor).saturating_sub(number.len()))}${number}", color)
     this.write_at(display, text_x, baseline, line[start..end].clone(), os.terminal.theme.text())
     if active && cursor_visible {
         let (y, h) = this.glyph_band(baseline)
-        display.fill_rect(text_x + this.width_of(line[start..cursor].clone()), y, 2, h, os.terminal.theme.teal())
+        display.fill_rect(text_x + this.width_of(line[start..cursor].clone()), y, 2, h, os.terminal.theme.accent())
     }
 }
 

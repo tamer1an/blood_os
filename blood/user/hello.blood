@@ -37,7 +37,7 @@ priv fn probe_mmap() needs { user.sys.Sys } {
 }
 
 priv fn probe_file() needs { user.sys.Sys } {
-    let payload = rs.bytes_of("mind os file io\n")
+    let payload = rs.bytes_of("blood os file io\n")
     let fd = user.sys.open("USER.TXT", user.sys.O_CREAT | user.sys.O_RDWR | user.sys.O_TRUNC)
     if fd < 0 {
         user.sys.println("file open failed: ${fd}")

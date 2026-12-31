@@ -1,6 +1,6 @@
 namespace os.fs.vfs
 
-priv const RECOVERY_MARKER: str = "MINDOS.RCV"
+priv const RECOVERY_MARKER: str = "BLOODOS.RCV"
 
 priv const PROBE_BUDGET_MS: u64 = 2000
 
@@ -195,7 +195,7 @@ pub fn VfsManager.resolve_boot_drive(
         }
         let open_ms = os.utils.timer.uptime_ms().wrapping_sub(started)
         let started = os.utils.timer.uptime_ms()
-        let has_marker: bool = fs.list_directory(drive, 0).map({ move entries => rs.any(entries, { file => os.fs.name.name_matches(file.name, "MINDOS.ID") }) }).unwrap_or(false)
+        let has_marker: bool = fs.list_directory(drive, 0).map({ move entries => rs.any(entries, { file => os.fs.name.name_matches(file.name, "BLOODOS.ID") }) }).unwrap_or(false)
         let matches_volume: bool = volume.map({ move volume => os.fs.fat.FatFs.volume_matches(drive, volume) }).unwrap_or(false)
         let t1 = if has_marker {
             "yes"

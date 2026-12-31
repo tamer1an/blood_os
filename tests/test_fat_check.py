@@ -27,7 +27,7 @@ def test_boot_log_is_required(tmp_path: Path) -> None:
 
 
 def test_boot_log_is_accepted(tmp_path: Path) -> None:
-    image = make_image(tmp_path, extra=[("BOOT.LOG", b"BUILD: mind_os test\n")])
+    image = make_image(tmp_path, extra=[("BOOT.LOG", b"BUILD: blood_os test\n")])
     assert check_image(image) == []
     assert check_boot_log(image) == []
 

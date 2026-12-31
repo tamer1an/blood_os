@@ -1,7 +1,7 @@
 /// The start page of the recovery console: what the machine has, and buttons for common commands.
 namespace os.terminal.dashboard
 
-pub const PROMPT: str = "mind_kernel> "
+pub const PROMPT: str = "blood_kernel> "
 
 priv const BOOT_VALUE: str = "UEFI x86_64"
 
@@ -128,27 +128,11 @@ pub fn menu_item_at(rect: MenuRect, x: i32, y: i32, items: u64) -> Option<u64> {
     .Some(((y - top) / rect.row).to_u64())
 }
 
-priv fn paint_corner_frame(display: os.drivers.display.KernelDisplay, ui: os.ui.Metrics, screen_w: i32) needs { hw.Hw } {
-    if !os.terminal.theme.active().hud_frame {
-        return
-    }
-    let stroke = thin(ui)
-    let edge = std.num.max(ui.scale(16), 10)
-    let top = std.num.max(ui.scale(8), 4)
-    let side = std.num.max(ui.scale(58), 34)
-    let span = std.num.min(ui.scale(144), std.num.max((screen_w - edge * 2 - ui.scale(48)), 24))
-    let notch = std.num.min(ui.scale(18), side / 2)
-    let right = screen_w - edge
-    let (main, dim) = (os.terminal.theme.border(), os.terminal.theme.accent_dim())
-    for (x, inward) in [(edge, 1i32), (right, -1i32)] {
-        display.line(x, top, x + inward * span, top, stroke, main)
-        display.line(x, top, x, top + side, stroke, main)
-        display.line(x + inward * span, top, x + inward * (span + notch), top + notch, stroke, dim)
-    }
-    let (bar_w, bar_h) = (std.num.max(ui.scale(22), 1), std.num.max(ui.scale(2), 1))
-    let bar_y = top + ui.scale(12)
-    display.fill_rect(edge + ui.scale(12), bar_y, bar_w, bar_h, dim)
-    display.fill_rect(right - ui.scale(12) - bar_w, bar_y, bar_w, bar_h, dim)
+/// A line drawn with a brush: thin at both ends, thickest in the middle.
+priv fn brush_line(display: os.drivers.display.KernelDisplay, x: i32, y: i32, w: i32, color: common.palette.Rgb) needs { hw.Hw } {
+    display.fill_rect(x, y, w, 1, color)
+    display.fill_rect(x + w / 8, y - 1, w - w / 4, 1, color)
+    display.fill_rect(x + w / 4, y + 1, w - w / 2, 1, color)
 }
 
 pub fn paint_header(
@@ -164,24 +148,26 @@ pub fn paint_header(
     let baseline = header_baseline(ui)
     let separator = separator_y(ui)
     display.fill_background_rect(0, 0, screen_w, separator + 2)
-    paint_corner_frame(display, ui, screen_w)
     let clock = clock_text(os.utils.cmos.seconds_of_day())
-    text(display, ui, clock, margin, baseline, os.terminal.theme.teal())
+    text(display, ui, clock, margin, baseline, os.terminal.theme.accent())
     let day: str = os.utils.cmos.now().map({ move now => os.utils.i18n.tr(weekday_msg(common.math.weekday(now.year.to_u32(), now.month.to_u32(), now.day.to_u32()))) }).unwrap_or("")
     let day_x = margin + ui.terminal_text_width(clock) + ui.scale(18)
     text(display, ui, day, day_x, baseline, os.terminal.theme.text())
-    let title: str = "Mind OS ${os.utils.buildinfo.VERSION}"
+    let title: str = "Blood OS ${os.utils.buildinfo.VERSION}"
     let title_x = screen_w - margin - ui.terminal_text_width(title)
-    text(display, ui, title, title_x, baseline, os.terminal.theme.teal())
+    text(display, ui, title, title_x, baseline, os.terminal.theme.accent())
+    let drop = std.num.clamp(ui.scale(6), 5, 11)
+    let drop_x = title_x - drop - ui.scale(8)
+    os.mascot.icon(display, drop_x, baseline - drop + 2, drop)
     if ram is .Some(ram) {
-        let ram_x = title_x - ui.scale(24) - ui.terminal_text_width(ram)
+        let ram_x = drop_x - drop - ui.scale(18) - ui.terminal_text_width(ram)
         let day_w = ui.terminal_text_width(day)
         if ram_x > day_x + day_w + ui.scale(16) {
-            text(display, ui, ram, ram_x, baseline, os.terminal.theme.overlay())
+            text(display, ui, ram, ram_x, baseline, os.terminal.theme.note())
         }
     }
     if !home_visible {
-        display.fill_rect(margin, separator, std.num.max(screen_w - margin * 2, 1), 1, os.terminal.theme.border())
+        brush_line(display, margin, separator, std.num.max(screen_w - margin * 2, 1), os.terminal.theme.border())
         return
     }
     let home = os.utils.i18n.tr(common.i18n.Msg.DashboardChip)
@@ -189,18 +175,17 @@ pub fn paint_header(
     let home_hover = hover == .Some(os.terminal.chip_layout.Hover.Home)
     if home_hover {
         let (radius, home) = (std.num.clamp(ui.scale(8), 4, 10), layout.home)
-        display.fill_round(home.x, home.y, home.w, home.h, radius, os.terminal.theme.selection())
-        display.stroke_round(home.x, home.y, home.w, home.h, radius, thin(ui), os.terminal.theme.teal())
+        display.sticker(home.x, home.y, home.w, home.h, radius, os.terminal.theme.ink(), 2, 0, os.terminal.theme.accent())
     }
     text(display, ui, home, home_x, baseline, if home_hover {
-        os.terminal.theme.teal()
+        os.terminal.theme.ink()
     } else {
-        os.terminal.theme.lavender()
+        os.terminal.theme.heading()
     })
     if !home_hover {
-        display.fill_rect(home_x, baseline + ui.scale(4), std.num.max(layout.home_text_w, 1), 1, os.terminal.theme.surface2())
+        display.fill_rect(home_x, baseline + ui.scale(4), std.num.max(layout.home_text_w, 1), 1, os.terminal.theme.rule())
     }
-    display.fill_rect(margin, separator, std.num.max(screen_w - margin * 2, 1), 1, os.terminal.theme.border())
+    brush_line(display, margin, separator, std.num.max(screen_w - margin * 2, 1), os.terminal.theme.border())
 }
 
 pub fn paint(
@@ -318,12 +303,12 @@ pub fn paint(
             let lines: Vec<str> = model_lines[index].clone()
             let active = active_id == .Some(drive.id)
             let letter_color = if active {
-                os.terminal.theme.green()
+                os.terminal.theme.good()
             } else {
-                os.terminal.theme.teal()
+                os.terminal.theme.accent()
             }
             let model_color = if active {
-                os.terminal.theme.green()
+                os.terminal.theme.good()
             } else {
                 os.terminal.theme.text()
             }
@@ -372,7 +357,7 @@ pub fn paint(
             let event = recent[index]
             let lines: Vec<str> = event_lines[index].clone()
             let color = if event.warn {
-                os.terminal.theme.red()
+                os.terminal.theme.bad()
             } else {
                 os.terminal.theme.text()
             }
@@ -423,23 +408,21 @@ priv fn paint_chips(
     clip: Option<os.terminal.chip_layout.Rect>,
 ) needs { hw.Hw } {
     let radius = std.num.clamp(ui.scale(8), 4, 10)
-    let stroke = thin(ui)
+    let ink = os.terminal.theme.ink()
     for index in 0..layout.chips.len() {
         let chip = layout.chips[index]
-        if (clip.map_or(false, { move clip => !chip.rect.expand(stroke).intersects(clip) })) {
+        if (clip.map_or(false, { move clip => !chip.rect.expand(layout.margin).intersects(clip) })) {
             continue
         }
         let open = menu is .Some(shown) && shown.chip_index == index
         let hovered = hover == .Some(os.terminal.chip_layout.Hover.Chip(index))
         let r = chip.rect
-        let back = if hovered { os.terminal.theme.selection() } else { os.terminal.theme.surface() }
-        let edge = if open || hovered { os.terminal.theme.teal() } else { os.terminal.theme.border() }
-        display.fill_round(r.x, r.y, r.w, r.h, radius, back)
-        display.stroke_round(r.x, r.y, r.w, r.h, radius, stroke, edge)
+        let back = if open || hovered { os.terminal.theme.accent() } else { os.terminal.theme.surface() }
+        display.sticker(r.x, r.y, r.w, r.h, radius, ink, 2, layout.margin, back)
         let text_x = chip.rect.x + (chip.rect.w - chip.text_w) / 2
         let baseline = chip.rect.y + chip.rect.h / 2 + ui.line_height() / 2 - ui.scale(2)
         text(display, ui, chip.label, text_x, baseline, if open || hovered {
-            os.terminal.theme.teal()
+            ink
         } else {
             os.terminal.theme.text()
         })
@@ -458,16 +441,14 @@ priv fn paint_menu(
     }
     let rect = menu_rect(ui, screen_w, chip, menu.items)
     let radius = std.num.clamp(ui.scale(8), 4, 10)
-    let stroke = thin(ui)
-    display.fill_round(rect.x, rect.y, rect.w, rect.h, radius, os.terminal.theme.surface())
-    display.stroke_round(rect.x, rect.y, rect.w, rect.h, radius, stroke, os.terminal.theme.border())
+    display.sticker(rect.x, rect.y, rect.w, rect.h, radius, os.terminal.theme.ink(), 2, layout.margin, os.terminal.theme.surface())
     for index in 0..menu.items.len() {
         paint_menu_item(display, ui, rect, menu, index)
     }
 }
 
 pub fn menu_row_rect(ui: os.ui.Metrics, rect: MenuRect, index: u64) -> os.terminal.chip_layout.Rect {
-    let inset = thin(ui)
+    let inset = 2
     let row_top = rect.y + rect.pad + index.to_i32() * rect.row
     os.terminal.chip_layout.Rect.new(rect.x + inset, row_top, std.num.max((rect.w - inset * 2), 1), rect.row)
 }
@@ -510,7 +491,7 @@ priv fn paint_menu_item(
     display.fill_rect(row.x, row.y, row.w, row.h, fill)
     let baseline = row.y + row.h / 2 + ui.line_height() / 2 - ui.scale(2)
     let color = if item.active {
-        os.terminal.theme.green()
+        os.terminal.theme.good()
     } else {
         os.terminal.theme.text()
     }
@@ -520,7 +501,7 @@ priv fn paint_menu_item(
         let dot = std.num.clamp(ui.scale(3), 2, 4)
         let dot_x = rect.x + rect.w - rect.pad - dot
         let dot_y = row.y + (row.h - dot) / 2
-        display.fill_circle(dot_x, dot_y, dot, os.terminal.theme.green())
+        display.fill_circle(dot_x, dot_y, dot, os.terminal.theme.good())
     }
 }
 
@@ -629,46 +610,44 @@ priv fn section(
 ) needs { hw.Hw } {
     let icon_top = top + (head - icon) / 2
     paint_icon(display, kind, margin, icon_top, icon)
-    text(display, ui, title, label_x, top + ui.line_height(), os.terminal.theme.teal())
+    text(display, ui, title, label_x, top + ui.line_height(), os.terminal.theme.accent())
 }
 
+/// Each section has a sticker of its own colour with a sign in ink.
 priv fn paint_icon(display: os.drivers.display.KernelDisplay, kind: Icon, x: i32, y: i32, size: i32) needs { hw.Hw } {
+    let ink = os.terminal.theme.ink()
+    let back = match kind {
+        Icon.System => os.terminal.theme.accent()
+        Icon.Storage => os.terminal.theme.title()
+        Icon.Usb => common.palette.BLOOD_LIGHT
+        Icon.Events => os.terminal.theme.text()
+    }
+    display.sticker(x, y, size, size, std.num.max(size / 4, 2), ink, 2, 2, back)
     let t = if size >= 18 { 2 } else { 1 }
-    let color = os.terminal.theme.teal()
+    let pad = size / 4
+    let (left, top, s) = (x + pad, y + pad, size - 2 * pad)
     match kind {
         Icon.System => {
-            display.stroke_round(x, y, size, size, 3, t, color)
-            let inner = std.num.max(size / 3, 2)
-            let at = (size - size / 3) / 2
-            display.stroke_rect(x + at, y + at, inner, inner, std.num.min(t, inner / 2), color)
+            display.stroke_rect(left, top, s, s, t, ink)
+            display.fill_rect(left + s / 2 - 1, top + s / 2 - 1, 2, 2, ink)
         }
         Icon.Storage => {
-            let bay = std.num.max(size / 3, 3)
             for index in 0..3i32 {
-                display.stroke_round(x, y + index * bay, size, std.num.max(bay - 2, 2), 2, t, color)
+                display.fill_rect(left, top + index * (s - t) / 2, s, t, ink)
             }
         }
         Icon.Usb => {
-            let cx = x + size / 2
-            let branch = size / 3
-            display.line(cx, y + size, cx, y + size / 6, t, color)
-            display.line(cx, y + size / 6, cx - size / 4, y + size / 3, t, color)
-            display.line(cx, y + size / 6, cx + size / 4, y + size / 3, t, color)
-            display.line(cx, y + size / 2, cx - branch, y + size / 2 - branch / 2, t, color)
-            display.line(cx, y + size * 2 / 3, cx + branch, y + size * 2 / 3 - branch / 2, t, color)
-            display.fill_circle(cx - branch - 1, y + size / 2 - branch / 2 - 1, 3, color)
+            let cx = left + s / 2
+            display.line(cx, top, cx, top + s - 1, t, ink)
+            display.line(cx, top + s * 2 / 3, left, top + s / 3, t, ink)
+            display.line(cx, top + s / 2, left + s - 1, top + s / 4, t, ink)
         }
         Icon.Events => {
-            display.stroke_round(x, y, size, size, 2, t, color)
-            display.line(x, y + size / 3, x + size - 1, y + size / 3, t, color)
-            for dx in [size / 3, size * 2 / 3] {
-                display.fill_rect(x + dx, y + size * 2 / 3, 2, 2, color)
+            for index in 0..3i32 {
+                let line = top + index * (s - t) / 2
+                display.fill_rect(left, line, t, t, ink)
+                display.fill_rect(left + 2 * t, line, s - 2 * t, t, ink)
             }
         }
     }
-}
-
-/// Outlines are one pixel wide, or two on large screens.
-priv fn thin(ui: os.ui.Metrics) -> i32 {
-    if ui.large_fonts() { 2 } else { 1 }
 }

@@ -64,7 +64,7 @@ pub fn format_header(
     } else {
         "no"
     }
-    "MINDOS CHAT LOG\napp: ${app} ${version}\nbuild: ${build_stamp}\nmodel: ${path}\nmax_tokens: ${max_tokens}\nids: ${t1}\nsampling: temperature=${rs.fixed(sampling.temperature, 2)} top_p=${rs.fixed(sampling.top_p, 2)} top_k=${top_k} seed=${sampling.seed} repeat_penalty=${rs.fixed(sampling.repeat_penalty, 2)} repeat_last_n=${sampling.repeat_last_n} profile=${sampling.profile}\n"
+    "BLOOD OS CHAT LOG\napp: ${app} ${version}\nbuild: ${build_stamp}\nmodel: ${path}\nmax_tokens: ${max_tokens}\nids: ${t1}\nsampling: temperature=${rs.fixed(sampling.temperature, 2)} top_p=${rs.fixed(sampling.top_p, 2)} top_k=${top_k} seed=${sampling.seed} repeat_penalty=${rs.fixed(sampling.repeat_penalty, 2)} repeat_last_n=${sampling.repeat_last_n} profile=${sampling.profile}\n"
 }
 
 pub fn format_turn(turn: TurnLog) -> str {

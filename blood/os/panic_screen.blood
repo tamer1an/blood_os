@@ -1,15 +1,15 @@
 /// The last thing on the screen: what stopped the kernel and what it had logged before.
 namespace os.panic_screen
 
-priv const BG: common.palette.Rgb = common.palette.rgb(17, 17, 27)
+priv const BG: common.palette.Rgb = common.palette.INK
 
-priv const PANEL: common.palette.Rgb = common.palette.rgb(30, 30, 46)
+priv const PANEL: common.palette.Rgb = common.palette.SURFACE
 
-priv const HEADER: common.palette.Rgb = common.palette.rgb(243, 139, 168)
+priv const HEADER: common.palette.Rgb = common.palette.ERROR
 
-priv const TEXT: common.palette.Rgb = common.palette.rgb(205, 214, 244)
+priv const TEXT: common.palette.Rgb = common.palette.TEXT
 
-priv const DIM: common.palette.Rgb = common.palette.rgb(147, 154, 183)
+priv const DIM: common.palette.Rgb = common.palette.MUTED
 
 priv const MARGIN: i32 = 60
 
@@ -27,12 +27,12 @@ pub fn set_screen(fb: os.drivers.display.FrameBufferConfig) needs { hw.Hw } {
 }
 
 pub fn fault(lines: [str]) needs { hw.Hw } {
-    show("MIND OS :: UNHANDLED CPU EXCEPTION", lines)
+    show("BLOOD OS :: UNHANDLED CPU EXCEPTION", lines)
 }
 
 pub fn panic(message: str) needs { hw.Hw } {
     let used = hw.Hw.heap_used() / 1024
-    show("MIND OS :: KERNEL PANIC", [message.clone(), "Heap: ${used} of ${hw.Hw.heap_size() / 1024} KiB in use", "System halted. Reset the machine to continue."])
+    show("BLOOD OS :: KERNEL PANIC", [message.clone(), "Heap: ${used} of ${hw.Hw.heap_size() / 1024} KiB in use", "System halted. Reset the machine to continue."])
 }
 
 /// Never waits: whoever holds a lock now may never give it back.

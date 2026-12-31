@@ -1,32 +1,24 @@
-/// What the screen shows while the kernel starts: a turning ring, a progress bar and either the
-/// list of stages or the log.
+/// What the screen shows while the kernel starts: the mascot filling up, a progress bar and either
+/// the list of stages or the log.
 namespace os.boot_screen
 
-pub const BG: common.palette.Rgb = common.palette.rgb(17, 17, 27)
+pub const BG: common.palette.Rgb = common.palette.BACKGROUND
 
-pub const ACCENT: common.palette.Rgb = common.palette.rgb(137, 220, 235)
+pub const ACCENT: common.palette.Rgb = common.palette.ACCENT
 
-pub const WHITE: common.palette.Rgb = common.palette.rgb(245, 247, 255)
+pub const WHITE: common.palette.Rgb = common.palette.TEXT
 
-pub const DIM: common.palette.Rgb = common.palette.rgb(108, 112, 134)
+pub const DIM: common.palette.Rgb = common.palette.FAINT
 
-pub const FOOTER_DIM: common.palette.Rgb = common.palette.rgb(74, 77, 96)
+pub const TRACK: common.palette.Rgb = common.palette.EMPTY
 
-pub const DEEP: common.palette.Rgb = common.palette.rgb(34, 48, 74)
-
-pub const TRACK: common.palette.Rgb = common.palette.rgb(49, 50, 68)
-
-pub const HEAD: common.palette.Rgb = common.palette.rgb(255, 255, 255)
-
-pub const GLOW_NEAR: common.palette.Rgb = common.palette.rgb(62, 106, 120)
-
-pub const TITLE_LEFT: str = "Mind"
+pub const TITLE_LEFT: str = "Blood"
 
 pub const TITLE_RIGHT: str = "OS"
 
 pub const HINT: str = "Hold SHIFT now for verbose diagnostics | F11 for recovery"
 
-pub const FOOTER: str = "Mind OS ${os.utils.buildinfo.VERSION} | GPL-3.0-only | (C) 2026 Andrii Diakun"
+pub const FOOTER: str = "Blood OS ${os.utils.buildinfo.VERSION}, a port of Mind OS ${os.utils.buildinfo.UPSTREAM} | GPL-3.0-only | (C) 2026 Andrii Diakun, Andrii Trybynenko"
 
 pub const FINAL_LABEL: str = "System starting"
 
@@ -91,11 +83,11 @@ pub fn BootScreen.draw(mut this: BootScreen, display: os.drivers.display.KernelD
             log_painted = true
         }
     }
-    os.boot_screen.ring.paint(display, this.ui, this.layout, frame_angle)
+    os.boot_screen.widgets.paint_mascot(display, this.layout, ratio, frame_angle)
     if full {
         display.flush_all()
     } else {
-        let clear = this.layout.ring_clear
+        let clear = this.layout.art_clear
         display.flush_rect(clear.x, clear.y, clear.w, clear.h)
         if progressed {
             let bar = this.layout.bar_clear

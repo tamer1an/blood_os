@@ -22,7 +22,7 @@ jobs:
           persist-credentials: false
 
       - name: Toolchain container (Blood is pinned by version and checksum)
-        run: docker build -t mindos-blood-dev blood/tools
+        run: docker build -t blood-os-dev blood/tools
 
       - name: Check, unit tests and fuzzing
         run: blood/tools/dev make -C blood test
@@ -49,7 +49,7 @@ jobs:
         run: sudo chmod 666 /dev/kvm || true
 
       - name: Toolchain container
-        run: docker build -t mindos-blood-dev blood/tools
+        run: docker build -t blood-os-dev blood/tools
 
       - name: Use the system in QEMU
         run: blood/tools/dev make -C blood vm-test

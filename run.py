@@ -8,7 +8,7 @@ from scripts.runner import launch_qemu, prepare_boot_disk, run_system_test
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="mind_os Build & Test Manager")
+    parser = argparse.ArgumentParser(description="blood_os Build & Test Manager")
     parser.add_argument("--build", action="store_true", help="Build the kernel and the programs")
     parser.add_argument("--run", action="store_true", help="Build and launch in QEMU")
     parser.add_argument("--check", action="store_true", help="Check the Blood code and run its unit tests")

@@ -40,11 +40,11 @@ def prepare_esp_disk(config: ProjectConfig) -> bool:
 
         readme_file = config.esp_dir / "README.TXT"
         if not readme_file.exists():
-            readme_file.write_text("Welcome to the Mind OS filesystem!\nDirect ATA PIO and FAT32 sector reads work.\n", encoding="utf-8")
+            readme_file.write_text("Welcome to the Blood OS filesystem!\nDirect ATA PIO and FAT32 sector reads work.\n", encoding="utf-8")
 
         cfg_file = config.esp_dir / "SYSTEM.CFG"
         if not cfg_file.exists():
-            cfg_file.write_text("OS=mind_os\nVERSION=1.1.0\nARCH=x86_64\nMODE=Ring3\nVFS=FAT32\n", encoding="utf-8")
+            cfg_file.write_text("OS=blood_os\nVERSION=0.1.0\nARCH=x86_64\nMODE=Ring3\nVFS=FAT32\n", encoding="utf-8")
 
         log_success(f"Image copied to {config.boot_efi_file}")
         return True
@@ -73,7 +73,7 @@ def qemu_command(
             "-device", "ich9-ahci,id=ahci0",
             "-drive", f"format=raw,file={config.ahci_disk_image.as_posix()},if=none,id=hdahci",
             "-device", "ide-hd,drive=hdahci,bus=ahci0.0",
-            "-device", "nvme,id=nvme0,serial=MINDOSNVME",
+            "-device", "nvme,id=nvme0,serial=BLOODOSNVME",
             "-drive", f"format=raw,file={config.nvme_disk_image.as_posix()},if=none,id=hdnvme",
             "-device", "nvme-ns,drive=hdnvme,bus=nvme0",
         ])

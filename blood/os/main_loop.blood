@@ -29,9 +29,9 @@ priv const DIAGNOSTICS_PAGE_MS: u64 = 4000
 priv const SESSION_FAILURE_WINDOW_MS: u64 = 10_000
 priv const SESSION_FAILURE_LIMIT: u32 = 3
 
-priv const EVENT_TEXT: common.palette.Rgb = common.palette.Rgb { r: 166, g: 173, b: 200 }
-priv const EVENT_OK: common.palette.Rgb = common.palette.Rgb { r: 166, g: 227, b: 161 }
-priv const DIAGNOSTICS_TITLE: common.palette.Rgb = common.palette.Rgb { r: 137, g: 220, b: 235 }
+priv const EVENT_TEXT: common.palette.Rgb = common.palette.MUTED
+priv const EVENT_OK: common.palette.Rgb = common.palette.SUCCESS
+priv const DIAGNOSTICS_TITLE: common.palette.Rgb = common.palette.ACCENT
 
 priv fn log(text: str) needs { hw.Hw } {
     os.utils.bootlog.log(text)
@@ -361,7 +361,7 @@ priv fn Loop.start_session(mut this: Loop) needs { hw.Hw } {
         .Err(why) => {
             log("USER: session start failed: ${why}\n")
             this.terminal.enter_recovery()
-            this.terminal.push_line("${os.utils.i18n.tr(common.i18n.Msg.UserFailed)} ${why}", os.terminal.theme.red())
+            this.terminal.push_line("${os.utils.i18n.tr(common.i18n.Msg.UserFailed)} ${why}", os.terminal.theme.bad())
         }
     }
 }
@@ -432,11 +432,11 @@ priv fn Loop.session_ended(mut this: Loop, failed: bool) needs { hw.Hw } {
         log("USER: crash loop, entering recovery\n")
         this.auto_start = false
         this.terminal.enter_recovery()
-        this.terminal.push_line(os.utils.i18n.tr(common.i18n.Msg.RecoveryAfterFailures), os.terminal.theme.red())
+        this.terminal.push_line(os.utils.i18n.tr(common.i18n.Msg.RecoveryAfterFailures), os.terminal.theme.bad())
         return
     }
     this.auto_start = true
-    this.terminal.push_line(os.utils.i18n.tr(common.i18n.Msg.ShellRestarting), os.terminal.theme.overlay())
+    this.terminal.push_line(os.utils.i18n.tr(common.i18n.Msg.ShellRestarting), os.terminal.theme.note())
 }
 
 priv fn Loop.late_log(mut this: Loop) needs { hw.Hw } {

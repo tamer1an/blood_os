@@ -4,9 +4,9 @@
 /// certain what it held: "cannot be read" is not the same as "is not there".
 namespace os.install.boot_entry
 
-pub const DESCRIPTION: str = "Mind OS"
+pub const DESCRIPTION: str = "Blood OS"
 
-pub const ENTRY_PATH: str = "\\EFI\\MindOS\\BOOTX64.EFI"
+pub const ENTRY_PATH: str = "\\EFI\\BloodOS\\BOOTX64.EFI"
 
 priv const ENTRY_SCAN_LIMIT: u64 = 0x00FF
 
@@ -58,7 +58,7 @@ priv fn description_span(data: [u8]) -> Option<(u64, u64)> {
     .None
 }
 
-pub fn is_mind_os(data: [u8]) -> bool {
+pub fn is_blood_os(data: [u8]) -> bool {
     let .Some((start, end)) = description_span(data) else {
         return false
     }
@@ -134,7 +134,7 @@ priv fn find_slot(part: os.fs.partition.PartitionInfo) -> Option<u64> needs { hw
     let free: Option<u64> = .None
     for index in 0..ENTRY_SCAN_LIMIT + 1 {
         match read(entry_name(index)) {
-            Variable.Value(data) => if is_mind_os(data) && matches_partition(data, part) {
+            Variable.Value(data) => if is_blood_os(data) && matches_partition(data, part) {
                 return .Some(index)
             }
             Variable.Missing => if free.is_none() {
@@ -179,7 +179,7 @@ pub fn remove(part: os.fs.partition.PartitionInfo) -> u64 needs { hw.Hw } {
     let removed: u64 = 0
     for index in 0..ENTRY_SCAN_LIMIT + 1 {
         let entry = read(entry_name(index))
-        if entry is Variable.Value(data) && is_mind_os(data) && matches_partition(data, part) && set(entry_name(index), []) {
+        if entry is Variable.Value(data) && is_blood_os(data) && matches_partition(data, part) && set(entry_name(index), []) {
             let _ = write_order(index, false)
             removed += 1
         }

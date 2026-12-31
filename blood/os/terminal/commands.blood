@@ -17,7 +17,7 @@ priv fn single(text: str, color: common.palette.Rgb) -> CommandOutput {
 }
 
 priv fn error(text: str) -> CommandOutput needs { hw.Hw } {
-    CommandOutput.Single(text.clone(), os.terminal.theme.red())
+    CommandOutput.Single(text.clone(), os.terminal.theme.bad())
 }
 
 priv const PATH_LIMIT: u64 = 48
@@ -46,15 +46,15 @@ priv fn list_command(vfs: os.fs.vfs.VfsManager, target: Option<str>) -> CommandO
     }
     let title = os.utils.i18n.tr(common.i18n.Msg.DirTitlePrefix)
     title.push(clamp_path(path, PATH_LIMIT))
-    let output: Vec<(str, common.palette.Rgb)> = rs.vec_of([(title, os.terminal.theme.mauve())])
+    let output: Vec<(str, common.palette.Rgb)> = rs.vec_of([(title, os.terminal.theme.title())])
     if entries.is_empty() {
-        output.push((os.utils.i18n.tr(common.i18n.Msg.EmptyDir), os.terminal.theme.overlay()))
+        output.push((os.utils.i18n.tr(common.i18n.Msg.EmptyDir), os.terminal.theme.note()))
         return CommandOutput.Multiple(output)
     }
     let items: Vec<common.listing.Item> = [common.listing.Item { name: (x1).name.clone(), is_dir: (x1).is_dir, size: (x1).size } for x1 in entries]
     let v1 = os.terminal.listing.layout(items, os.services.console.columns())
     for (text, kind) in v1 {
-        output.push((text.clone(), if kind == common.listing.RowKind.Dir { os.terminal.theme.teal() } else { os.terminal.theme.text() }))
+        output.push((text.clone(), if kind == common.listing.RowKind.Dir { os.terminal.theme.accent() } else { os.terminal.theme.text() }))
     }
     CommandOutput.Multiple(output)
 }
@@ -103,7 +103,7 @@ priv fn write_command(vfs: os.fs.vfs.VfsManager, rest: str) -> CommandOutput nee
         .Ok(()) => {
             let msg = os.utils.i18n.tr(common.i18n.Msg.WriteOkPrefix)
             msg.push(clamp_path(target, PATH_LIMIT))
-            CommandOutput.Single(msg, os.terminal.theme.green())
+            CommandOutput.Single(msg, os.terminal.theme.good())
         }
         .Err(err) => error(os.fs.error.err_text(err))
     }
@@ -152,7 +152,7 @@ priv fn bench(vfs: os.fs.vfs.VfsManager, arg: Option<str>) -> CommandOutput need
     text.push(os.utils.i18n.tr(common.i18n.Msg.BenchMillis))
     text.push("${tenths / 10}.${tenths % 10}")
     text.push(os.utils.i18n.tr(common.i18n.Msg.BenchSpeed))
-    CommandOutput.Single(text, os.terminal.theme.green())
+    CommandOutput.Single(text, os.terminal.theme.good())
 }
 
 priv fn quoted_arg(args: [str]) -> str {
@@ -190,13 +190,13 @@ priv fn gguf_command(vfs: os.fs.vfs.VfsManager, parts: [str], progress: (u64, u6
     match lines {
         .Ok(lines) => {
             let output = Vec.with_capacity(lines.len() + 1)
-            output.push(("${os.utils.i18n.tr(common.i18n.Msg.GgufTitle)} ${target}", os.terminal.theme.mauve()))
+            output.push(("${os.utils.i18n.tr(common.i18n.Msg.GgufTitle)} ${target}", os.terminal.theme.title()))
             rs.extend(mut output, [(line.clone(), os.terminal.theme.subtext()) for line in lines])
             CommandOutput.Multiple(output)
         }
         .Err(os.lm_.error.LmError.Fs(err)) => error(os.fs.error.err_text(err))
         .Err(os.lm_.error.LmError.Gguf(err)) => {
-            CommandOutput.Single("${os.utils.i18n.tr(common.i18n.Msg.GgufInvalid)} ${err}", os.terminal.theme.red())
+            CommandOutput.Single("${os.utils.i18n.tr(common.i18n.Msg.GgufInvalid)} ${err}", os.terminal.theme.bad())
         }
         .Err(os.lm_.error.LmError.Source) => error(os.utils.i18n.tr(common.i18n.Msg.ErrRead))
     }
@@ -245,7 +245,7 @@ pub fn execute_command(
     }
     match parsed {
         common.command.Command.Help => {
-            let list: Vec<(str, common.palette.Rgb)> = rs.vec_of([(os.utils.i18n.tr(common.i18n.Msg.HelpSystemTitle), os.terminal.theme.lavender())])
+            let list: Vec<(str, common.palette.Rgb)> = rs.vec_of([(os.utils.i18n.tr(common.i18n.Msg.HelpSystemTitle), os.terminal.theme.heading())])
             let width = common.command.usage_width(common.command.Target.Kernel) + common.command.HELP_GAP
             for group in common.command.HELP_GROUPS {
                 let started: bool = false
@@ -256,7 +256,7 @@ pub fn execute_command(
                     }
                     if !started {
                         started = true
-                        list.push((os.utils.i18n.tr(group.title()), os.terminal.theme.green()))
+                        list.push((os.utils.i18n.tr(group.title()), os.terminal.theme.good()))
                         let rule = "  "
                         for _ in 0..width {
                             rule.push_scalar('-')
@@ -293,7 +293,7 @@ pub fn execute_command(
             .None => {
                 let msg = os.utils.i18n.tr(common.i18n.Msg.KeysNowPrefix)
                 msg.push(os.drivers.keymap.layout().label())
-                CommandOutput.Single(msg, os.terminal.theme.teal())
+                CommandOutput.Single(msg, os.terminal.theme.accent())
             }
             .Some(name) => {
                 let layout: os.drivers.keymap.KeyboardLayout = match name {
@@ -304,27 +304,27 @@ pub fn execute_command(
                 os.drivers.keymap.set_layout(layout)
                 let msg = os.utils.i18n.tr(common.i18n.Msg.KeysNowPrefix)
                 msg.push(layout.label())
-                CommandOutput.Single(msg, os.terminal.theme.green())
+                CommandOutput.Single(msg, os.terminal.theme.good())
             }
         }
         common.command.Command.Lang => match rs.at(parts, 1) {
             .Some("en") => {
                 os.utils.i18n.set_lang(common.i18n.Lang.En)
-                single(os.utils.i18n.tr(common.i18n.Msg.LangNow), os.terminal.theme.green())
+                single(os.utils.i18n.tr(common.i18n.Msg.LangNow), os.terminal.theme.good())
             }
             .Some("uk") => {
                 os.utils.i18n.set_lang(common.i18n.Lang.Uk)
-                single(os.utils.i18n.tr(common.i18n.Msg.LangNow), os.terminal.theme.green())
+                single(os.utils.i18n.tr(common.i18n.Msg.LangNow), os.terminal.theme.good())
             }
             .Some(_) => error(os.utils.i18n.tr(common.i18n.Msg.BadLang))
-            .None => single(os.utils.i18n.tr(common.i18n.Msg.LangNow), os.terminal.theme.green())
+            .None => single(os.utils.i18n.tr(common.i18n.Msg.LangNow), os.terminal.theme.good())
         }
         common.command.Command.Theme => match rs.at(parts, 1) {
-            .None => CommandOutput.Single("${os.utils.i18n.tr(common.i18n.Msg.ThemeNowPrefix)}${os.terminal.theme.active_kind().name()}", os.terminal.theme.green())
+            .None => CommandOutput.Single("${os.utils.i18n.tr(common.i18n.Msg.ThemeNowPrefix)}${os.terminal.theme.active_kind().name()}", os.terminal.theme.good())
             .Some(name) => match common.theme.ThemeKind.parse(name) {
                 .Some(kind) => {
                     let _ = os.terminal.theme.set_kind(kind)
-                    CommandOutput.Single("${os.utils.i18n.tr(common.i18n.Msg.ThemeNowPrefix)}${kind.name()}", os.terminal.theme.green())
+                    CommandOutput.Single("${os.utils.i18n.tr(common.i18n.Msg.ThemeNowPrefix)}${kind.name()}", os.terminal.theme.good())
                 }
                 .None => error(os.utils.i18n.tr(common.i18n.Msg.BadTheme))
             }
@@ -355,7 +355,7 @@ pub fn execute_command(
             heap.push("${hw.Hw.heap_size() / (1024u64 * 1024)}")
             heap.push(os.utils.i18n.tr(common.i18n.Msg.InfoHeapSuffix))
             let list: Vec<(str, common.palette.Rgb)> = rs.vec_of([
-                (title, os.terminal.theme.green()),
+                (title, os.terminal.theme.good()),
                 (build, os.terminal.theme.subtext()),
                 (os.utils.i18n.tr(common.i18n.Msg.InfoArch), os.terminal.theme.subtext()),
                 (os.utils.i18n.tr(common.i18n.Msg.InfoStorage), os.terminal.theme.subtext()),
@@ -367,14 +367,14 @@ pub fn execute_command(
         }
         common.command.Command.About => {
             let list: Vec<(str, common.palette.Rgb)> = rs.vec_of([
-                (os.utils.i18n.tr(common.i18n.Msg.AboutTagline), os.terminal.theme.green()),
+                (os.utils.i18n.tr(common.i18n.Msg.AboutTagline), os.terminal.theme.good()),
                 (os.utils.i18n.tr(common.i18n.Msg.AboutCopyright), os.terminal.theme.subtext()),
                 (os.utils.i18n.tr(common.i18n.Msg.AboutLicense), os.terminal.theme.subtext()),
                 (os.utils.i18n.tr(common.i18n.Msg.AboutWarranty), os.terminal.theme.subtext()),
-                (os.utils.i18n.tr(common.i18n.Msg.AboutLicenseFile), os.terminal.theme.overlay()),
+                (os.utils.i18n.tr(common.i18n.Msg.AboutLicenseFile), os.terminal.theme.note()),
             ])
             let lang = os.utils.i18n.current_lang()
-            list.push((os.utils.i18n.tr(common.i18n.Msg.AboutThanksHeader), os.terminal.theme.teal()))
+            list.push((os.utils.i18n.tr(common.i18n.Msg.AboutThanksHeader), os.terminal.theme.accent()))
             for credit in common.credits.THANKS {
                 let line = "  "
                 line.push(credit.name(lang))
@@ -383,8 +383,11 @@ pub fn execute_command(
                 list.push((line, os.terminal.theme.text()))
             }
             let source = os.utils.i18n.tr(common.i18n.Msg.AboutSourcePrefix)
-            source.push("https://github.com/AndriiDiakun/mind_os")
-            list.push((source, os.terminal.theme.teal()))
+            source.push(common.credits.SOURCE)
+            list.push((source, os.terminal.theme.accent()))
+            let upstream = os.utils.i18n.tr(common.i18n.Msg.AboutUpstreamPrefix)
+            upstream.push(common.credits.UPSTREAM)
+            list.push((upstream, os.terminal.theme.accent()))
             let build = os.utils.i18n.tr(common.i18n.Msg.AboutBuildPrefix)
             build.push(os.utils.buildinfo.stamp())
             list.push((build, os.terminal.theme.subtext()))
@@ -415,11 +418,11 @@ pub fn execute_command(
                 common.i18n.Msg.RamOn
             } else {
                 common.i18n.Msg.RamOff
-            }).clone(), os.terminal.theme.green())
+            }).clone(), os.terminal.theme.good())
         }
         common.command.Command.Paging => {
             let snapshot = os.memory.paging.snapshot()
-            let list: Vec<(str, common.palette.Rgb)> = rs.vec_of([(os.utils.i18n.tr(common.i18n.Msg.PagingTitle), os.terminal.theme.mauve())])
+            let list: Vec<(str, common.palette.Rgb)> = rs.vec_of([(os.utils.i18n.tr(common.i18n.Msg.PagingTitle), os.terminal.theme.title())])
             let v4 = os.memory.paging.report.lines(snapshot)
             rs.extend(mut list, [(line.clone(), os.terminal.theme.subtext()) for line in v4])
             CommandOutput.Multiple(list)
@@ -428,11 +431,11 @@ pub fn execute_command(
         common.command.Command.Reboot => match rs.at(parts, 1).map({ move raw => rs.str_to_lowercase(raw) }) {
             .None => {
                 let _ = os.utils.reboot.request()
-                single(os.utils.i18n.tr(common.i18n.Msg.RebootMsg), os.terminal.theme.red())
+                single(os.utils.i18n.tr(common.i18n.Msg.RebootMsg), os.terminal.theme.bad())
             }
             .Some(mode) if mode == "recovery" => {
                 let _ = os.utils.reboot.request_recovery()
-                single(os.utils.i18n.tr(common.i18n.Msg.RebootRecoveryMsg), os.terminal.theme.red())
+                single(os.utils.i18n.tr(common.i18n.Msg.RebootRecoveryMsg), os.terminal.theme.bad())
             }
             .Some(_) => error(os.utils.i18n.tr(common.i18n.Msg.UsageReboot))
         }
@@ -441,16 +444,16 @@ pub fn execute_command(
                 return error(os.utils.i18n.tr(common.i18n.Msg.UsageShutdown))
             }
             let _ = os.utils.reboot.request_shutdown()
-            single(os.utils.i18n.tr(common.i18n.Msg.ShutdownMsg), os.terminal.theme.red())
+            single(os.utils.i18n.tr(common.i18n.Msg.ShutdownMsg), os.terminal.theme.bad())
         }
         common.command.Command.Int3 => {
             hw.Hw.trap()
-            single(os.utils.i18n.tr(common.i18n.Msg.Int3Ok), os.terminal.theme.green())
+            single(os.utils.i18n.tr(common.i18n.Msg.Int3Ok), os.terminal.theme.good())
         }
         common.command.Command.Log => {
             let lines = os.utils.bootlog.report()
             if lines.is_empty() {
-                single(os.utils.i18n.tr(common.i18n.Msg.LogEmpty), os.terminal.theme.overlay())
+                single(os.utils.i18n.tr(common.i18n.Msg.LogEmpty), os.terminal.theme.note())
             } else {
                 CommandOutput.StartLogPager { lines }
             }
@@ -464,8 +467,8 @@ pub fn execute_command(
             CommandOutput.StartLogPager { lines: os.drivers.usb.diagnostics.report(vfs) }
         }
         common.command.Command.Savelog => match os.diagnostics.save_log(vfs) {
-            .Ok(()) => single(os.utils.i18n.tr(common.i18n.Msg.BootLogSaved), os.terminal.theme.green())
-            .Err(_) => single(os.utils.i18n.tr(common.i18n.Msg.BootLogFailed), os.terminal.theme.red())
+            .Ok(()) => single(os.utils.i18n.tr(common.i18n.Msg.BootLogSaved), os.terminal.theme.good())
+            .Err(_) => single(os.utils.i18n.tr(common.i18n.Msg.BootLogFailed), os.terminal.theme.bad())
         }
         common.command.Command.Uptime => {
             os.utils.serial.write_str("TRACE uptime ticks=${os.utils.timer.ticks()} rtc=${os.utils.cmos.seconds_of_day()}\n")
@@ -477,7 +480,7 @@ pub fn execute_command(
             }
             let msg = os.utils.i18n.tr(common.i18n.Msg.UptimePrefix)
             msg.push(common.format.format_uptime_into(os.utils.timer.uptime_ms() / 1000, units))
-            CommandOutput.Single(msg, os.terminal.theme.teal())
+            CommandOutput.Single(msg, os.terminal.theme.accent())
         }
         common.command.Command.Install => {
             let check = rs.at(parts, 2) == .Some("check")
@@ -499,7 +502,7 @@ pub fn execute_command(
                 quoted_arg(parts[1..])
             }
             match vfs.change_dir(target) {
-                .Ok(()) => CommandOutput.Single(clamp_path(vfs.current_path(), PATH_LIMIT), os.terminal.theme.teal())
+                .Ok(()) => CommandOutput.Single(clamp_path(vfs.current_path(), PATH_LIMIT), os.terminal.theme.accent())
                 .Err(err) => error(os.fs.error.err_text(err))
             }
         }
@@ -509,7 +512,7 @@ pub fn execute_command(
             }
             let msg = os.utils.i18n.tr(common.i18n.Msg.CurrentPathPrefix)
             msg.push(clamp_path(vfs.current_path(), PATH_LIMIT))
-            CommandOutput.Single(msg, os.terminal.theme.teal())
+            CommandOutput.Single(msg, os.terminal.theme.accent())
         }
         common.command.Command.Cat => {
             if parts.len() < 2 {
@@ -527,7 +530,7 @@ pub fn execute_command(
                 .Ok(()) => {
                     let msg = os.utils.i18n.tr(common.i18n.Msg.RmOkPrefix)
                     msg.push(clamp_path(target, PATH_LIMIT))
-                    CommandOutput.Single(msg, os.terminal.theme.green())
+                    CommandOutput.Single(msg, os.terminal.theme.good())
                 }
                 .Err(err) => error(os.fs.error.err_text(err))
             }
@@ -541,7 +544,7 @@ pub fn execute_command(
                 .Ok(path) => {
                     let msg = os.utils.i18n.tr(common.i18n.Msg.MkdirOkPrefix)
                     msg.push(clamp_path(path, PATH_LIMIT))
-                    CommandOutput.Single(msg, os.terminal.theme.green())
+                    CommandOutput.Single(msg, os.terminal.theme.good())
                 }
                 .Err(err) => error(os.fs.error.err_text(err))
             }
@@ -555,7 +558,7 @@ pub fn execute_command(
                 .Ok(()) => {
                     let msg = os.utils.i18n.tr(common.i18n.Msg.RmdirOkPrefix)
                     msg.push(clamp_path(target, PATH_LIMIT))
-                    CommandOutput.Single(msg, os.terminal.theme.green())
+                    CommandOutput.Single(msg, os.terminal.theme.good())
                 }
                 .Err(err) => error(os.fs.error.err_text(err))
             }

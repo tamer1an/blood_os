@@ -238,6 +238,7 @@ pub enum Msg {
     AboutLicenseFile
     AboutThanksHeader
     AboutSourcePrefix
+    AboutUpstreamPrefix
     AboutBuildPrefix
     AboutAppPrefix
     AboutCopyright
@@ -494,9 +495,9 @@ pub fn text(msg: Msg, lang: Lang) -> str {
         }
         Msg.HelpTheme => {
             if uk {
-                "тема термінала: hud або classic"
+                "тема термінала: toon або classic"
             } else {
-                "Terminal theme: hud or classic"
+                "Terminal theme: toon or classic"
             }
         }
         Msg.HelpMem => {
@@ -690,16 +691,16 @@ pub fn text(msg: Msg, lang: Lang) -> str {
         }
         Msg.HelpInstall => {
             if uk {
-                "встановити Mind OS на ESP диска (додайте check для перевірки)"
+                "встановити Blood OS на ESP диска (додайте check для перевірки)"
             } else {
-                "Install Mind OS to a disk ESP (add check for a dry run)"
+                "Install Blood OS to a disk ESP (add check for a dry run)"
             }
         }
         Msg.HelpUninstall => {
             if uk {
-                "видалити Mind OS з ESP і прибрати завантажувальний запис"
+                "видалити Blood OS з ESP і прибрати завантажувальний запис"
             } else {
-                "Remove Mind OS from an ESP and drop its boot entry"
+                "Remove Blood OS from an ESP and drop its boot entry"
             }
         }
         Msg.HelpStart => {
@@ -830,9 +831,9 @@ pub fn text(msg: Msg, lang: Lang) -> str {
         }
         Msg.ShellWelcome => {
             if uk {
-                "оболонка mind_os: введіть help"
+                "оболонка blood_os: введіть help"
             } else {
-                "mind_os user shell: type help"
+                "blood_os user shell: type help"
             }
         }
         Msg.ShellInputFailed => {
@@ -921,9 +922,9 @@ pub fn text(msg: Msg, lang: Lang) -> str {
         }
         Msg.InstallTitle => {
             if uk {
-                "Куди встановлювати Mind OS:"
+                "Куди встановлювати Blood OS:"
             } else {
-                "Mind OS install targets:"
+                "Blood OS install targets:"
             }
         }
         Msg.InstallUsage => {
@@ -970,16 +971,16 @@ pub fn text(msg: Msg, lang: Lang) -> str {
         }
         Msg.InstallDone => {
             if uk {
-                "Mind OS встановлено. Перезавантажтеся й виберіть «Mind OS» у меню завантаження."
+                "Blood OS встановлено. Перезавантажтеся й виберіть «Blood OS» у меню завантаження."
             } else {
-                "Mind OS installed. Reboot and pick \"Mind OS\" in the boot menu."
+                "Blood OS installed. Reboot and pick \"Blood OS\" in the boot menu."
             }
         }
         Msg.InstallEntryFailed => {
             if uk {
-                "Файли скопійовано, але завантажувальний запис UEFI створити не вдалося. Додайте \\EFI\\MindOS\\BOOTX64.EFI вручну."
+                "Файли скопійовано, але завантажувальний запис UEFI створити не вдалося. Додайте \\EFI\\BloodOS\\BOOTX64.EFI вручну."
             } else {
-                "Files copied, but the UEFI boot entry could not be created. Add \\EFI\\MindOS\\BOOTX64.EFI manually."
+                "Files copied, but the UEFI boot entry could not be created. Add \\EFI\\BloodOS\\BOOTX64.EFI manually."
             }
         }
         Msg.InstallSecureBoot => {
@@ -1019,16 +1020,16 @@ pub fn text(msg: Msg, lang: Lang) -> str {
         }
         Msg.UninstallDone => {
             if uk {
-                "Mind OS видалено з цього диска."
+                "Blood OS видалено з цього диска."
             } else {
-                "Mind OS removed from this drive."
+                "Blood OS removed from this drive."
             }
         }
         Msg.UninstallNotFound => {
             if uk {
-                "Mind OS не встановлено на цьому диску."
+                "Blood OS не встановлено на цьому диску."
             } else {
-                "Mind OS is not installed on this drive."
+                "Blood OS is not installed on this drive."
             }
         }
         Msg.UninstallEntryLeft => {
@@ -1334,9 +1335,9 @@ pub fn text(msg: Msg, lang: Lang) -> str {
         }
         Msg.BadTheme => {
             if uk {
-                "Невідома тема. Варіанти: hud, classic"
+                "Невідома тема. Варіанти: toon, classic"
             } else {
-                "Unknown theme. Options: hud, classic"
+                "Unknown theme. Options: toon, classic"
             }
         }
         Msg.ThemeNowPrefix => {
@@ -1572,9 +1573,9 @@ pub fn text(msg: Msg, lang: Lang) -> str {
         }
         Msg.BootOk => {
             if uk {
-                "Ядро Mind OS успішно завантажено."
+                "Ядро Blood OS успішно завантажено."
             } else {
-                "Mind OS bare-metal kernel loaded successfully."
+                "Blood OS bare-metal kernel loaded successfully."
             }
         }
         Msg.DashboardHint => {
@@ -2132,9 +2133,9 @@ pub fn text(msg: Msg, lang: Lang) -> str {
         }
         Msg.AboutTagline => {
             if uk {
-                "Mind OS - експериментальна ОС для x86_64"
+                "Blood OS - порт Mind OS Андрія Дякуна мовою Blood, експериментальна ОС для x86_64"
             } else {
-                "Mind OS - experimental x86_64 operating system"
+                "Blood OS - a port of Mind OS by Andrii Diakun to Blood, an experimental x86_64 system"
             }
         }
         Msg.AboutLicense => {
@@ -2160,9 +2161,9 @@ pub fn text(msg: Msg, lang: Lang) -> str {
         }
         Msg.AboutThanksHeader => {
             if uk {
-                "Особлива подяка:"
+                "Автори:"
             } else {
-                "Special thanks to:"
+                "Authors:"
             }
         }
         Msg.AboutSourcePrefix => {
@@ -2170,6 +2171,13 @@ pub fn text(msg: Msg, lang: Lang) -> str {
                 "Джерело: "
             } else {
                 "Source : "
+            }
+        }
+        Msg.AboutUpstreamPrefix => {
+            if uk {
+                "Оригінал: "
+            } else {
+                "Upstream: "
             }
         }
         Msg.AboutBuildPrefix => {
@@ -2188,16 +2196,16 @@ pub fn text(msg: Msg, lang: Lang) -> str {
         }
         Msg.AboutCopyright => {
             if uk {
-                "Автор: Андрій Дякун, 2026"
+                "Mind OS (C) 2026 Андрій Дякун; порт на Blood (C) 2026 Андрій Трибиненко"
             } else {
-                "Copyright (C) 2026 Andrii Diakun"
+                "Mind OS Copyright (C) 2026 Andrii Diakun; Blood port Copyright (C) 2026 Andrii Trybynenko"
             }
         }
         Msg.InfoTitlePrefix => {
             if uk {
-                "Ядро Mind OS v"
+                "Ядро Blood OS v"
             } else {
-                "Mind OS kernel v"
+                "Blood OS kernel v"
             }
         }
         Msg.InfoBuildPrefix => {

@@ -369,7 +369,7 @@ pub fn KernelTerminal.toggle_menu(mut this: KernelTerminal, chip_index: u64, kin
             }
         }
         if items.is_empty() {
-            this.push_line(os.utils.i18n.tr(common.i18n.Msg.NoDrivesDetected), os.terminal.theme.red())
+            this.push_line(os.utils.i18n.tr(common.i18n.Msg.NoDrivesDetected), os.terminal.theme.bad())
             return
         }
     } else {
@@ -391,7 +391,7 @@ pub fn KernelTerminal.apply_menu(mut this: KernelTerminal, action: os.terminal.d
         .Drive(id) => {
             let switched = vfs.switch_drive(id)
             if switched is .Err(err) {
-                this.push_line(os.fs.error.err_text(err), os.terminal.theme.red())
+                this.push_line(os.fs.error.err_text(err), os.terminal.theme.bad())
             }
         }
         .Lang(lang) => os.utils.i18n.set_lang(lang)
@@ -524,7 +524,7 @@ pub fn KernelTerminal.enter(mut this: KernelTerminal, move entered: str, host: H
         this.dirty.full = true
     }
     this.push_line("", os.terminal.theme.text())
-    this.push_line("${os.terminal.dashboard.PROMPT}${entered}", os.terminal.theme.teal())
+    this.push_line("${os.terminal.dashboard.PROMPT}${entered}", os.terminal.theme.accent())
     this.push_line("", os.terminal.theme.text())
     this.last_output.clear()
     let started = os.utils.timer.uptime_ms()
@@ -548,7 +548,7 @@ pub fn KernelTerminal.enter(mut this: KernelTerminal, move entered: str, host: H
         .StartUser => {
             let started = this.start_user_session(os.user.space.Embedded.Init.bytes(), "")
             if started is .Err(why) {
-                this.push_line("${os.utils.i18n.tr(common.i18n.Msg.UserFailed)} ${why}", os.terminal.theme.red())
+                this.push_line("${os.utils.i18n.tr(common.i18n.Msg.UserFailed)} ${why}", os.terminal.theme.bad())
             }
         }
     }
@@ -581,7 +581,7 @@ priv fn KernelTerminal.start_pager(mut this: KernelTerminal, move pager: os.term
 
 /// `auto` turns the pages by itself, until a key is pressed.
 pub fn KernelTerminal.start_log_pager(mut this: KernelTerminal, move lines: Vec<str>, auto: bool, vfs: os.fs.vfs.VfsManager) needs { hw.Hw } {
-    this.push_line(os.utils.i18n.tr(common.i18n.Msg.LogTitle), os.terminal.theme.mauve())
+    this.push_line(os.utils.i18n.tr(common.i18n.Msg.LogTitle), os.terminal.theme.title())
     this.start_pager(os.terminal.pager.Pager.text(lines, this.metrics, this.text_px), auto, vfs)
 }
 
@@ -592,9 +592,9 @@ pub fn KernelTerminal.start_user_pager(mut this: KernelTerminal, job: os.user.pa
 
 priv fn KernelTerminal.open_file_pager(mut this: KernelTerminal, path: str, move handle: os.fs.vfs.OpenFile, vfs: os.fs.vfs.VfsManager) needs { hw.Hw } {
     this.selection = .None
-    this.push_line("${os.utils.i18n.tr(common.i18n.Msg.CatHeaderPrefix)}${path}", os.terminal.theme.mauve())
+    this.push_line("${os.utils.i18n.tr(common.i18n.Msg.CatHeaderPrefix)}${path}", os.terminal.theme.title())
     if handle.size() == 0 {
-        this.push_line(os.utils.i18n.tr(common.i18n.Msg.EmptyFile), os.terminal.theme.overlay())
+        this.push_line(os.utils.i18n.tr(common.i18n.Msg.EmptyFile), os.terminal.theme.note())
         this.finish_pager_session(0)
         return
     }
@@ -626,7 +626,7 @@ priv fn KernelTerminal.handle_pager_key(mut this: KernelTerminal, key: os.driver
         _ => {
             this.clear_selection()
             if key == .Escape || key == .Char(0x71) || key == .Char(0x51) {
-                this.close_pager(os.utils.i18n.tr(common.i18n.Msg.PagerQuit), os.terminal.theme.overlay())
+                this.close_pager(os.utils.i18n.tr(common.i18n.Msg.PagerQuit), os.terminal.theme.note())
             } else {
                 this.fill_pager_page(vfs)
             }
@@ -660,8 +660,8 @@ pub fn KernelTerminal.fill_pager_page(mut this: KernelTerminal, vfs: os.fs.vfs.V
     }
     match state {
         .Running => {}
-        .Eof => this.close_pager(os.utils.i18n.tr(end), os.terminal.theme.overlay())
-        .Binary => this.close_pager("${os.utils.i18n.tr(common.i18n.Msg.BinaryPrefix)}${size}${os.utils.i18n.tr(common.i18n.Msg.BytesSuffix)}", os.terminal.theme.lavender())
-        .Error(err) => this.close_pager(os.fs.error.err_text(err), os.terminal.theme.red())
+        .Eof => this.close_pager(os.utils.i18n.tr(end), os.terminal.theme.note())
+        .Binary => this.close_pager("${os.utils.i18n.tr(common.i18n.Msg.BinaryPrefix)}${size}${os.utils.i18n.tr(common.i18n.Msg.BytesSuffix)}", os.terminal.theme.heading())
+        .Error(err) => this.close_pager(os.fs.error.err_text(err), os.terminal.theme.bad())
     }
 }

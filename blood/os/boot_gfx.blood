@@ -5,11 +5,6 @@ pub fn blend_u8(dst: u8, src: u8, alpha: u8) -> u8 {
     ((src.to_u32() * alpha.to_u32() + dst.to_u32() * inverse + 127) / 255).to_u8()
 }
 
-pub fn add_u8(dst: u8, src: u8, alpha: u8) -> u8 {
-    let add = (src.to_u32() * alpha.to_u32() + 127) / 255
-    std.num.min((dst.to_u32() + add), 255).to_u8()
-}
-
 pub fn unpack_channel(word: u32, shift: u8, bits: u8) -> u8 {
     if bits == 0 || bits > 32 {
         return 0
@@ -22,21 +17,3 @@ pub fn unpack_channel(word: u32, shift: u8, bits: u8) -> u8 {
     let value = word >> shift.to_u32() & mask
     ((value.to_u64() * 255 + mask.to_u64() / 2) / mask.to_u64()).to_u8()
 }
-
-pub fn arc_alpha(index: i32, span: i32) -> u8 {
-    if span <= 0 || index < 0 || index >= span {
-        return 0
-    }
-    let level = index * 255 / span
-    let inverse = 255 - level
-    (inverse * inverse / 255).to_u8()
-}
-
-pub fn glow_alpha(distance: i32, extent: i32) -> u8 {
-    if extent <= 0 || distance < 0 || distance >= extent {
-        return 0
-    }
-    let level = 255 - distance * 255 / extent
-    (level * level / 255).to_u8()
-}
-

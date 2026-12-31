@@ -161,7 +161,7 @@ priv fn os.terminal.KernelTerminal.draw_input_row(this: os.terminal.KernelTermin
         return
     }
     let prompt = this.prompt_text()
-    this.write_at(display, left, y, prompt, os.terminal.theme.teal())
+    this.write_at(display, left, y, prompt, os.terminal.theme.accent())
     let (input_x, start, end) = this.input_view()
     let after_prompt = left + this.width_of(prompt)
     if this.session && !this.custom_session() && !this.session_tail.is_empty() {
@@ -177,7 +177,7 @@ priv fn os.terminal.KernelTerminal.draw_input_row(this: os.terminal.KernelTermin
     }
     this.write_at(display, input_x, y, this.input[start..end].clone(), os.terminal.theme.white())
     if cursor_visible {
-        this.write_at(display, input_x + this.width_of(this.input[start..this.cursor].clone()), y, "_", os.terminal.theme.teal())
+        this.write_at(display, input_x + this.width_of(this.input[start..this.cursor].clone()), y, "_", os.terminal.theme.accent())
     }
 }
 
@@ -230,7 +230,7 @@ priv fn progress_label(kind: u64) -> common.i18n.Msg {
 
 priv fn os.terminal.KernelTerminal.draw_progress(this: os.terminal.KernelTerminal, display: os.drivers.display.KernelDisplay, done: u64, total: u64, kind: u64, started: u64) needs { hw.Hw } {
     let label = os.utils.i18n.tr(progress_label(kind))
-    let color = os.terminal.theme.teal()
+    let color = os.terminal.theme.accent()
     let x = this.left_x()
     let y = this.input_baseline()
     let elapsed = os.utils.timer.uptime_ms().saturating_sub(started)
@@ -328,7 +328,7 @@ pub fn os.terminal.KernelTerminal.redraw_caret(this: os.terminal.KernelTerminal,
     display.fill_background_rect(caret.x, caret.y, caret.w, caret.h)
     let y = this.input_baseline()
     if cursor_visible {
-        this.write_at(display, caret.x, y, "_", os.terminal.theme.teal())
+        this.write_at(display, caret.x, y, "_", os.terminal.theme.accent())
     } else if rs.first(rs.str_chars(this.input[this.cursor..])) is .Some(ch) {
         this.write_at(display, caret.x, y, std.text.from_scalar(ch), os.terminal.theme.white())
     }

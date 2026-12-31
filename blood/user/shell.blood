@@ -83,7 +83,7 @@ pub fn run(welcome: bool, app: str, version: str) needs { user.sys.Sys } {
     }
     let buffer: Vec<u8> = Vec.filled(LINE_LIMIT, 0u8)
     loop {
-        user.sys.set_prompt("mind> ", "")
+        user.sys.set_prompt("blood> ", "")
         let .Some(line) = user.sys.read_line(mut buffer) else {
             user.output.message(common.style.Style.Error, common.i18n.Msg.ShellInputFailed, lang)
             break

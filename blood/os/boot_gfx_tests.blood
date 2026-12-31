@@ -7,12 +7,6 @@ test "blend hits both endpoints" {
     assert (middle >= 99 && middle <= 101)
 }
 
-test "add saturates" {
-    assert add_u8(250, 200, 255) == 255
-    assert add_u8(10, 200, 0) == 10
-    assert add_u8(0, 255, 128) == 128
-}
-
 test "channel unpack scales to full range" {
     assert unpack_channel(0xAB, 0, 8) == 0xAB
     assert unpack_channel(0x1F, 0, 5) == 255
@@ -21,26 +15,5 @@ test "channel unpack scales to full range" {
     assert (mid >= 128 && mid <= 130)
     assert unpack_channel(0xFFFF_FFFF, 0, 32) == 255
     assert unpack_channel(0xFFFF_FFFF, 0, 0) == 0
-}
-
-test "arc fades from head to tail" {
-    let span = 600
-    assert arc_alpha(0, span) == 255
-    assert arc_alpha(span, span) == 0
-    assert arc_alpha(span - 1, span) == 0
-    let previous = 255
-    for step in 0..span / 25 {
-        let current = arc_alpha(step * 25, span)
-        assert current <= previous
-        previous = current
-    }
-}
-
-test "glow falls off with distance" {
-    assert glow_alpha(0, 20) == 255
-    assert glow_alpha(20, 20) == 0
-    assert glow_alpha(4, 20) > glow_alpha(12, 20)
-    assert glow_alpha(-1, 20) == 0
-    assert glow_alpha(3, 0) == 0
 }
 

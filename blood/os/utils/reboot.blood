@@ -71,7 +71,7 @@ priv fn claim() -> bool needs { hw.Hw } {
 
 /// Tells the next boot to start the recovery menu.
 priv fn write_recovery_flag() needs { hw.Hw } {
-    let _ = os.efi.set_variable("MindOsRecovery", os.efi.GLOBAL_VARIABLE, os.efi.VARIABLE_KEPT, [1u8])
+    let _ = os.efi.set_variable("BloodOsRecovery", os.efi.GLOBAL_VARIABLE, os.efi.VARIABLE_KEPT, [1u8])
 }
 
 pub fn take_requested() -> bool needs { hw.Hw } {

@@ -1,0 +1,177 @@
+/// Kraplia ("droplet"), the character of Blood OS. Everything is drawn from curves in whole numbers:
+/// an ink outline that is heavier on the lower right, flat colour, one shaded side and one shine.
+namespace os.mascot
+
+/// Largest body the arithmetic below is good for.
+priv const MAX_R: i32 = 200
+
+/// From the middle of the body to the tip, in tenths of its radius.
+priv const TIP: i32 = 18
+
+/// Half the width of a drop of radius `r`, `dy` rows below the middle of its body, in 256ths.
+pub fn half_width(r: i32, dy: i32) -> i32 {
+    if r <= 0 || dy > r {
+        return 0
+    }
+    if dy >= 0 {
+        return common.math.isqrt((r * r - dy * dy).to_u32() << 16).to_i32()
+    }
+    let tip = r * TIP / 10
+    if dy <= -tip {
+        return 0
+    }
+    // Two curves mixed: one leaves the round body without a corner, the other keeps the tip from
+    // becoming a needle.
+    let t = (dy + tip) * 1024 / tip
+    let smooth = t * t * (3 * 1024 - 2 * t) >> 20
+    let full = t * (2 * 1024 - t) / 1024
+    r * 256 * ((smooth * 6 + full * 4) / 10) / 1024
+}
+
+/// The drop standing on one spot while it is squashed and stretched.
+@derive(Copy)
+priv struct Pose {
+    cx: i32
+    feet: i32
+    r: i32
+    tall: i32
+    wide: i32
+}
+
+/// The screen row of a place `dy` rows below the middle of the body.
+priv fn Pose.row(this: Pose, dy: i32) -> i32 {
+    this.feet - (this.r - dy) * this.tall / 1024
+}
+
+priv fn Pose.column(this: Pose, dx: i32) -> i32 {
+    this.cx + dx * this.wide / 1024
+}
+
+/// The left and right side of the shape grown by `grow` in screen row `y`, in 256ths.
+priv fn Pose.sides(this: Pose, y: i32, grow: i32) -> (i32, i32) {
+    let dy = this.r - (this.feet - y) * 1024 / this.tall
+    let half = half_width(this.r + grow, dy) / 16 * this.wide / 64
+    (this.cx * 256 + 128 - half, this.cx * 256 + 128 + half)
+}
+
+/// Draws the character with its body's middle at `cx`, `cy`. `filled` (0 to 256) is how full it is;
+/// `beat` turns once per 256 and moves it.
+pub fn paint(display: os.drivers.display.KernelDisplay, cx: i32, cy: i32, radius: i32, filled: i32, beat: u8) needs { hw.Hw } {
+    let r = std.num.clamp(radius, 8, MAX_R)
+    let filled = std.num.clamp(filled, 0, 256)
+    let swing = common.math.sin_q16(beat.to_u16().wrapping_mul(512))
+    let pose = Pose { cx, feet: cy + r, r, tall: 1024 + swing * 40 / 1024, wide: 1024 - swing * 28 / 1024 }
+    let ink = std.num.max(r / 11, 2)
+    display.fill_ellipse(cx, pose.feet + ink, r * 9 / 10, std.num.max(r / 7, 2), common.palette.INK)
+    let heavier = std.num.max(ink / 3, 1)
+    let first = pose.row(-((r + ink) * TIP / 10)) - 1
+    let last = pose.feet + ink + heavier + 1
+    for y in first..last + 1 {
+        let (left, right) = pose.sides(y, ink)
+        let (low_left, low) = pose.sides(y - heavier, ink)
+        if right > left {
+            display.smooth_span(y, left, right, common.palette.INK)
+        }
+        if low > low_left {
+            display.smooth_span(y, low_left + heavier * 256, low + heavier * 256, common.palette.INK)
+        }
+    }
+    // The blood stands at `level` and leans a little with the beat.
+    let height = r + r * TIP / 10
+    let level = pose.row(r - height * filled / 256)
+    let surface = std.num.max(r / 16, 1)
+    for y in first..pose.feet + 1 {
+        let (left, right) = pose.sides(y, 0)
+        if right <= left {
+            continue
+        }
+        let full = filled > 0 && y >= level
+        let (skin, side) = if full { (common.palette.BLOOD, common.palette.BLOOD_SHADE) } else { (common.palette.EMPTY, common.palette.EMPTY_SHADE) }
+        // The shaded side is what a copy of the shape, moved to the upper left, leaves uncovered.
+        let (lit_left, lit_right) = pose.sides(y + r / 7, 0)
+        let aside = r * 256 / 6
+        display.smooth_span(y, left, right, side)
+        display.smooth_span(y, std.num.max(lit_left - aside, left), std.num.min(lit_right - aside, right), skin)
+        if full && filled < 256 && y < level + surface {
+            display.smooth_span(y, left, right, common.palette.BLOOD_LIGHT)
+        }
+    }
+    display.fill_ellipse(pose.column(-r * 46 / 100), pose.row(-r * 50 / 100), std.num.max(r / 9, 1), std.num.max(r / 5, 1), common.palette.TEXT)
+    display.fill_ellipse(pose.column(-r * 62 / 100), pose.row(-r * 14 / 100), std.num.max(r / 16, 1), std.num.max(r / 12, 1), common.palette.TEXT)
+    face(display, pose, ink, filled == 256, beat)
+}
+
+priv fn face(display: os.drivers.display.KernelDisplay, pose: Pose, ink: i32, happy: bool, beat: u8) needs { hw.Hw } {
+    let r = pose.r
+    let line = std.num.max(ink * 2 / 3, 1)
+    let (rx, ry) = (r * 19 / 100, r * 27 / 100)
+    let eye_y = pose.row(r * 6 / 100)
+    let angle = beat.to_u16().wrapping_mul(256)
+    let blink = beat % 128 >= 118
+    for side in [-1i32, 1] {
+        let x = pose.column(side * r * 30 / 100)
+        if blink {
+            display.fill_ellipse(x, eye_y + ry / 3, rx + line, line, common.palette.INK)
+        } else {
+            display.fill_ellipse(x, eye_y, rx + line, ry + line, common.palette.INK)
+            display.fill_ellipse(x, eye_y, rx, ry, common.palette.WHITE)
+            let look_x = x + common.math.cos_q16(angle) * rx / 3 / 1024
+            let look_y = eye_y + common.math.sin_q16(angle) * ry / 5 / 1024
+            display.fill_ellipse(look_x, look_y, rx * 6 / 10, ry * 6 / 10, common.palette.INK)
+            display.fill_ellipse(look_x - rx / 5, look_y - ry / 4, std.num.max(rx / 5, 1), std.num.max(ry / 6, 1), common.palette.WHITE)
+        }
+        display.fill_ellipse(pose.column(side * r * 60 / 100), pose.row(r * 42 / 100), r / 9, std.num.max(r / 15, 1), common.palette.BLOOD_LIGHT)
+    }
+    let (mouth_y, reach) = (pose.row(r * 50 / 100), r * 20 / 100)
+    if reach <= 0 {
+        return
+    }
+    if happy {
+        // An open mouth: the lower half of an ellipse, with a tongue.
+        let deep = r * 24 / 100
+        for dy in 0..deep + 1 {
+            let half = common.math.isqrt((deep * deep - dy * dy).to_u32() << 16).to_i32() * reach / std.num.max(deep, 1)
+            let at = pose.cx * 256 + 128
+            display.smooth_span(mouth_y + dy, at - half, at + half, common.palette.INK)
+            if dy > deep / 2 {
+                let tongue = half * 7 / 10
+                display.smooth_span(mouth_y + dy - line, at - tongue, at + tongue, common.palette.BLOOD_LIGHT)
+            }
+        }
+        return
+    }
+    // A smile that is thick in the middle and thin at the ends, like a line made with a brush.
+    for dx in -reach..reach + 1 {
+        let rest = 1024 - dx * dx * 1024 / (reach * reach)
+        let y = mouth_y + rest * r * 10 / 100 / 1024
+        let thick = std.num.max(line * (400 + rest) / 1024, 1)
+        display.fill_rect(pose.cx + dx, y, 1, thick, common.palette.INK)
+    }
+}
+
+/// The drop without a face, for places where it is a few pixels high.
+pub fn icon(display: os.drivers.display.KernelDisplay, cx: i32, cy: i32, r: i32) needs { hw.Hw } {
+    let tip = r * TIP / 10
+    for (grow, color) in [(2i32, common.palette.INK), (0, common.palette.BLOOD)] {
+        for dy in -(tip + 2 * grow)..r + grow + 1 {
+            let half = half_width(r + grow, dy)
+            display.smooth_span(cy + dy, cx * 256 + 128 - half, cx * 256 + 128 + half, color)
+        }
+    }
+    display.fill_ellipse(cx - r * 4 / 10, cy, std.num.max(r / 6, 1), std.num.max(r / 4, 1), common.palette.TEXT)
+}
+
+test "a drop is round below, closed at the tip and has no corner between" {
+    for r in 8..MAX_R + 20 {
+        assert half_width(r, r) == 0
+        assert half_width(r, 0) == r * 256
+        assert half_width(r, -(r * TIP / 10)) == 0
+        assert half_width(r, r + 1) == 0
+        let before = 0
+        for dy in -(r * TIP / 10)..1 {
+            let half = half_width(r, dy)
+            assert half >= before && half <= r * 256
+            before = half
+        }
+    }
+}

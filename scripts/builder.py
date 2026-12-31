@@ -1,4 +1,4 @@
-"""Builds Mind OS with the Blood toolchain, which lives in a container (blood/tools/Dockerfile)."""
+"""Builds Blood OS with the Blood toolchain, which lives in a container (blood/tools/Dockerfile)."""
 import os
 import shutil
 import subprocess
@@ -6,8 +6,8 @@ import subprocess
 from scripts.config import ProjectConfig
 from scripts.logger import log_error, log_step, log_success
 
-IMAGE = "mindos-blood-dev"
-SOURCE = "/mind_os"
+IMAGE = "blood-os-dev"
+SOURCE = "/blood_os"
 
 
 def ensure_toolchain(config: ProjectConfig) -> bool:
@@ -48,7 +48,7 @@ def _make(config: ProjectConfig, *target: str) -> bool:
 
 
 def build_project(config: ProjectConfig) -> bool:
-    log_step("Building Mind OS")
+    log_step("Building Blood OS")
     if not _make(config, "all"):
         return False
     binary = config.efi_binary()

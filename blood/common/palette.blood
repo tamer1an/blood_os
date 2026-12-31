@@ -1,3 +1,5 @@
+/// The colours of Blood OS. docs/BRAND.md says what each is for; tests/test_brand.py holds the
+/// contrast of text and the two files to each other.
 namespace common.palette
 
 @derive(Copy, Eq, Show)
@@ -11,37 +13,54 @@ pub fn rgb(r: u8, g: u8, b: u8) -> Rgb {
     Rgb { r, g, b }
 }
 
-pub const BACKGROUND: Rgb = rgb(10, 14, 22)
+/// Outlines and shadows: the darkest colour everywhere.
+pub const INK: Rgb = rgb(18, 9, 23)
 
-pub const GLOW_CYAN: Rgb = rgb(28, 112, 145)
+pub const BACKGROUND: Rgb = rgb(35, 20, 43)
 
-pub const GLOW_BLUE: Rgb = rgb(24, 66, 110)
+pub const MOON: Rgb = rgb(52, 31, 61)
 
-pub const SURFACE: Rgb = rgb(17, 26, 39)
+pub const MOON_SHADE: Rgb = rgb(44, 26, 53)
 
-pub const BORDER: Rgb = rgb(44, 83, 103)
+pub const HILL_FAR: Rgb = rgb(42, 24, 52)
 
-pub const ACCENT: Rgb = rgb(103, 232, 249)
+pub const HILL_MID: Rgb = rgb(33, 18, 42)
 
-pub const ACCENT_DIM: Rgb = rgb(58, 168, 201)
+pub const HILL_NEAR: Rgb = rgb(26, 13, 33)
 
-pub const TEXT: Rgb = rgb(244, 247, 251)
+pub const SURFACE: Rgb = rgb(62, 36, 72)
 
-pub const MUTED: Rgb = rgb(138, 156, 176)
+pub const BORDER: Rgb = rgb(116, 78, 128)
 
-pub const FAINT: Rgb = rgb(108, 112, 134)
+pub const ACCENT: Rgb = rgb(255, 201, 77)
 
-pub const TITLE: Rgb = rgb(180, 190, 254)
+pub const ACCENT_DIM: Rgb = rgb(214, 152, 48)
 
-pub const SUCCESS: Rgb = rgb(166, 227, 161)
+pub const TEXT: Rgb = rgb(255, 244, 227)
 
-pub const WARNING: Rgb = rgb(249, 226, 175)
+pub const MUTED: Rgb = rgb(207, 186, 211)
 
-pub const ERROR: Rgb = rgb(243, 139, 168)
+pub const FAINT: Rgb = rgb(176, 152, 184)
 
-pub const SELECTION: Rgb = rgb(22, 40, 58)
+pub const TITLE: Rgb = rgb(143, 227, 207)
+
+pub const SUCCESS: Rgb = rgb(166, 226, 104)
+
+pub const WARNING: Rgb = rgb(255, 165, 82)
+
+pub const ERROR: Rgb = rgb(255, 143, 150)
+
+pub const SELECTION: Rgb = rgb(88, 52, 100)
 
 pub const WHITE: Rgb = rgb(255, 255, 255)
 
-pub const BOOT_BACKGROUND: Rgb = rgb(17, 17, 27)
+/// Kraplia, the mascot: skin, shaded side, lit edge, and the part that is not filled yet.
+pub const BLOOD: Rgb = rgb(229, 56, 59)
 
+pub const BLOOD_SHADE: Rgb = rgb(166, 30, 46)
+
+pub const BLOOD_LIGHT: Rgb = rgb(255, 122, 112)
+
+pub const EMPTY: Rgb = rgb(96, 44, 70)
+
+pub const EMPTY_SHADE: Rgb = rgb(72, 32, 56)

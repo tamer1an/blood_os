@@ -6,7 +6,7 @@ import time
 from pathlib import Path
 
 OVMF = Path("/usr/share/OVMF")
-EXPECTED = ["mind_os: UEFI stage start", "SMP: 3 of 3", "ring 3 smoke test passed", "BOOT: terminal ready", "USER: session started"]
+EXPECTED = ["blood_os: UEFI stage start", "SMP: 3 of 3", "ring 3 smoke test passed", "BOOT: terminal ready", "USER: session started"]
 FATAL = ["[rt] halted", "blood trap", "PANIC:", "unhandled CPU exception", "smoke test FAILED"]
 TIMEOUT = 90
 

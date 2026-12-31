@@ -35,14 +35,14 @@ def print_menu() -> None:
         ("8", "💾 Build and write BOOTX64.EFI + APPS programs to a USB stick"),
         ("0", "🚪 Exit"),
     ]
-    console.print("\n[bold cyan]─── Mind OS Control Menu ───[/bold cyan]")
+    console.print("\n[bold cyan]─── Blood OS Control Menu ───[/bold cyan]")
     for key, label in menu_items:
         console.print(f" [bold yellow]{key}[/bold yellow] │ {label}")
     console.print("[bold cyan]──────────────────────────────────────[/bold cyan]")
 
 
 def run_interactive_menu(config: ProjectConfig) -> None:
-    log_header("🌌 Mind OS Management Console", "Build, test and run the Bare Metal OS")
+    log_header("🌌 Blood OS Management Console", "Build, test and run the Bare Metal OS")
     while True:
         print_menu()
         choice = Prompt.ask("\n[bold green]Choose an action[/bold green]", choices=["1", "2", "3", "4", "5", "6", "7", "8", "0"], default="1")

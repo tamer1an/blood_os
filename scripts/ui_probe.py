@@ -188,7 +188,7 @@ def main() -> int:
                 "-device", "ich9-ahci,id=ahci0",
                 "-drive", f"format=raw,file={config.ahci_disk_image.as_posix()},if=none,id=hdahci",
                 "-device", "ide-hd,drive=hdahci,bus=ahci0.0",
-                "-device", "nvme,id=nvme0,serial=MINDOSNVME",
+                "-device", "nvme,id=nvme0,serial=BLOODOSNVME",
                 "-drive", f"format=raw,file={config.nvme_disk_image.as_posix()},if=none,id=hdnvme",
                 "-device", "nvme-ns,drive=hdnvme,bus=nvme0",
                 "-vga", "std",

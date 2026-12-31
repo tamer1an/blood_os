@@ -268,7 +268,7 @@ pub fn os.terminal.KernelTerminal.paste_input(mut this: os.terminal.KernelTermin
         os.terminal.clipboard.PasteOutcome.Inserted => true
         os.terminal.clipboard.PasteOutcome.Empty => false
         os.terminal.clipboard.PasteOutcome.Rejected => {
-            this.push_line(os.utils.i18n.tr(common.i18n.Msg.PasteUseEditor), os.terminal.theme.lavender())
+            this.push_line(os.utils.i18n.tr(common.i18n.Msg.PasteUseEditor), os.terminal.theme.heading())
             false
         }
     }

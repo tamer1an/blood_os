@@ -12,7 +12,7 @@ from scripts.mkfat_image import build_disk_image, demo_files
 BOOT_EFI_REL = "EFI/BOOT/BOOTX64.EFI"
 DRIVE_REMOVABLE = 2
 
-DIST_README = """Mind OS USB distribution
+DIST_README = """Blood OS USB distribution
 ========================
 
 How to boot
@@ -50,7 +50,7 @@ APPS/CHAT.MXE             Local AI chat on MindLM: chat qwen
 
 Notes
 -----
-- Mind OS reads GPT partitions, FAT16/32 and exFAT (read/write), and NTFS (read-only);
+- Blood OS reads GPT partitions, FAT16/32 and exFAT (read/write), and NTFS (read-only);
   it drives ATA/PIO, AHCI, NVMe and USB mass-storage devices. `drives` numbers every
   partition with its type and filesystem; `drive B 4` mounts the one you choose.
   BitLocker volumes are detected and reported as locked, not unlocked.
@@ -100,7 +100,7 @@ APPS/CHAT.MXE             Локальний AI-чат на MindLM: chat qwen
 
 Примітки
 --------
-- Mind OS читає GPT-розділи, FAT16/32 та exFAT (читання й запис) і NTFS (лише
+- Blood OS читає GPT-розділи, FAT16/32 та exFAT (читання й запис) і NTFS (лише
   читання); бачить диски ATA/PIO, AHCI, NVMe і USB-накопичувачі. `drives` нумерує
   кожен розділ із типом і файловою системою; `drive B 4` монтує вибраний.
   Томи BitLocker розпізнаються й показуються як заблоковані, без розблокування.
@@ -138,7 +138,7 @@ def package_usb_image(config: ProjectConfig) -> bool:
     if not src_efi.is_file():
         log_error(f"File {src_efi} was not found. Build the project first.")
         return False
-    log_step("Creating USB disk image for Rufus/Etcher (dist/mindos_usb.img)")
+    log_step("Creating USB disk image for Rufus/Etcher (dist/bloodos_usb.img)")
     try:
         build_disk_image(config.usb_disk_image, config, test_files=False)
         log_success(f"USB disk image created: {config.usb_disk_image}")
@@ -153,18 +153,18 @@ def package_assets(config: ProjectConfig) -> bool:
     if not src_efi.is_file():
         log_error(f"File {src_efi} was not found. Build the project first.")
         return False
-    log_step("Packaging release assets: BOOTX64.EFI, mindos_usb.zip, SHA256SUMS.txt")
+    log_step("Packaging release assets: BOOTX64.EFI, bloodos_usb.zip, SHA256SUMS.txt")
     try:
         dist = config.dist_dir
         dist.mkdir(parents=True, exist_ok=True)
         efi_out = dist / "BOOTX64.EFI"
         shutil.copyfile(src_efi, efi_out)
-        zip_path = dist / "mindos_usb.zip"
+        zip_path = dist / "bloodos_usb.zip"
         tree = config.usb_tree_dir
         with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as archive:
             for path in sorted(tree.rglob("*")):
                 if path.is_file():
-                    archive.write(path, Path("mindos_usb") / path.relative_to(tree))
+                    archive.write(path, Path("bloodos_usb") / path.relative_to(tree))
         sums = "\n".join(
             f"{_sha256(path)}  {path.name}"
             for path in (config.usb_disk_image, zip_path, efi_out)
@@ -258,7 +258,7 @@ def deploy_usb(config: ProjectConfig, letter: str | None = None) -> bool:
         elif len(candidates) == 0:
             log_error(
                 "FAT32 USB stick was not found. Format it as FAT32 (or write "
-                "dist/mindos_usb.img with Rufus/Etcher) and insert it."
+                "dist/bloodos_usb.img with Rufus/Etcher) and insert it."
             )
             return False
         else:

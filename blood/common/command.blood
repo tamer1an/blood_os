@@ -152,7 +152,7 @@ pub const HELP: [HelpEntry; 41] = [
     entry("run <file>", common.i18n.Msg.HelpRun, Command.Run, false, true),
     entry("uptime", common.i18n.Msg.HelpUptime, Command.Uptime, true, true),
     entry("lang [en|uk]", common.i18n.Msg.HelpLang, Command.Lang, true, true),
-    entry("theme [hud|classic]", common.i18n.Msg.HelpTheme, Command.Theme, true, true),
+    entry("theme [toon|classic]", common.i18n.Msg.HelpTheme, Command.Theme, true, true),
     entry("info", common.i18n.Msg.HelpInfo, Command.Info, true, true),
     entry("about", common.i18n.Msg.HelpAbout, Command.About, true, true),
     entry("keys [eng|uk]", common.i18n.Msg.HelpKeys, Command.Keys, true, true),

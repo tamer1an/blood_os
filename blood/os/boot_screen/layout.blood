@@ -45,10 +45,10 @@ pub struct LogArea {
 }
 
 pub struct Layout {
-    pub ring_cx: i32
-    pub ring_cy: i32
-    pub ring_r: i32
-    pub ring_clear: Area
+    pub art_cx: i32
+    pub art_cy: i32
+    pub art_r: i32
+    pub art_clear: Area
     pub title: (i32, i32)
     pub title_right: (i32, i32)
     pub title_large: bool
@@ -74,10 +74,10 @@ pub fn Layout.compute(ui: os.ui.Metrics, screen_w: i32, screen_h: i32, verbose: 
 }
 
 pub fn Layout.full(ui: os.ui.Metrics, screen_w: i32, screen_h: i32) -> Layout needs { hw.Hw } {
-    let ring_r = std.num.clamp((screen_h * 12 / 100), 24, 180)
-    let ring_cy = screen_h * 30 / 100
-    let ring_margin = ring_r / 4 + 6
-    let ring_clear = Area.new(screen_w / 2 - ring_r - ring_margin, ring_cy - ring_r - ring_margin, (ring_r + ring_margin) * 2, (ring_r + ring_margin) * 2)
+    let art_r = std.num.clamp((screen_h * 12 / 100), 24, 180)
+    let art_cy = screen_h * 30 / 100
+    let art_margin = art_r / 4 + 6
+    let art_clear = Area.new(screen_w / 2 - art_r - art_margin, art_cy - art_r - art_margin, (art_r + art_margin) * 2, (art_r + art_margin) * 2)
     let title_large = screen_h >= LARGE_TITLE_MIN_H
     let gap = ui.scale(TITLE_GAP)
     let left_w = title_width(title_large, os.boot_screen.TITLE_LEFT)
@@ -89,8 +89,8 @@ pub fn Layout.full(ui: os.ui.Metrics, screen_w: i32, screen_h: i32) -> Layout ne
     let bar_w = std.num.clamp((screen_w * FULL_BAR_PERCENT / 100), FULL_BAR_MIN_W, FULL_BAR_MAX_W)
     let bar_h = std.num.clamp((screen_h / 40), 8, 26)
     let bar = Area.new((screen_w - bar_w) / 2, screen_h * 69 / 100, bar_w, bar_h)
-    let bar_glow = bar_glow(bar_h)
-    let bar_clear = bar.inflate(bar_glow + 4)
+    let bar_ink = bar_ink(bar_h)
+    let bar_clear = bar.inflate(bar_ink * 2 + 4)
     let footer_y = screen_h - ui.scale(10)
     let hint_y = footer_y - ui.scale(22)
     let block_top = bar.y + bar.h + ui.scale(24)
@@ -103,10 +103,10 @@ pub fn Layout.full(ui: os.ui.Metrics, screen_w: i32, screen_h: i32) -> Layout ne
     let hint = ((screen_w - os.boot_screen.HINT.len().to_i32() * SMALL_CHAR_W) / 2, hint_y)
     let footer = ((screen_w - os.boot_screen.FOOTER.len().to_i32() * SMALL_CHAR_W) / 2, footer_y)
     Layout {
-        ring_cx: screen_w / 2,
-        ring_cy,
-        ring_r,
-        ring_clear,
+        art_cx: screen_w / 2,
+        art_cy,
+        art_r,
+        art_clear,
         title,
         title_right,
         title_large,
@@ -125,34 +125,34 @@ pub fn Layout.full(ui: os.ui.Metrics, screen_w: i32, screen_h: i32) -> Layout ne
 }
 
 pub fn Layout.verbose(ui: os.ui.Metrics, screen_w: i32, screen_h: i32) -> Layout needs { hw.Hw } {
-    let ring_r = std.num.clamp(ui.scale(40), 24, 64)
-    let ring_cx = ui.scale(84)
-    let ring_cy = ui.scale(70)
-    let ring_margin = ring_r / 4 + 6
-    let ring_clear = Area.new(ring_cx - ring_r - ring_margin, ring_cy - ring_r - ring_margin, (ring_r + ring_margin) * 2, (ring_r + ring_margin) * 2)
-    let title_x = ring_cx + ring_r + ui.scale(30)
+    let art_r = std.num.clamp(ui.scale(40), 24, 64)
+    let art_cx = ui.scale(84)
+    let art_cy = ui.scale(70)
+    let art_margin = art_r / 4 + 6
+    let art_clear = Area.new(art_cx - art_r - art_margin, art_cy - art_r - art_margin, (art_r + art_margin) * 2, (art_r + art_margin) * 2)
+    let title_x = art_cx + art_r + ui.scale(30)
     let gap = ui.scale(TITLE_GAP)
     let left_w = title_width(false, os.boot_screen.TITLE_LEFT)
-    let title_y = ring_cy + ui.scale(8)
+    let title_y = art_cy + ui.scale(8)
     let title = (title_x, title_y)
     let title_right = (title_x + left_w + gap, title_y)
     let bar_w = std.num.max((screen_w - title_x - ui.scale(80)), 120)
     let bar_h = std.num.clamp((screen_h / 140), 5, 9)
-    let bar = Area.new(title_x, ring_cy + ui.scale(22), bar_w, bar_h)
-    let bar_glow = bar_glow(bar_h)
-    let bar_clear = bar.inflate(bar_glow + 4)
+    let bar = Area.new(title_x, art_cy + ui.scale(22), bar_w, bar_h)
+    let bar_ink = bar_ink(bar_h)
+    let bar_clear = bar.inflate(bar_ink * 2 + 4)
     let footer_y = screen_h - ui.scale(10)
     let log_x = ui.scale(40)
     let log_w = std.num.max((screen_w - log_x * 2), 120)
-    let log_y = std.num.max((ring_cy + ring_r + ui.scale(26)), ui.scale(150))
+    let log_y = std.num.max((art_cy + art_r + ui.scale(26)), ui.scale(150))
     let row_h = std.num.clamp((screen_h * 15 / 1000), 11, 18)
     let rows = std.num.max(((footer_y - ui.scale(24) - log_y) / row_h), 0).to_u64()
     let footer = ((screen_w - os.boot_screen.FOOTER.len().to_i32() * SMALL_CHAR_W) / 2, footer_y)
     Layout {
-        ring_cx,
-        ring_cy,
-        ring_r,
-        ring_clear,
+        art_cx,
+        art_cy,
+        art_r,
+        art_clear,
         title,
         title_right,
         title_large: false,
@@ -179,8 +179,9 @@ pub fn title_face(large: bool) -> os.font.Face {
     if large { .BigTitle } else { .Title }
 }
 
-pub fn bar_glow(bar_h: i32) -> i32 {
-    std.num.clamp((bar_h * 45 / 100), 4, 12)
+/// How thick the outline around the bar is.
+pub fn bar_ink(bar_h: i32) -> i32 {
+    std.num.clamp(bar_h / 5, 2, 5)
 }
 
 pub fn completed_stages(ratio: i32) -> u64 {

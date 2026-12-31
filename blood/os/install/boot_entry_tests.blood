@@ -7,24 +7,24 @@ priv fn part(number: u32) -> os.fs.partition.PartitionInfo {
 
 test "an entry is recognised by its name and its partition" {
     let data = option_data(part(1))
-    assert is_mind_os(data) && matches_partition(data, part(1))
+    assert is_blood_os(data) && matches_partition(data, part(1))
     assert !matches_partition(data, part(2))
     let other = data.clone()
     other[6] = 0x4E
-    assert !is_mind_os(other)
+    assert !is_blood_os(other)
 }
 
 test "cut and damaged entries are nobody's" {
     let data = option_data(part(1))
     for n in 0..data.len() {
-        let _ = is_mind_os(data[..n])
+        let _ = is_blood_os(data[..n])
         assert n >= 6 + 16 + 42 || !matches_partition(data[..n], part(1))
     }
     for i in 0..data.len() {
         for v in [0u8, 1, 0x7F, 0xFF] {
             let bad = data.clone()
             bad[i] = v
-            let _ = is_mind_os(bad)
+            let _ = is_blood_os(bad)
             let _ = matches_partition(bad, part(1))
         }
     }

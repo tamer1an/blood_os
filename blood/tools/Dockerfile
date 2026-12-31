@@ -1,4 +1,4 @@
-# Toolchain for Mind OS in Blood. Blood is pinned: it is pre-alpha and breaks between releases.
+# Toolchain for Blood OS. Blood is pinned: it is pre-alpha and breaks between releases.
 FROM debian:trixie-slim
 ARG BLOOD_VERSION=0.0.28
 ARG BLOOD_SHA256=6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b

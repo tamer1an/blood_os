@@ -85,7 +85,7 @@ priv fn confirm_overwrite(path: str, lang: common.i18n.Lang) -> bool needs { use
     user.sys.set_prompt("> ", "")
     let buffer: Vec<u8> = Vec.filled(16, 0u8)
     let answer = user.sys.read_line(mut buffer) ?? ""
-    user.sys.set_prompt("mind> ", "")
+    user.sys.set_prompt("blood> ", "")
     answer.starts_with("1") || rs.str_eq_ignore_ascii_case(answer, "y") || answer.starts_with("т") || answer.starts_with("Т")
 }
 

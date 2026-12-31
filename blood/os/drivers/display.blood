@@ -109,68 +109,9 @@ pub fn FrameBufferConfig.pixel_word(this: FrameBufferConfig, color: common.palet
 }
 
 
-priv const CYAN_X: i32 = 840
-
-priv const CYAN_Y: i32 = 220
-
-priv const BLUE_X: i32 = 140
-
-priv const BLUE_Y: i32 = 900
-
-priv const GLOW_R2: u32 = 1u32 << 18
-
-priv const CYAN_STRENGTH: u32 = 46
-
-priv const BLUE_STRENGTH: u32 = 58
-
-priv const GLOW_TABLE_SIDE: u64 = 64
-
-priv fn glow_alpha_shift(distance: u32, limit: u32, strength: u32) -> u32 {
-    if distance >= limit {
-        0
-    } else {
-        (limit - distance) * strength >> 18
-    }
-}
-
-priv fn mix_const(base: u8, glow: u8, alpha: u32) -> u8 {
-    let value = base.to_u32() * (255 - alpha) + glow.to_u32() * alpha
-    ((value + 127) / 255).to_u8()
-}
-
-/// Every mix of the two glows, ready to store.
-priv fn build_glow_table(format: KernelPixelFormat) -> [u32; 4096] {
-    let base = common.palette.BACKGROUND
-    let table: [u32; 4096] = [0u32; 4096]
-    let cyan: u64 = 0u64
-    while cyan < GLOW_TABLE_SIDE {
-        let blue: u64 = 0u64
-        while blue < GLOW_TABLE_SIDE {
-            let r = mix_const(base.r, common.palette.GLOW_CYAN.r, cyan.to_u32())
-            let g = mix_const(base.g, common.palette.GLOW_CYAN.g, cyan.to_u32())
-            let b = mix_const(base.b, common.palette.GLOW_CYAN.b, cyan.to_u32())
-            r = mix_const(r, common.palette.GLOW_BLUE.r, blue.to_u32())
-            g = mix_const(g, common.palette.GLOW_BLUE.g, blue.to_u32())
-            b = mix_const(b, common.palette.GLOW_BLUE.b, blue.to_u32())
-            table[cyan * GLOW_TABLE_SIDE + blue] = glow_word(r.to_u32() | g.to_u32() << 8 | b.to_u32() << 16, format)
-            blue += 1
-        }
-        cyan += 1
-    }
-    table
-}
-
-priv fn glow_word(packed: u32, format: KernelPixelFormat) -> u32 {
-    match format {
-        KernelPixelFormat.Rgb => packed
-        KernelPixelFormat.Bgr => {
-            (packed & 0x0000_00FF) << 16 | packed & 0x0000_FF00 | (packed & 0x00FF_0000) >> 16
-        }
-        KernelPixelFormat.Masked { red, green, blue } => {
-            red.encode(packed.to_u8()) | green.encode((packed >> 8 & 0xFF).to_u8()) | blue.encode((packed >> 16 & 0xFF).to_u8())
-        }
-    }
-}
+/// The hills of the background, far to near: height, swing and phase, all in 1024ths of the screen,
+/// and how many waves fit across it.
+priv const HILLS: [(i32, i32, u32, u32); 3] = [(776, 34, 2, 6_000), (858, 40, 3, 30_000), (940, 26, 4, 50_000)]
 
 /// The screen. Drawing goes to `target` - the copy in ordinary memory when there is one - and
 /// reaches the screen with a flush. `background` holds the finished background picture, or is 0.
@@ -260,46 +201,102 @@ pub fn KernelDisplay.fill_background_rect(this: KernelDisplay, x: i32, y: i32, w
 
 priv fn KernelDisplay.paint_background(this: KernelDisplay, to: u64, x: u64, y: u64, w: u64, h: u64) needs { hw.Hw } {
     let palette = os.terminal.theme.active()
-    if !palette.gradient {
-        let word = this.fb.pixel_word(palette.background)
+    let sky = this.fb.pixel_word(palette.background)
+    if !palette.landscape {
         for row in y..y + h {
-            hw.Hw.fill32(to + this.offset(x, row), word, w)
+            hw.Hw.fill32(to + this.offset(x, row), sky, w)
         }
         return
     }
-    let table = build_glow_table(this.fb.format)
-    let scale_x = (1024u64 << 16) / std.num.max(this.fb.width, 1)
-    let scale_y = (1024u64 << 16) / std.num.max(this.fb.height, 1)
-    for cy in y..y + h {
-        let ny = (cy * scale_y >> 16).to_i32()
-        let dy_cyan_sq = ((ny - CYAN_Y) * (ny - CYAN_Y)).to_u32()
-        let dy_blue_sq = ((ny - BLUE_Y) * (ny - BLUE_Y)).to_u32()
-        let at = this.offset(x, cy)
-        for cx in x..x + w {
-            let nx = (cx * scale_x >> 16).to_i32()
-            let cyan = glow_alpha_shift(((nx - CYAN_X) * (nx - CYAN_X)).to_u32() + dy_cyan_sq, GLOW_R2, CYAN_STRENGTH).to_u64()
-            let blue = glow_alpha_shift(((nx - BLUE_X) * (nx - BLUE_X)).to_u32() + dy_blue_sq, GLOW_R2, BLUE_STRENGTH).to_u64()
-            hw.Hw.w32(to + at, table[cyan * GLOW_TABLE_SIDE + blue])
-            at += PIXEL_BYTES
+    // Flat shapes, one tone each: a moon with a shaded side and three rows of hills.
+    let moon = this.fb.pixel_word(common.palette.MOON)
+    let shade = this.fb.pixel_word(common.palette.MOON_SHADE)
+    let hills = [this.fb.pixel_word(common.palette.HILL_FAR), this.fb.pixel_word(common.palette.HILL_MID), this.fb.pixel_word(common.palette.HILL_NEAR)]
+    let (width, height) = (this.width(), this.height())
+    let radius = std.num.min(height * 18 / 100, 1_000)
+    let (moon_x, moon_y) = (width * 80 / 100, height * 32 / 100)
+    let tops: Vec<i32> = Vec.with_capacity(w * 3)
+    let highest = height
+    for cx in x..x + w {
+        for (base, swing, waves, phase) in HILLS {
+            let angle = ((cx * 65_536 / this.fb.width).to_u32() * waves + phase & 0xFFFF).to_u16()
+            let top = height * (base * 1024 - swing * common.math.sin_q16(angle)) / 1024 / 1024
+            tops.push(top)
+            highest = std.num.min(highest, top)
+        }
+    }
+    let (left, right) = (x.to_i32(), (x + w).to_i32())
+    for row in y..y + h {
+        let line = row.to_i32()
+        let start = to + this.offset(0, row)
+        hw.Hw.fill32(start + x * PIXEL_BYTES, sky, w)
+        let dy = line - moon_y
+        if rs.abs_i32(dy) < radius {
+            let half = common.math.isqrt((radius * radius - dy * dy).to_u32()).to_i32()
+            // The lit part is the same circle moved to the upper left.
+            let lit_dy = dy + radius / 6
+            let lit = if rs.abs_i32(lit_dy) < radius { common.math.isqrt((radius * radius - lit_dy * lit_dy).to_u32()).to_i32() } else { 0 }
+            let aside = radius / 5
+            for (from, until, word) in [(-half, half, shade), (std.num.max(-lit - aside, -half), std.num.min(lit - aside, half), moon)] {
+                let (a, b) = (std.num.max(moon_x + from, left), std.num.min(moon_x + until, right))
+                if a < b {
+                    hw.Hw.fill32(start + a.to_u64() * PIXEL_BYTES, word, (b - a).to_u64())
+                }
+            }
+        }
+        if line < highest {
+            continue
+        }
+        for column in 0..w {
+            let nearest = if line >= tops[column * 3 + 2] { 2 } else if line >= tops[column * 3 + 1] { 1 } else { 0 }
+            if line >= tops[column * 3 + nearest] {
+                hw.Hw.w32(start + (x + column) * PIXEL_BYTES, hills[nearest])
+            }
         }
     }
 }
 
-priv fn KernelDisplay.mix(this: KernelDisplay, x: i32, y: i32, color: common.palette.Rgb, alpha: u8, f: (u8, u8, u8) -> u8) needs { hw.Hw } {
+pub fn KernelDisplay.blend_pixel(this: KernelDisplay, x: i32, y: i32, color: common.palette.Rgb, alpha: u8) needs { hw.Hw } {
     if alpha == 0 || x < 0 || y < 0 || x >= this.width() || y >= this.height() {
         return
     }
     let at = this.target + this.offset(x.to_u64(), y.to_u64())
     let under = this.fb.format.decode_word(hw.Hw.r32(at))
-    hw.Hw.w32(at, this.fb.pixel_word(common.palette.rgb(f(under.r, color.r, alpha), f(under.g, color.g, alpha), f(under.b, color.b, alpha))))
+    hw.Hw.w32(at, this.fb.pixel_word(common.palette.rgb(os.boot_gfx.blend_u8(under.r, color.r, alpha), os.boot_gfx.blend_u8(under.g, color.g, alpha), os.boot_gfx.blend_u8(under.b, color.b, alpha))))
 }
 
-pub fn KernelDisplay.blend_pixel(this: KernelDisplay, x: i32, y: i32, color: common.palette.Rgb, alpha: u8) needs { hw.Hw } {
-    this.mix(x, y, color, alpha, { a, b, c => os.boot_gfx.blend_u8(a, b, c) })
+/// Part of row `y` between two places in 256ths of a pixel; the pixels at both ends are mixed in
+/// by how much of them is covered, so that curves look smooth.
+pub fn KernelDisplay.smooth_span(this: KernelDisplay, y: i32, from: i32, until: i32, color: common.palette.Rgb) needs { hw.Hw } {
+    if until <= from {
+        return
+    }
+    let (left, right) = (from >> 8, until >> 8)
+    if left == right {
+        this.blend_pixel(left, y, color, (until - from).to_u8())
+        return
+    }
+    this.blend_pixel(left, y, color, std.num.min(256 - (from & 255), 255).to_u8())
+    this.span(left + 1, y, right - left - 1, this.fb.pixel_word(color))
+    this.blend_pixel(right, y, color, (until & 255).to_u8())
 }
 
-pub fn KernelDisplay.add_pixel(this: KernelDisplay, x: i32, y: i32, color: common.palette.Rgb, alpha: u8) needs { hw.Hw } {
-    this.mix(x, y, color, alpha, { a, b, c => os.boot_gfx.add_u8(a, b, c) })
+/// An ellipse around a pixel, with smooth sides.
+pub fn KernelDisplay.fill_ellipse(this: KernelDisplay, cx: i32, cy: i32, rx: i32, ry: i32, color: common.palette.Rgb) needs { hw.Hw } {
+    if rx <= 0 || ry <= 0 || rx > 255 || ry > 255 {
+        return
+    }
+    for dy in -ry..ry + 1 {
+        let half = common.math.isqrt((ry * ry - dy * dy).to_u32() << 16).to_i32() * rx / ry
+        this.smooth_span(cy + dy, cx * 256 + 128 - half, cx * 256 + 128 + half, color)
+    }
+}
+
+/// A rectangle as a cartoon sticker: a hard shadow, an ink outline and one flat colour.
+pub fn KernelDisplay.sticker(this: KernelDisplay, x: i32, y: i32, w: i32, h: i32, radius: i32, ink: common.palette.Rgb, stroke: i32, shadow: i32, color: common.palette.Rgb) needs { hw.Hw } {
+    this.fill_round(x + shadow, y + shadow, w, h, radius, ink)
+    this.fill_round(x, y, w, h, radius, ink)
+    this.fill_round(x + stroke, y + stroke, w - 2 * stroke, h - 2 * stroke, radius - stroke, color)
 }
 
 /// Shows a rectangle of the copy in memory.

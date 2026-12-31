@@ -1,5 +1,5 @@
 name: Bug report
-description: Something in Mind OS or its tooling does not behave as documented
+description: Something in Blood OS or its tooling does not behave as documented
 title: "[bug] "
 labels: ["bug"]
 body:
@@ -69,5 +69,5 @@ body:
     id: logs
     attributes:
       label: Logs
-      description: Tail of BOOT.LOG or MINDOS.LOG, plus test output for build and packaging issues.
+      description: Tail of BOOT.LOG or BLOODOS.LOG, plus test output for build and packaging issues.
       render: text

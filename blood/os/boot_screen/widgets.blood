@@ -1,4 +1,4 @@
-/// The parts of the boot screen around the ring.
+/// The parts of the boot screen.
 namespace os.boot_screen.widgets
 
 priv const SMALL_CHAR_W: i32 = 6
@@ -9,6 +9,9 @@ pub fn paint_frame(
     layout: os.boot_screen.layout.Layout,
     ratio: i32,
 ) needs { hw.Hw } {
+    if layout.show_checklist {
+        paint_dots(display, ui)
+    }
     paint_title(display, layout)
     paint_bar(display, layout, ratio)
     if layout.show_checklist {
@@ -18,7 +21,7 @@ pub fn paint_frame(
     if layout.hint is .Some(hint) {
         small_text(display, os.boot_screen.HINT, hint, os.boot_screen.DIM)
     }
-    small_text(display, os.boot_screen.FOOTER, layout.footer, os.boot_screen.FOOTER_DIM)
+    small_text(display, os.boot_screen.FOOTER, layout.footer, os.boot_screen.DIM)
 }
 
 pub fn paint_progress(
@@ -73,10 +76,44 @@ priv fn small_text(
     let _ = os.font.draw(display, .Tiny, at.0, at.1, text, color)
 }
 
+/// Kraplia in front of a flat disc; the fuller, the further the start is.
+pub fn paint_mascot(display: os.drivers.display.KernelDisplay, layout: os.boot_screen.layout.Layout, ratio: i32, beat: u8) needs { hw.Hw } {
+    clear(display, layout.art_clear)
+    let r = layout.art_r
+    display.fill_ellipse(layout.art_cx, layout.art_cy, r * 118 / 100, r * 118 / 100, common.palette.SURFACE)
+    let body = r * 70 / 100
+    os.mascot.paint(display, layout.art_cx, layout.art_cy + body * 40 / 100, body, std.num.clamp(ratio, 0, 100) * 256 / 100, beat)
+}
+
+/// Printed dots that shrink away from two corners, as in an old comic.
+priv fn paint_dots(display: os.drivers.display.KernelDisplay, ui: os.ui.Metrics) needs { hw.Hw } {
+    let step = std.num.max(ui.scale(18), 12)
+    let (w, h) = (display.width(), display.height())
+    let reach = w * 22 / 100 / step
+    for row in 0..reach {
+        for column in 0..reach - row {
+            let r = step * (reach - row - column) / reach / 2
+            let x = column * step + (row % 2) * step / 2
+            let y = row * step
+            display.fill_ellipse(x, y, r, r, common.palette.HILL_NEAR)
+            display.fill_ellipse(w - 1 - x, h - 1 - y, r, r, common.palette.HILL_NEAR)
+        }
+    }
+}
+
 priv fn paint_title(display: os.drivers.display.KernelDisplay, layout: os.boot_screen.layout.Layout) needs { hw.Hw } {
     let face = os.boot_screen.layout.title_face(layout.title_large)
-    let _ = os.font.draw(display, face, layout.title.0, layout.title.1, os.boot_screen.TITLE_LEFT, os.boot_screen.WHITE)
-    let _ = os.font.draw(display, face, layout.title_right.0, layout.title_right.1, os.boot_screen.TITLE_RIGHT, os.boot_screen.WHITE)
+    lettering(display, face, layout.title, os.boot_screen.TITLE_LEFT, common.palette.BLOOD)
+    lettering(display, face, layout.title_right, os.boot_screen.TITLE_RIGHT, os.boot_screen.WHITE)
+}
+
+/// Comic lettering: the text stamped in ink all around and down to the right, then once in colour.
+priv fn lettering(display: os.drivers.display.KernelDisplay, face: os.font.Face, at: (i32, i32), text: str, color: common.palette.Rgb) needs { hw.Hw } {
+    let around: [(i32, i32); 11] = [(-3, 0), (3, 0), (0, -3), (0, 3), (-2, -2), (2, -2), (-2, 2), (2, 2), (4, 4), (5, 5), (6, 6)]
+    for (dx, dy) in around {
+        let _ = os.font.draw(display, face, at.0 + dx, at.1 + dy, text, common.palette.INK)
+    }
+    let _ = os.font.draw(display, face, at.0, at.1, text, color)
 }
 
 priv fn paint_bar(display: os.drivers.display.KernelDisplay, layout: os.boot_screen.layout.Layout, ratio: i32) needs { hw.Hw } {
@@ -84,37 +121,20 @@ priv fn paint_bar(display: os.drivers.display.KernelDisplay, layout: os.boot_scr
     if area.w <= 0 || area.h <= 0 {
         return
     }
+    let ink = os.boot_screen.layout.bar_ink(area.h)
     let radius = std.num.max((area.h / 2), 1)
-    paint_bar_glow(display, area, radius)
-    fill_rounded(display, area, radius, os.boot_screen.TRACK)
+    let frame = area.inflate(ink)
+    display.sticker(frame.x, frame.y, frame.w, frame.h, radius + ink, common.palette.INK, ink, ink, os.boot_screen.TRACK)
     let filled = area.w * std.num.clamp(ratio, 0, 100) / 100
     if filled > 1 {
-        let fill = os.boot_screen.layout.Area.new(area.x, area.y, filled, area.h)
-        fill_rounded(display, fill, std.num.min((area.h / 2), filled / 2), os.boot_screen.ACCENT)
+        display.fill_round(area.x, area.y, filled, area.h, std.num.min(radius, filled / 2), os.boot_screen.ACCENT)
+        // Shade below, shine above.
+        let low = area.h / 4
+        display.fill_round(area.x + radius / 2, area.y + area.h - low, filled - radius, low, low / 2, common.palette.ACCENT_DIM)
+        if filled > 3 * radius {
+            display.fill_round(area.x + radius, area.y + std.num.max(area.h / 6, 1), filled - 2 * radius, std.num.max(area.h / 8, 1), 1, common.palette.TEXT)
+        }
     }
-}
-
-priv fn paint_bar_glow(display: os.drivers.display.KernelDisplay, area: os.boot_screen.layout.Area, radius: i32) needs { hw.Hw } {
-    let extent = os.boot_screen.layout.bar_glow(area.h)
-    for i1 in 0..(extent + 1).saturating_sub(1) {
-        let step = (1 + ((extent + 1).saturating_sub(1) - 1 - i1))
-        let level = (extent - step) * 255 / extent
-        let alpha = (level * 210 / 255).to_u8()
-        let color = common.palette.rgb(os.boot_gfx.blend_u8(os.boot_screen.BG.r, os.boot_screen.GLOW_NEAR.r, alpha), os.boot_gfx.blend_u8(os.boot_screen.BG.g, os.boot_screen.GLOW_NEAR.g, alpha), os.boot_gfx.blend_u8(os.boot_screen.BG.b, os.boot_screen.GLOW_NEAR.b, alpha))
-        fill_rounded(display, area.inflate(step), radius + step, color)
-    }
-}
-
-priv fn fill_rounded(
-    display: os.drivers.display.KernelDisplay,
-    area: os.boot_screen.layout.Area,
-    radius: i32,
-    color: common.palette.Rgb,
-) needs { hw.Hw } {
-    if area.w <= 0 || area.h <= 0 {
-        return
-    }
-    display.fill_round(area.x, area.y, area.w, area.h, radius, color)
 }
 
 priv fn paint_checklist(
@@ -167,9 +187,10 @@ priv fn paint_marker(display: os.drivers.display.KernelDisplay, cx: i32, cy: i32
     let (x, y, d) = (cx - radius, cy - radius, radius * 2)
     match state {
         Marker.Done => {
-            display.fill_circle(x, y, d, os.boot_screen.ACCENT)
-            display.line(cx - radius / 2, cy, cx - 1, cy + radius / 2, 2, os.boot_screen.BG)
-            display.line(cx - 1, cy + radius / 2, cx + radius / 2 + 1, cy - radius / 2, 2, os.boot_screen.BG)
+            display.fill_ellipse(cx + 1, cy + 1, radius + 2, radius + 2, common.palette.INK)
+            display.fill_ellipse(cx, cy, radius, radius, os.boot_screen.ACCENT)
+            display.line(cx - radius / 2, cy, cx - 1, cy + radius / 2, 2, common.palette.INK)
+            display.line(cx - 1, cy + radius / 2, cx + radius / 2 + 1, cy - radius / 2, 2, common.palette.INK)
         }
         Marker.Current => {
             display.stroke_circle(x, y, d, 2, os.boot_screen.ACCENT)

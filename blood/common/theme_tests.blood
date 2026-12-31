@@ -1,13 +1,13 @@
 namespace common.theme
 
 test "parses theme names" {
-    assert ThemeKind.parse("hud") == .Some(ThemeKind.Hud)
+    assert ThemeKind.parse("toon") == .Some(ThemeKind.Toon)
     assert ThemeKind.parse(" Classic ") == .Some(ThemeKind.Classic)
     assert ThemeKind.parse("other") == .None
 }
 
 test "maps theme ids" {
-    assert ThemeKind.from_id(ThemeKind.Hud.id()) == .Some(ThemeKind.Hud)
+    assert ThemeKind.from_id(ThemeKind.Toon.id()) == .Some(ThemeKind.Toon)
     assert ThemeKind.from_id(ThemeKind.Classic.id()) == .Some(ThemeKind.Classic)
     assert ThemeKind.from_id(9) == .None
 }

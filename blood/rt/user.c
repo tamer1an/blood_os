@@ -1,5 +1,5 @@
 /* Host symbols the Blood runtime imports from Linux and its C library, for programs that run on
- * the Mind OS kernel. A program has one thread, no signals and no shared libraries; whatever would
+ * the Blood OS kernel. A program has one thread, no signals and no shared libraries; whatever would
  * need them fails the way POSIX says it may. */
 #include <stddef.h>
 #include <stdint.h>

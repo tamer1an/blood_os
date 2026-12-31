@@ -14,7 +14,7 @@ pub enum InstallError {
 }
 
 priv fn error(text: str) -> os.terminal.commands.CommandOutput needs { hw.Hw } {
-    os.terminal.commands.CommandOutput.Single(text.clone(), os.terminal.theme.red())
+    os.terminal.commands.CommandOutput.Single(text.clone(), os.terminal.theme.bad())
 }
 
 priv fn fail_(move err: InstallError) -> os.terminal.commands.CommandOutput needs { hw.Hw } {
@@ -46,8 +46,8 @@ priv fn target_line(candidate: os.install.target.Candidate) -> str needs { hw.Hw
 
 priv fn whole_disk_hint(letters: str) -> os.terminal.commands.CommandOutput needs { hw.Hw } {
     os.terminal.commands.CommandOutput.Multiple([
-        ("${os.utils.i18n.tr(common.i18n.Msg.InstallWholeDisk)} ${letters}", os.terminal.theme.red()),
-        (os.utils.i18n.tr(common.i18n.Msg.InstallWholeDiskHint), os.terminal.theme.overlay()),
+        ("${os.utils.i18n.tr(common.i18n.Msg.InstallWholeDisk)} ${letters}", os.terminal.theme.bad()),
+        (os.utils.i18n.tr(common.i18n.Msg.InstallWholeDiskHint), os.terminal.theme.note()),
     ])
 }
 
@@ -65,21 +65,21 @@ priv fn missing_target(vfs: os.fs.vfs.VfsManager, id: u8) -> os.terminal.command
 
 priv fn list(vfs: os.fs.vfs.VfsManager) -> os.terminal.commands.CommandOutput needs { hw.Hw } {
     let targets = os.install.target.candidates(vfs)
-    let lines: Vec<(str, common.palette.Rgb)> = rs.vec_of([(os.utils.i18n.tr(common.i18n.Msg.InstallTitle), os.terminal.theme.mauve())])
+    let lines: Vec<(str, common.palette.Rgb)> = rs.vec_of([(os.utils.i18n.tr(common.i18n.Msg.InstallTitle), os.terminal.theme.title())])
     if targets.is_empty() {
         let whole = os.install.target.whole_disk_ids(vfs)
         if whole.is_empty() {
-            lines.push((os.utils.i18n.tr(common.i18n.Msg.InstallNoTargets), os.terminal.theme.red()))
+            lines.push((os.utils.i18n.tr(common.i18n.Msg.InstallNoTargets), os.terminal.theme.bad()))
         } else {
-            lines.push(("${os.utils.i18n.tr(common.i18n.Msg.InstallWholeDisk)} ${whole_disk_letters(whole)}", os.terminal.theme.red()))
-            lines.push((os.utils.i18n.tr(common.i18n.Msg.InstallWholeDiskHint), os.terminal.theme.overlay()))
+            lines.push(("${os.utils.i18n.tr(common.i18n.Msg.InstallWholeDisk)} ${whole_disk_letters(whole)}", os.terminal.theme.bad()))
+            lines.push((os.utils.i18n.tr(common.i18n.Msg.InstallWholeDiskHint), os.terminal.theme.note()))
         }
     } else {
         for candidate in targets {
-            lines.push((target_line(candidate), os.terminal.theme.teal()))
+            lines.push((target_line(candidate), os.terminal.theme.accent()))
         }
     }
-    lines.push((os.utils.i18n.tr(common.i18n.Msg.InstallUsage), os.terminal.theme.overlay()))
+    lines.push((os.utils.i18n.tr(common.i18n.Msg.InstallUsage), os.terminal.theme.note()))
     os.terminal.commands.CommandOutput.Multiple(lines)
 }
 
@@ -111,23 +111,23 @@ priv fn dry_run(
     boot_info: os.uefi.BootInfo,
 ) -> os.terminal.commands.CommandOutput needs { hw.Hw } {
     let lines: Vec<(str, common.palette.Rgb)> = rs.vec_of([
-        (os.utils.i18n.tr(common.i18n.Msg.InstallDryRunTitle), os.terminal.theme.mauve()),
-        (target_line(candidate), os.terminal.theme.teal()),
+        (os.utils.i18n.tr(common.i18n.Msg.InstallDryRunTitle), os.terminal.theme.title()),
+        (target_line(candidate), os.terminal.theme.accent()),
         ("  -> ${os.install.boot_entry.ENTRY_PATH}", os.terminal.theme.subtext()),
         ("  ${image.len() / 1024} KiB", os.terminal.theme.subtext()),
     ])
     match fs.free_bytes(drive) {
         .Ok(free) if free < image.len() => {
-            lines.push((os.utils.i18n.tr(common.i18n.Msg.ErrNoSpace), os.terminal.theme.red()))
+            lines.push((os.utils.i18n.tr(common.i18n.Msg.ErrNoSpace), os.terminal.theme.bad()))
         }
         .Ok(free) => lines.push(("${os.utils.i18n.tr(common.i18n.Msg.InstallFreePrefix)}${free / (1024u64 * 1024)} MiB", os.terminal.theme.subtext()))
-        .Err(err) => lines.push((os.fs.error.err_text(err).clone(), os.terminal.theme.red()))
+        .Err(err) => lines.push((os.fs.error.err_text(err).clone(), os.terminal.theme.bad()))
     }
     if os.efi.RUNTIME.load() == 0 {
-        lines.push((os.utils.i18n.tr(common.i18n.Msg.InstallEntryFailed), os.terminal.theme.red()))
+        lines.push((os.utils.i18n.tr(common.i18n.Msg.InstallEntryFailed), os.terminal.theme.bad()))
     }
     if boot_info.secure_boot is .Some(true) {
-        lines.push((os.utils.i18n.tr(common.i18n.Msg.InstallSecureBoot), os.terminal.theme.red()))
+        lines.push((os.utils.i18n.tr(common.i18n.Msg.InstallSecureBoot), os.terminal.theme.bad()))
     }
     os.terminal.commands.CommandOutput.Multiple(lines)
 }
@@ -147,15 +147,15 @@ priv fn install(
         return error(os.utils.i18n.tr(common.i18n.Msg.InstallVerifyFailed))
     }
     let lines: Vec<(str, common.palette.Rgb)> = rs.vec_of([
-        (os.utils.i18n.tr(common.i18n.Msg.InstallDone), os.terminal.theme.green()),
-        (target_line(candidate), os.terminal.theme.teal()),
+        (os.utils.i18n.tr(common.i18n.Msg.InstallDone), os.terminal.theme.good()),
+        (target_line(candidate), os.terminal.theme.accent()),
     ])
     match os.install.boot_entry.write(candidate.partition) {
         .Some(index) => lines.push(("  Boot${rs.hex_upper(index, 4)}", os.terminal.theme.subtext()))
-        .None => lines.push((os.utils.i18n.tr(common.i18n.Msg.InstallEntryFailed), os.terminal.theme.red()))
+        .None => lines.push((os.utils.i18n.tr(common.i18n.Msg.InstallEntryFailed), os.terminal.theme.bad()))
     }
     if boot_info.secure_boot is .Some(true) {
-        lines.push((os.utils.i18n.tr(common.i18n.Msg.InstallSecureBoot), os.terminal.theme.red()))
+        lines.push((os.utils.i18n.tr(common.i18n.Msg.InstallSecureBoot), os.terminal.theme.bad()))
     }
     os.terminal.commands.CommandOutput.Multiple(lines)
 }
@@ -222,14 +222,14 @@ pub fn uninstall(vfs: os.fs.vfs.VfsManager, boot_info: os.uefi.BootInfo, arg: Op
         return error(os.utils.i18n.tr(common.i18n.Msg.UninstallNotFound))
     }
     let lines: Vec<(str, common.palette.Rgb)> = rs.vec_of([
-        (os.utils.i18n.tr(common.i18n.Msg.UninstallDone), os.terminal.theme.green()),
-        (target_line(candidate), os.terminal.theme.teal()),
+        (os.utils.i18n.tr(common.i18n.Msg.UninstallDone), os.terminal.theme.good()),
+        (target_line(candidate), os.terminal.theme.accent()),
     ])
     if entries_removed > 0 {
         lines.push(("  Boot#### x${entries_removed}", os.terminal.theme.subtext()))
     }
     if os.efi.RUNTIME.load() == 0 {
-        lines.push((os.utils.i18n.tr(common.i18n.Msg.UninstallEntryLeft), os.terminal.theme.red()))
+        lines.push((os.utils.i18n.tr(common.i18n.Msg.UninstallEntryLeft), os.terminal.theme.bad()))
     }
     os.terminal.commands.CommandOutput.Multiple(lines)
 }

@@ -1,13 +1,13 @@
 name: Hardware report
-description: How Mind OS boots and behaves on a specific machine
+description: How Blood OS boots and behaves on a specific machine
 title: "[hardware] "
 labels: ["hardware"]
 body:
   - type: markdown
     attributes:
       value: |
-        Thanks for testing Mind OS on real hardware. One report per machine keeps the results comparable.
-        Logs matter more than prose: `BOOT.LOG` and `MINDOS.LOG` are written back to the boot stick.
+        Thanks for testing Blood OS on real hardware. One report per machine keeps the results comparable.
+        Logs matter more than prose: `BOOT.LOG` and `BLOODOS.LOG` are written back to the boot stick.
   - type: input
     id: machine
     attributes:
@@ -46,7 +46,7 @@ body:
       label: How it was booted
       options:
         - USB stick, FAT32, EFI/BOOT/BOOTX64.EFI
-        - USB stick, written from mindos_usb.img
+        - USB stick, written from bloodos_usb.img
         - Internal disk ESP, installed with install
         - QEMU/OVMF
     validations:
@@ -75,7 +75,7 @@ body:
     id: logs
     attributes:
       label: Logs
-      description: Paste the tail of BOOT.LOG or MINDOS.LOG, and attach photos of the screen if the system hung.
+      description: Paste the tail of BOOT.LOG or BLOODOS.LOG, and attach photos of the screen if the system hung.
       render: text
   - type: input
     id: build
