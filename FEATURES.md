@@ -1,7 +1,7 @@
 # What Blood OS can do today
 
 > Blood OS is a port of [Mind OS](https://github.com/AndriiDiakun/mind_os) by Andrii Diakun, and these features are its
-> design. The port has been tested in QEMU, and once briefly on a real PC (see the README). This is a changed version of the original's list.
+> design. The port has been tested in QEMU, and twice briefly on one real PC (see the README). This is a changed version of the original's list.
 
 Blood OS starts straight from a USB stick or an internal disk — there is no other operating system
 underneath. It is an experimental system for looking inside a PC, working with its files and running

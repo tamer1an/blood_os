@@ -99,7 +99,7 @@ The model has to fit into memory and runs on one processor core. In the port, tw
 
 ## Security
 
-Translating the kernel file by file turned up 35 defects, among them ways for a program to stop the machine or to reach what it should not; Blood OS avoids each one, and [the audit](docs/SECURITY-AUDIT.md) lists them with what is still open.
+Translating the kernel file by file turned up 34 defects and weak points, among them ways for a program to stop the machine or to reach what it should not; Blood OS avoids each one, and [the audit](docs/SECURITY-AUDIT.md) lists them with what is still open.
 
 Blood checks indexes and arithmetic while the program runs and stops on a mistake. A stopped kernel is safer than a corrupted one, but it is still a stopped machine. This is an experiment: do not use it where that matters.
 

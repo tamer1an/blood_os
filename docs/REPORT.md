@@ -10,7 +10,7 @@
 
 ## Abstract
 
-Blood is a young compiled language that checks memory use at compile time, stops on arithmetic overflow, and has no `unsafe`, no mutable globals and no inline assembly in ordinary code. It also has no bare-metal target. This report describes how Mind OS, an experimental x86-64 operating system of about 92,000 lines of Rust, was translated to it completely: UEFI loader, kernel, file systems, storage and USB drivers, isolated user programs and a language-model engine. Blood's Windows backend produces code that fits UEFI, and a runtime layer of about 1,650 lines of C and assembly supplies the rest. Kernel state moved from about 140 global variables to typed locks in numbered slots, and hardware access became an effect that function signatures declare. The work turned up 35 defects, most of them in logic that neither language checks. The integer path of the engine reached 87% of the original's speed in one run on one computer. The port passes its unit tests, fuzzing and scenarios in QEMU. It has never run on real hardware, and no claim is made beyond that.
+Blood is a young compiled language that checks memory use at compile time, stops on arithmetic overflow, and has no `unsafe`, no mutable globals and no inline assembly in ordinary code. It also has no bare-metal target. This report describes how Mind OS, an experimental x86-64 operating system of about 92,000 lines of Rust, was translated to it completely: UEFI loader, kernel, file systems, storage and USB drivers, isolated user programs and a language-model engine. Blood's Windows backend produces code that fits UEFI, and a runtime layer of about 1,650 lines of C and assembly supplies the rest. Kernel state moved from about 140 global variables to typed locks in numbered slots, and hardware access became an effect that function signatures declare. The work turned up 34 defects and weak points, most of them in logic that neither language checks. The integer path of the engine reached 87% of the original's speed in one run on one computer. The port passes its unit tests, fuzzing and scenarios in QEMU. It has never run on real hardware, and no claim is made beyond that.
 
 ## 1. Introduction
 
@@ -62,18 +62,18 @@ The method depends on details of one compiler version, which is why the version 
 
 ## 5. Defects found
 
-Reading each file closely enough to translate it, and then testing the result, turned up 35 defects, listed in the repository [8]. A few of them are weak points that were hardened and not errors. Some appeared in review, some through scenarios in QEMU checked with other tools such as `fsck.vfat`, and some through random data. They were found in the version that was ported; nobody checked whether each can be exploited on a real machine, and a few may already be known to the original's author.
+Reading each file closely enough to translate it, and then testing the result, turned up 34 defects and weak points, listed in the repository [8]. A few of them are not errors but places that were hardened. Version 0.1.0 of this report counted 35; one was withdrawn on 1 January 2027, because it concerned the port's own font decoder. Some appeared in review, some through scenarios in QEMU checked with other tools such as `fsck.vfat`, and some through random data. They were found in the version that was ported; nobody checked whether each can be exploited on a real machine, and a few may already be known to the original's author.
 
 They fall into groups by what could have prevented them:
 
 | Group | Examples | Would the language prevent it? |
 |---|---|---|
 | Hardware protocol | AHCI writes without the Write bit; interrupt controller flag in the wrong bit | No |
-| Isolation between kernel and program | missing `swapgs`; kernel mapped into program page tables; rights inherited from the shell | No |
+| Isolation between kernel and program | missing `swapgs`; the kernel's code and constants mapped into program page tables; rights inherited from the shell | No |
 | Lifetime of memory shared with devices | transfers into memory of the caller after a timeout; ring used after release | No: a device is outside what a compiler sees |
 | Limits and resources | programs could take every free page or fill the kernel heap | No |
 | File-system rules | wrong parent entry in FAT32; volume size taken from the partition table | No |
-| Unchecked numbers from outside | overflow of mouse movements; damaged font data | Partly: checked arithmetic turns a wrong value into a stop |
+| Unchecked numbers from outside | overflow of mouse movements | Partly: checked arithmetic turns a wrong value into a stop |
 
 The main observation is negative and useful: almost none of these defects are violations that a memory-safe language excludes. They lie in what the kernel tells the hardware, what it promises to programs, and what it believes about data. The benefit came from a second careful reading and from tests that use the whole system, more than from the change of language.
 
@@ -112,7 +112,7 @@ Each speed is a single run. Ten prompts are too few to rank the two for accuracy
 - Replies inside the USB storage and controller drivers were reviewed and not fuzzed.
 - Running out of kernel memory halts the machine.
 - The speed comparison is one run on one computer, outside the system.
-- There was no independent review of the port or of the list of defects.
+- Apart from comments by the original's author on five entries of the list, there was no independent review of the port or of the list of defects.
 - The author of the port is not the author of the original. Descriptions of the original's intent may be wrong and are the responsibility of this report.
 
 ## 8. Conclusion

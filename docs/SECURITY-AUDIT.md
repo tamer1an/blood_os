@@ -1,7 +1,8 @@
 # Security audit
 
-Defects found in the Rust kernel while porting it. The Blood port avoids each of them. Numbers name
-defects, not commits. Checked in QEMU and with unit tests only, not on hardware.
+34 entries, found in the Rust kernel of Mind OS 1.1.0 while porting it: defects, weak points and hardening. The
+Blood port avoids each of them. Numbers name entries, not commits, and stay the same when an entry changes.
+Checked in QEMU and with unit tests only, not on hardware.
 
 1. exFAT ignored the valid data length, so stale disk contents could be read.
 2. AHCI write commands never set the Write bit.
@@ -11,15 +12,22 @@ defects, not commits. Checked in QEMU and with unit tests only, not on hardware.
 6. Reattaching USB storage used up slots without a limit.
 7. NVMe command identifiers wrapped into live ones.
 8. No `swapgs` on entry: a program could stop the kernel.
-9. A program's MXCSR, AC, TF and DF were carried into the kernel.
-10. The whole kernel was mapped in user page tables; now only `.entry`.
+9. A program's MXCSR was carried into the kernel on system calls, interrupts and exceptions, and its AC flag on
+   interrupts, exceptions and `int 0x80` system calls. While AC is set, SMAP does not protect. The SYSCALL
+   instruction already cleared AC, TF and DF through SFMASK.
+10. All non-writable sections of the kernel image (code and constants) were mapped in user page tables, for the
+    kernel only, besides the GDT, IDT, TSS, entry stacks and per-CPU entry data. Writable `.data` and `.bss` were
+    not mapped as sections, only the pages that hold the IDT, read-only. Of the image, now only `.entry` is
+    mapped.
 11. `make_executable` dropped NX on 512 pages.
 12. The kernel image was writable and executable, with CR0.WP off.
-13. SYSRET is replaced by IRETQ.
+13. Hardening, not a defect: SYSRET is replaced by IRETQ. Mind OS already checks the return address before
+    SYSRET.
 14. Single-stepping in a program flooded the log.
 15. The spurious interrupt handler tested the wrong register.
 16. The x2APIC ICR was written in two halves.
-17. The IOAPIC level flag used bit 14 instead of 15.
+17. The IOAPIC level flag used bit 14 instead of 15. The function that masks a line also used bit 15 instead of
+    16 and left out the offset of the redirection table, but nothing calls it in 1.1.0.
 18. A pid could be reused while its old process still ran; now tickets.
 19. A wake-up could be lost while waiting.
 20. Edit and pager jobs were queued before the process was put back.
@@ -28,7 +36,7 @@ defects, not commits. Checked in QEMU and with unit tests only, not on hardware.
 23. IOAPIC entries were written in the wrong order.
 24. ATA drive numbers could collide with those of other controllers.
 25. The GOP mode was not checked against the framebuffer size.
-26. Damaged font data trapped; the header is validated.
+26. Withdrawn: it concerned the port's own font decoder, not Mind OS.
 27. The installer took any unreadable `Boot####` for a free one and an unreadable `BootOrder` for an empty
     one, so it could overwrite other systems' boot entries. Installing, starting from the new entry and
     uninstalling are tested with OVMF, not with a real machine's firmware.
@@ -51,3 +59,6 @@ Fuzzed without a trap: FAT32, exFAT, NTFS, partition tables, USB, HID, ACPI and 
 
 Open: running out of kernel heap halts the machine. Replies inside the USB storage and controller drivers were
 only reviewed, not fuzzed.
+
+Entries 9, 10, 13 and 17 were made more exact and 26 was withdrawn on 1 January 2027, after comments by Andrii
+Diakun, the author of Mind OS.

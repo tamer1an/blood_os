@@ -6,8 +6,8 @@ abstract: >-
   by Andrii Diakun, from Rust to the Blood programming language. It covers the
   UEFI loader, the kernel, file systems, storage and USB drivers, isolated
   user programs and the MindLM inference engine. Defects found on the way are
-  fixed and listed. The port has been tested in QEMU and started once,
-  briefly, on a real PC. It is not the original project and not endorsed by its author.
+  fixed and listed. The port has been tested in QEMU and started twice,
+  briefly, on one real PC. It is not the original project and not endorsed by its author.
 authors:
   - family-names: Trybynenko
     given-names: Andrii
