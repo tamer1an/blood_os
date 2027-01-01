@@ -48,5 +48,5 @@ numbers from four real machines are in [upstream/MEASUREMENTS.md](upstream/MEASU
 ## A stick for a real computer
 
 `python run.py --dist` writes `dist/bloodos_usb.img` and `dist/bloodos_usb.zip` with a list of checksums. Secure Boot
-has to be off. Nobody has started the port on a real computer yet: use one without data you need, and please report
-what happened.
+has to be off. The port has started on one real computer so far, briefly: use one without data you need, run `hwtest`, and please
+report what happened.

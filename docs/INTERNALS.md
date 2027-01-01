@@ -232,6 +232,12 @@ failures also switches to recovery.
   `BlockDevice.write_sectors` asks for it, so no file system or command can go around it. Firmware variables are
   refused in `os/efi.blood`. If the boot drive cannot be told apart from another one, nothing may be written.
 - `os/hwtest.blood` builds the hardware report from what the drivers already know and saves it as `HWTEST.TXT`.
+- `os/pace.blood` times the steps of the main loop (USB ports, pointer, keyboard, programs, screen,
+  journal). One loop serves keyboard and
+  screen, so a long step is felt as slow typing. Waits from 200 ms are logged as `PACE:`, and `hwtest` names each slow step.
+- A hub that does not answer is asked for at most 120 ms, then again after 2, 4, .. 64 seconds (`usb/hub.blood`). USB drives
+  that do not answer at the start go through the same queue as plugged-in ones, five tries in about 12 seconds.
+- `blood/tools/usb_peer.py` plays a USB hub or stick over QEMU's `usb-redir` that can fall silent on command.
 - Panic and fault screens show the message, file/line and the tail of the boot journal, and print
   the same details to COM1 when present. `reboot` tries ACPI reset, port `0xCF9`, the 8042 and a
   final triple fault. `shutdown` saves the log and powers off through ACPI S5 (with the

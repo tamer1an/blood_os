@@ -1,7 +1,7 @@
 # What Blood OS can do today
 
 > Blood OS is a port of [Mind OS](https://github.com/AndriiDiakun/mind_os) by Andrii Diakun, and these features are its
-> design. The port has been tested in QEMU only. This is a changed version of the original's list.
+> design. The port has been tested in QEMU, and once briefly on a real PC (see the README). This is a changed version of the original's list.
 
 Blood OS starts straight from a USB stick or an internal disk — there is no other operating system
 underneath. It is an experimental system for looking inside a PC, working with its files and running
@@ -59,7 +59,7 @@ small programs. It is not a replacement for Windows, macOS or Linux yet.
 - The system uses all available processor cores.
 - A command line with help, unique command history and full-line editing: move with the arrow keys or
   Home/End, delete with Backspace/Delete and correct a typo in the middle of a line; each command is
-  separated by a blank line and its output scrolls the transcript up.
+  separated by a blank line and its output scrolls the transcript up. Tab finishes a command or shows the ones that match.
 - Select text with the mouse and press `Ctrl+C` to copy it in the shell, recovery console and pager;
   `Ctrl+V` pastes a single-line command into the command line, so a command read from a file can be
   reused without retyping.

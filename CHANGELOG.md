@@ -3,6 +3,14 @@
 The newest version is on top. The history of Mind OS, which Blood OS is a port of, is in
 [docs/upstream/CHANGELOG.md](docs/upstream/CHANGELOG.md).
 
+## 0.2.1
+
+- The first start on a real computer, a desktop PC: screen, USB keyboard and mouse, `help` and `reboot` worked. Typing was slow there and the stick was not recognized as the boot drive; the next two points are about that and still have to be tried on that computer.
+- Typing stays quick in QEMU when a USB hub stops answering: it is asked briefly, and then less and less often.
+- A USB drive that is slow to wake up is tried again for about 12 seconds, and the screen says so when the boot stick turns up.
+- `hwtest` shows how long the start took and what held up the system.
+- The Tab key finishes a command or shows the ones that match.
+
 ## 0.2.0
 
 - Safe test mode: when the system starts from a USB stick, it writes only to that stick; every other drive and the boot entries of the computer stay as they are.

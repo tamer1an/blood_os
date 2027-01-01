@@ -6,7 +6,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--only-blue.svg" alt="Ліцензія: GPL v3"></a>
   <img src="https://img.shields.io/badge/platform-x86__64%20UEFI-lightgrey" alt="Платформа: x86_64 UEFI">
   <img src="https://img.shields.io/badge/language-Blood-red" alt="Мова: Blood">
-  <img src="https://img.shields.io/badge/tested-QEMU%20only-orange" alt="Перевірено: лише QEMU">
+  <img src="https://img.shields.io/badge/tested-QEMU%2C%20one%20PC%20briefly-orange" alt="Перевірено: QEMU, коротко один ПК">
 </p>
 
 **Blood OS — це порт [Mind OS](https://github.com/AndriiDiakun/mind_os) Андрія Дякуна з Rust на мову програмування [Blood](https://github.com/anomalyco/blood).** Це не оригінальний проєкт, і його автор цю версію не схвалював.
@@ -49,7 +49,9 @@
 
 ## На чому перевірено
 
-**Поки що лише у QEMU з прошивкою OVMF.** На справжньому комп'ютері Blood OS ще ніхто не запускав.
+**У QEMU з прошивкою OVMF і під час одного короткого запуску на справжньому комп'ютері.**
+
+1 січня 2027 року версія 0.2.0 запустилася з USB-флешки на настільному ПК із прошивкою MSI. На відео тривалістю 98 секунд працюють екран, USB-клавіатура, вказівник миші, `help` і `reboot`. Дві речі не вдалися: літери з'являлися із запізненням або губилися, а флешку не було розпізнано як завантажувальний диск, тож журнал зберегти не вдалося. Версія 0.2.1 усуває причини, які дають таку саму картину у QEMU. Чи саме вони були причинами на тому ПК, ще не відомо. Файли, програми, мережу й моделі ШІ на справжньому комп'ютері ще не пробували.
 
 | Перевірка | Де |
 |---|---|

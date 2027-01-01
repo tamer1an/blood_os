@@ -6,7 +6,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--only-blue.svg" alt="License: GPL v3"></a>
   <img src="https://img.shields.io/badge/platform-x86__64%20UEFI-lightgrey" alt="Platform: x86_64 UEFI">
   <img src="https://img.shields.io/badge/language-Blood-red" alt="Language: Blood">
-  <img src="https://img.shields.io/badge/tested-QEMU%20only-orange" alt="Tested: QEMU only">
+  <img src="https://img.shields.io/badge/tested-QEMU%2C%20one%20PC%20briefly-orange" alt="Tested: QEMU, one PC briefly">
 </p>
 
 **Blood OS is a port of [Mind OS](https://github.com/AndriiDiakun/mind_os) by Andrii Diakun from Rust to the [Blood](https://github.com/anomalyco/blood) programming language.** It is not the original project and not endorsed by its author.
@@ -49,7 +49,9 @@ The full list is in [FEATURES.md](FEATURES.md). It is not a replacement for Linu
 
 ## What it was tested on
 
-**QEMU with OVMF firmware, and nothing else so far.** No real computer has run Blood OS.
+**QEMU with OVMF firmware, and one short start on a real computer.**
+
+On 1 January 2027 version 0.2.0 started from a USB stick on a desktop PC with MSI firmware. A 98-second video shows the screen, a USB keyboard, the mouse pointer, `help` and `reboot` working. Two things went wrong: typed letters came late or got lost, and the stick was not recognized as the boot drive, so no log could be saved. Version 0.2.1 deals with causes that give the same picture in QEMU. Whether they were the causes on that PC is not known yet. Files, programs, network and AI models have not been tried on real hardware.
 
 | Check | Where |
 |---|---|
