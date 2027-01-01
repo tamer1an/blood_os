@@ -86,6 +86,15 @@ runtime of Blood (https://github.com/anomalyco/blood):
     OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE
     USE OR OTHER DEALINGS IN THE SOFTWARE.
 
+The optional program LUA.MXE (modules/luarun) contains Blood's `lua` package,
+and VIEW.MXE (modules/view) contains its packages `md`, `html` and `ansi`,
+under the same licence and copyright. The connection of Lua programs to the
+system in modules/luarun/run.blood is derived from script/script.blood of
+https://github.com/rezk2ll/blood-os:
+
+    Copyright (c) 2026 Khaled Ferjani, MIT licence, with the same terms as
+    above
+
 The bitmap fonts in blood/assets/fonts are taken from the u8g2 project
 (https://github.com/olikraus/u8g2, BSD 2-clause), which converted them from
 

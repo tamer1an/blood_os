@@ -1,8 +1,9 @@
 from rich.console import Console
 from rich.prompt import Prompt
-from scripts.builder import build_project, check_project, clean_project
+from scripts.builder import build_modules, build_project, check_project, clean_project
 from scripts.config import ProjectConfig
 from scripts.logger import log_header, log_info, log_table
+from scripts.modules import DEFAULT_IMAGE, IMAGES, select
 from scripts.packager import deploy_usb, package_all
 from scripts.runner import launch_qemu, prepare_boot_disk, run_system_test
 
@@ -41,6 +42,10 @@ def print_menu() -> None:
     console.print("[bold cyan]──────────────────────────────────────[/bold cyan]")
 
 
+def ask_selection():
+    return select(Prompt.ask("Image", choices=list(IMAGES), default=DEFAULT_IMAGE))
+
+
 def run_interactive_menu(config: ProjectConfig) -> None:
     log_header("🌌 Blood OS Management Console", "Build, test and run the Bare Metal OS")
     while True:
@@ -64,9 +69,11 @@ def run_interactive_menu(config: ProjectConfig) -> None:
         elif choice == "6":
             show_diagnostics(config)
         elif choice == "7":
-            if build_project(config):
-                package_all(config)
+            selection = ask_selection()
+            if build_project(config) and (not selection.built_apart or build_modules(config)):
+                package_all(config, selection)
         elif choice == "8":
-            if build_project(config):
+            selection = ask_selection()
+            if build_project(config) and (not selection.built_apart or build_modules(config)):
                 letter = Prompt.ask("Drive letter (Enter — detect automatically)", default="").strip().upper()
-                deploy_usb(config, letter or None)
+                deploy_usb(config, letter or None, selection)

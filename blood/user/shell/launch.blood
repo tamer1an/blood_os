@@ -7,20 +7,27 @@ pub fn launch(path: str, args: str) -> i64 needs { user.sys.Sys } {
     if pid < 0 {
         return pid
     }
-    user.sys.wait(pid.to_u64())
+    let code = user.sys.wait(pid.to_u64())
+    // A program that failed while it was busy would leave the keyboard shut.
+    user.sys.set_busy(false)
+    code
+}
+
+/// Whether there is no such program. A folder of the same name must not hide one.
+pub fn not_there(code: i64) -> bool {
+    code == -(common.errno.ENOENT.to_i64()) || code == -(common.errno.EISDIR.to_i64())
 }
 
 /// Tries the name as given, then with the endings programs have.
 priv fn spawn(path: str, args: str) -> i64 needs { user.sys.Sys } {
-    let missing = -(common.errno.ENOENT.to_i64())
     let first = user.sys.spawn(path, args)
-    if first != missing || user.paths.has_extension(path) {
+    if !not_there(first) || user.paths.has_extension(path) {
         return first
     }
     let endings: [str; 2] = [".mxe", ".elf"]
     for ending in endings {
         let result = user.sys.spawn("${path}${ending}", args)
-        if result != missing {
+        if !not_there(result) {
             return result
         }
     }

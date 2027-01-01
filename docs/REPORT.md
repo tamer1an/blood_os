@@ -1,16 +1,16 @@
 # Porting an operating system from Rust to Blood
 
-**Subtitle:** Bare-metal execution, defects found, and the limits of a port tested only in an emulator
+**Subtitle:** Bare-metal execution, defects found, and the limits of a port tested mostly in an emulator
 
 **Author:** Andrii Trybynenko, independent, ORCID [0009-0008-6762-3671](https://orcid.org/0009-0008-6762-3671)
 
-**Date and version:** December 2026, Blood OS 0.1.0. Technical report, not peer-reviewed. Licence: CC BY 4.0.
+**Date and version:** 1 January 2027, second version, for Blood OS 0.2.1 (commit `5a252eb`). The first version, of December 2026, described 0.1.0. Technical report, not peer-reviewed. Licence: CC BY 4.0.
 
 **Original work:** Blood OS is a port of Mind OS 1.1.0 by Andrii Diakun (ORCID 0009-0001-5573-1885) [1]. The architecture, the features and the MindLM inference engine are that author's work. Neither the port nor this report is endorsed by Andrii Diakun.
 
 ## Abstract
 
-Blood is a young compiled language that checks memory use at compile time, stops on arithmetic overflow, and has no `unsafe`, no mutable globals and no inline assembly in ordinary code. It also has no bare-metal target. This report describes how Mind OS, an experimental x86-64 operating system of about 92,000 lines of Rust, was translated to it completely: UEFI loader, kernel, file systems, storage and USB drivers, isolated user programs and a language-model engine. Blood's Windows backend produces code that fits UEFI, and a runtime layer of about 1,650 lines of C and assembly supplies the rest. Kernel state moved from about 140 global variables to typed locks in numbered slots, and hardware access became an effect that function signatures declare. The work turned up 34 defects and weak points, most of them in logic that neither language checks. The integer path of the engine reached 87% of the original's speed in one run on one computer. The port passes its unit tests, fuzzing and scenarios in QEMU. It has never run on real hardware, and no claim is made beyond that.
+Blood is a young compiled language that checks memory use at compile time, stops on arithmetic overflow, and has no `unsafe`, no mutable globals and no inline assembly in ordinary code. It also has no bare-metal target. This report describes how Mind OS, an experimental x86-64 operating system of about 92,000 lines of Rust, was translated to it completely: UEFI loader, kernel, file systems, storage and USB drivers, isolated user programs and a language-model engine. Blood's Windows backend produces code that fits UEFI, and a runtime layer of about 1,750 lines of C and assembly supplies the rest. Kernel state moved from about 140 global variables to typed locks in numbered slots, and hardware access became an effect that function signatures declare. The work turned up 34 defects and weak points, most of them in logic that neither language checks. The integer path of the engine reached 87% of the original's speed in one run on one computer. The port passes its unit tests, fuzzing and scenarios in QEMU. On real hardware it has been started twice, briefly, on one desktop PC: screen, USB keyboard and mouse worked, and two faults showed that no test in QEMU had found.
 
 ## 1. Introduction
 
@@ -21,7 +21,7 @@ The report contributes:
 1. a way to run Blood 0.0.28 without an operating system, without changing its compiler (section 3);
 2. a mapping from Rust's kernel idioms to a language without globals, `unsafe` or trait objects (section 4);
 3. a list of defects found while translating, sorted by whether the language could have prevented them (section 5);
-4. the results of testing, with what they do not show (sections 6 and 7).
+4. the results of testing, with what they do not show, and what the first start on a real computer added (sections 6 and 7).
 
 It does not present new operating-system or inference algorithms. Those of Mind OS are described in the original report [2].
 
@@ -81,22 +81,22 @@ Checked arithmetic cuts both ways. A mistake cannot continue with a wrong value,
 
 ## 6. Evaluation
 
-All tests ran on one computer (Intel Core i7-7800X, Linux under WSL2). QEMU ran without hardware virtualisation, so its speeds say nothing about real machines.
+The tests in this table ran on 1 January 2027, on a clean copy of the commit named above, on one computer (Intel Core i7-7800X, Linux under WSL2). QEMU ran without hardware virtualisation, so its speeds say nothing about real machines.
 
 | What | Result |
 |---|---|
-| Size | 92,000 lines of Rust with tests before; 73,000 lines of Blood with tests and 1,650 of C and assembly after |
-| Kernel image with carried programs | 3,958,784 bytes |
-| Unit tests | all 696 pass |
+| Size | 92,000 lines of Rust with tests before; 77,000 lines of Blood with tests and 1,750 of C and assembly after. The port has parts the original does not, among them a small network stack |
+| Kernel image with carried programs | 4,354,560 bytes |
+| Unit tests | all 732 pass |
 | Tests of tools, images, documents and source rules | all 119 pass |
 | Start with three processors | passes |
-| Scenarios in QEMU | all 18 pass |
+| Scenarios in QEMU | all 24 pass |
 | Hostile system calls | 30,000 with random arguments, no stop of the kernel |
 | Damaged data | FAT32, exFAT, NTFS, partition tables, USB, HID, ACPI and AML, no stop |
 
-Line counts are of files, with comments and blank lines, and show scale only. The scenarios cover every supported kind of disk and USB controller, plugging and unplugging, the shell, editor and mouse, recovery, installation to a second disk and removal, and a chat with a very small model.
+Line counts are of files, with comments and blank lines, and show scale only. The scenarios cover the supported kinds of disk and USB controller, plugging and unplugging, the shell, editor and mouse, recovery, installation to a second disk and removal, a network adapter with damaged packets, and a chat with a very small model.
 
-The engine was compared with the original outside the system, as a Linux program on one core:
+The engine was compared with the original outside the system, as a Linux program on one core. These numbers are from version 0.1.0 and were not measured again:
 
 | Measure | Port | Original |
 |---|---|---|
@@ -106,9 +106,18 @@ The engine was compared with the original outside the system, as a Linux program
 
 Each speed is a single run. Ten prompts are too few to rank the two for accuracy; they show that the port does not stand out as worse.
 
+### The first starts on a real computer
+
+On 1 January 2027 version 0.2.0 was started from a USB stick on a desktop PC with MSI firmware. The screen, a USB keyboard, the mouse pointer and the commands `help` and `reboot` worked. Two things went wrong, although every scenario in QEMU passed at that time:
+
+1. **Typing was slow, and letters got lost.** In QEMU the same symptom appears when a USB hub stops answering and the kernel waits for it again and again. Version 0.2.1 asks such a hub briefly and ever less often. Started on the same PC the same day, it no longer lagged. Whether a hub was the cause there is not proven.
+2. **The stick was not recognized as the boot drive.** The firmware could read it, but the kernel wrote no log to it. Version 0.2.1 tries a slow stick again for about 12 seconds, which helps in QEMU. On that PC the stick then held the log of the UEFI stage but still not the kernel's, so the kernel most likely still does not recognize it. The cause is open.
+
+A virtual device usually answers at once, so a test in QEMU says little about devices that are slow or fall silent. Two scenarios now imitate such devices. Files, programs, the network and language models have not been tried on real hardware.
+
 ## 7. Limitations
 
-- **No real hardware.** Firmware, controllers and timing of real machines differ from QEMU. Drivers that pass here may fail there. Touchpads on I2C have unit tests only, because QEMU has none.
+- **Almost no real hardware.** One PC, two short starts, and most likely the boot stick is still not recognized there. Firmware, controllers and timing of real machines differ from QEMU. Drivers that pass here may fail there. Touchpads on I2C have unit tests only, because QEMU has none.
 - Replies inside the USB storage and controller drivers were reviewed and not fuzzed.
 - Running out of kernel memory halts the machine.
 - The speed comparison is one run on one computer, outside the system.
@@ -117,11 +126,11 @@ Each speed is a single run. Ten prompts are too few to rank the two for accuracy
 
 ## 8. Conclusion
 
-A kernel can be moved to a language that has no notion of one, with a small layer beneath it and without touching the compiler. The language made hardware access and shared state visible in signatures, and turned silent overflow into a stop. It did not find the defects that mattered most. Those came to light because every file had to be read again and the whole system was used by tests. For projects that consider such a move, the tests may be worth more than the translation.
+A kernel can be moved to a language that has no notion of one, with a small layer beneath it and without touching the compiler. The language made hardware access and shared state visible in signatures, and turned silent overflow into a stop. It did not find the defects that mattered most. Those came to light because every file had to be read again and the whole system was used by tests, and two more faults showed within minutes on a real computer. For projects that consider such a move, the tests may be worth more than the translation.
 
 ## Availability
 
-Code of the port: <https://github.com/tamer1an/blood_os>, GPL-3.0-only, with instructions in `docs/REPRODUCE.md`. The original: <https://github.com/AndriiDiakun/mind_os>, GPL-3.0-only.
+Code of the port: <https://github.com/tamer1an/blood_os>, GPL-3.0-only, with instructions in `docs/REPRODUCE.md`. The version described here is archived on Zenodo. The original: <https://github.com/AndriiDiakun/mind_os>, GPL-3.0-only.
 
 ## Acknowledgements
 

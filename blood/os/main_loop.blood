@@ -475,7 +475,7 @@ priv fn Loop.session(mut this: Loop) needs { hw.Hw } {
         this.terminal.start_user_pager(job, this.host.vfs)
     }
     if ended.is_none() && this.terminal.watchdog_expired() {
-        log("USER: chat watchdog forced exit\n")
+        log("USER: watchdog ended the session\n")
         if this.terminal.close_session() {
             ended = .Some(os.terminal.session.SessionEnd.Exit(0))
         }

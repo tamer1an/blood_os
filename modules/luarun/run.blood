@@ -1,0 +1,251 @@
+// Lua programs. The interpreter is Blood's own `lua` package. The way a program's functions reach the system follows
+// `script/script.blood` of github.com/rezk2ll/blood-os, Copyright (c) 2026 Khaled Ferjani, MIT (see NOTICE).
+namespace luarun
+
+/// Esc is looked at when a program prints or calls one of the functions. One that does neither ends after this many
+/// steps, ten seconds to about a minute on a desktop PC of 2017, or when Esc is pressed twice: then the system stops it.
+/// Memory is counted over the whole run, as the package does not collect garbage meanwhile.
+pub const LIMITS: lua.Limits = lua.Limits { max_steps: 2_000_000_000, max_mem_bytes: 64 * 1024 * 1024 }
+
+priv const FILE_MAX: u64 = 8 * 1024 * 1024
+priv const LINE_MAX: u64 = 1024
+// A longer question of `input` is printed above the line.
+priv const PROMPT_MAX: u64 = 60
+pub const FUNCTIONS: [str; 6] = ["read", "write", "files", "remove", "input", "clock"]
+
+pub struct Broken {
+    pub why: str
+}
+
+pub fn text_at(args: [lua.Value], at: u64, name: str) -> str fails { lua.Error } {
+    if at < args.len() {
+        if args[at] is .Str(bytes) {
+            if rs.from_utf8(bytes) is .Ok(text) {
+                return text
+            }
+            fail lua.Error.host("${name}: argument ${at + 1} is not UTF-8 text")
+        }
+        if args[at] is .Num(n) {
+            return number_text(n)
+        }
+    }
+    fail lua.Error.host("${name} needs text as argument ${at + 1}")
+}
+
+pub fn number_text(n: f64) -> str {
+    if n == std.f64.trunc(n) && n.abs() < 1000000000000000.0 { "${n.to_i64()}" } else { "${n}" }
+}
+
+/// What follows the command: the file, in quotes when its name has spaces, and the words for the program.
+pub fn split(line: str) -> (str, Vec<str>) {
+    let (name, rest) = common.command.split_quoted(line.trim())
+    let words: Vec<str> = Vec.new()
+    for word in std.text.split(rest, " ") {
+        if !word.trim().is_empty() {
+            words.push(word.trim().clone())
+        }
+    }
+    (user.paths.unquote(name), words)
+}
+
+pub fn list(words: [str]) -> lua.Value {
+    .Table([lua.Entry { key: lua.Value.from_i64(i.to_i64() + 1), value: lua.Value.from_str(words[i]) } for i in 0..words.len()])
+}
+
+/// An interpreter that knows the functions and the words of the command line, as `arg`.
+pub fn machine(words: [str], seed: u64) -> lua.Vm fails { lua.Error } {
+    let vm = lua.Vm.with_limits(LIMITS)?
+    vm.set_seed(seed)
+    for name in FUNCTIONS {
+        vm.register_fn(name)?
+    }
+    vm.set_global("arg", list(words))?
+    vm
+}
+
+priv fn refused(name: str, path: str, code: i64) -> lua.Error {
+    lua.Error.host("${name} ${path}: ${common.errno.text_for(code, common.i18n.Lang.En)}")
+}
+
+priv fn read_file(path: str) -> Result<Vec<u8>, i64> needs { user.sys.Sys } {
+    let file = user.files.open(path)?
+    if file.len > FILE_MAX {
+        let _ = user.sys.close(file.fd)
+        return .Err(-(common.errno.EFBIG.to_i64()))
+    }
+    let bytes: Vec<u8> = Vec.filled(file.len, 0u8)
+    let done = user.files.read_at(file, 0, mut bytes)
+    let _ = user.sys.close(file.fd)
+    match done {
+        .Ok(_) => .Ok(bytes)
+        .Err(_) => .Err(-(common.errno.EIO.to_i64()))
+    }
+}
+
+priv fn write_file(path: str, bytes: [u8]) -> i64 needs { user.sys.Sys } {
+    // As a stream, which has no limit of 1 MiB.
+    let fd = user.sys.open(path, user.sys.O_WRONLY | user.sys.O_CREAT | user.sys.O_TRUNC | user.sys.O_STREAM)
+    if fd < 0 {
+        return fd
+    }
+    let done: u64 = 0
+    let code: i64 = 0
+    while done < bytes.len() && code >= 0 {
+        code = user.sys.write(fd.to_u64(), bytes[done..])
+        if code == 0 {
+            code = -(common.errno.EIO.to_i64())
+        }
+        if code > 0 {
+            done += code.to_u64()
+        }
+    }
+    let closed = user.sys.close(fd.to_u64())
+    if code >= 0 {
+        code = std.num.min(closed, 0)
+    }
+    if code < 0 {
+        // Half a file is worse than none.
+        let _ = user.sys.unlink(path)
+    }
+    code
+}
+
+priv fn names(path: str) -> Result<Vec<str>, i64> needs { user.sys.Sys } {
+    let fd = user.sys.open(path, user.sys.O_RDONLY)
+    if fd < 0 {
+        return .Err(fd)
+    }
+    let found = user.shell.listing.collect(fd.to_u64())
+    let _ = user.sys.close(fd.to_u64())
+    let items = found?
+    .Ok([if item.is_dir { "${item.name}/" } else { item.name.clone() } for item in items])
+}
+
+/// Ends the program itself and not with an error, which a Lua program could catch.
+priv fn stop() needs { user.sys.Sys } {
+    user.output.line(common.style.Style.Hint, "lua: stopped with Esc")
+    user.sys.set_busy(false)
+    user.sys.exit(1)
+}
+
+priv fn show(text: str) needs { user.sys.Sys } {
+    if !user.output.whole(user.output.plain(text)) {
+        stop()
+    }
+}
+
+/// A line from the keyboard, which is open only while a program waits for it.
+priv fn ask(question: str) -> lua.Value needs { user.sys.Sys } {
+    let buffer: Vec<u8> = Vec.filled(LINE_MAX, 0u8)
+    let long = question.len() > PROMPT_MAX || question.contains("\n")
+    if long {
+        show("${question}\n")
+    }
+    user.sys.set_prompt(if long || question.trim().is_empty() { "? " } else { question }, "")
+    user.sys.set_busy(false)
+    defer user.sys.set_busy(true)
+    defer user.sys.set_prompt("", "")
+    loop {
+        let count = user.sys.read(0, mut buffer)
+        if count > 0 {
+            return lua.Value.from_str(user.sys.trim_line(user.sys.text_in(buffer, count) ?? ""))
+        }
+        if count < 0 {
+            return .Nil
+        }
+        if user.sys.cancel() != 0 {
+            stop()
+        }
+        user.sys.yield_now()
+    }
+}
+
+priv layer System: lua.Host needs { user.sys.Sys } {
+    fn call(name: str, args: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
+        if user.sys.cancel() != 0 {
+            stop()
+        }
+        match name {
+            "read" => {
+                let path = text_at(args, 0, name)?
+                match read_file(path) {
+                    .Ok(bytes) => [.Str(bytes)]
+                    .Err(code) => if code == -(common.errno.ENOENT.to_i64()) { [.Nil] } else { fail refused(name, path, code) }
+                }
+            }
+            "write" => {
+                let path = text_at(args, 0, name)?
+                let code = if args.len() > 1 && args[1] is .Str(bytes) { write_file(path, bytes) } else { write_file(path, rs.bytes_of(text_at(args, 1, name)?)) }
+                if code < 0 {
+                    fail refused(name, path, code)
+                }
+                []
+            }
+            "files" => {
+                let path = if args.len() == 0 { "." } else { text_at(args, 0, name)? }
+                match names(path) {
+                    .Ok(all) => [list(all)]
+                    .Err(code) => fail refused(name, path, code)
+                }
+            }
+            "remove" => {
+                let path = text_at(args, 0, name)?
+                let code = user.sys.unlink(path)
+                if code < 0 {
+                    fail refused(name, path, code)
+                }
+                []
+            }
+            "input" => {
+                let question = if args.len() > 0 { user.output.plain(text_at(args, 0, name)?) } else { "" }
+                [ask(question)]
+            }
+            "clock" => [.Num(user.sys.uptime_ms().to_f64() / 1000.0)]
+            _ => fail lua.Error.host("${name} does nothing")
+        }
+    }
+
+    fn print(line: str) {
+        show("${line}\n")
+    }
+}
+
+priv fn run(path: str, words: [str]) needs { user.sys.Sys } fails { Broken } {
+    let source = match read_file(path) {
+        .Ok(bytes) => bytes
+        .Err(code) => fail Broken { why: "${path}: ${common.errno.text_for(code, user.sys.lang())}" }
+    }
+    try {
+        let vm = machine(words, user.sys.uptime_ms())?
+        provide { System } {
+            let _ = vm.eval_with_host(source)?
+        }
+    } catch {
+        lua.Error { message, .. } => fail Broken { why: message }
+    }
+}
+
+@export("luarun_main")
+pub fn luarun_main() -> u64 {
+    provide { user.sys.Sys } {
+        let buffer: Vec<u8> = Vec.filled(LINE_MAX, 0u8)
+        let count = user.sys.args(mut buffer)
+        let (path, words) = split(user.sys.text_in(buffer, count) ?? "")
+        if path.is_empty() {
+            user.output.line(common.style.Style.Hint, "lua FILE [WORDS]")
+            return 0
+        }
+        user.sys.set_busy(true)
+        let code: u64 = try {
+            run(path, words)?
+            0
+        } catch {
+            Broken { why } => {
+                user.output.line(common.style.Style.Error, "lua: ${user.output.plain(why)}")
+                1
+            }
+        }
+        user.sys.set_busy(false)
+        code
+    }
+}

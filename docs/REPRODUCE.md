@@ -45,8 +45,16 @@ They were taken once, on one computer (a processor with AVX2, under WSL2), and o
 Speed on real hardware, or inside the system with hardware virtualisation, has not been measured. The original's
 numbers from four real machines are in [upstream/MEASUREMENTS.md](upstream/MEASUREMENTS.md).
 
+## An image in a window, without a stick
+
+`blood/tools/try full` starts `dist/bloodos_usb_full.img` in a QEMU window, connected as a USB stick; `mini`, `core` or the
+path of an image work too. It needs Docker and a Linux desktop, or WSL on Windows 11. It works on a copy, `target/try.img`.
+Starting is much faster when your user may use `/dev/kvm`. A window cannot show faults of real USB hardware.
+
 ## A stick for a real computer
 
 `python run.py --dist` writes `dist/bloodos_usb.img` and `dist/bloodos_usb.zip` with a list of checksums. Secure Boot
-has to be off. The port has started on one real computer so far, briefly: use one without data you need, run `hwtest`, and please
+has to be off. `--image mini`, `--image full`, `--with lua,view`, `--without demos` and `--add-file PATH` change what is on
+it; the files then have the name of the image, as in `bloodos_usb_full.img`. The modules `lua` and `view` are downloaded
+in part, once, with pinned hashes. The port has started on one real computer so far, briefly: use one without data you need, run `hwtest`, and please
 report what happened.

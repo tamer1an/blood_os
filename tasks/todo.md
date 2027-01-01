@@ -25,6 +25,15 @@
 - [x] 19 cutover: build, CI, docs, remove Rust
 - [x] 20 final review and security audit
 
+## Images made of modules (0.3.0)
+
+- [x] `mini`, `core` and `full`, single modules, files of the user's own, an image that grows
+- [x] `lua` and `view`, with pinned packages and their licences on the image
+- [x] Two reviews by fresh readers, one of them Gemini, then all scenarios in QEMU
+- [ ] Test the tools on Windows in CI
+- [ ] Try `core` and `full` on the real PC
+- [ ] Tab key: also complete the names of programs in `APPS`
+
 ## After the first start on a real PC (1 January 2027, 0.2.0)
 
 - [x] Silent hub holds up the keyboard: reproduced in QEMU, fixed, `silent_hub`

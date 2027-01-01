@@ -20,3 +20,46 @@ pub fn error(context: str, code: i64, lang: common.i18n.Lang) needs { user.sys.S
 pub fn status(prefix: common.i18n.Msg, code: i64, lang: common.i18n.Lang) needs { user.sys.Sys } {
     line(common.style.Style.Muted, "${common.i18n.text(prefix, lang)} 0x${rs.hex(code.to_u64(), 0)}")
 }
+
+/// Text from a file or a foreign program, without control characters. Line ends stay.
+pub fn plain(text: str) -> str {
+    let out: Vec<u8> = Vec.new()
+    let bytes = rs.bytes_of(text)
+    let at: u64 = 0
+    while at < bytes.len() {
+        let byte = bytes[at]
+        if byte == 0xc2 && at + 1 < bytes.len() && bytes[at + 1] < 0xa0 {
+            // U+0080 to U+009F, which are control characters too.
+            at += 2
+            continue
+        }
+        if byte == '\t' {
+            out.push(' ')
+            out.push(' ')
+        } else if byte == '\n' || (byte >= 32 && byte != 127) {
+            out.push(byte)
+        }
+        at += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Writes all of a text, and waits while the terminal has no room. False when Esc was pressed meanwhile.
+pub fn whole(text: str) -> bool needs { user.sys.Sys } {
+    let bytes = rs.bytes_of(text)
+    let done: u64 = 0
+    while done < bytes.len() {
+        if user.sys.cancel() != 0 {
+            return false
+        }
+        let count = user.sys.write(1, bytes[done..])
+        if count < 0 {
+            return true
+        }
+        done += count.to_u64()
+        if done < bytes.len() {
+            user.sys.yield_now()
+        }
+    }
+    true
+}

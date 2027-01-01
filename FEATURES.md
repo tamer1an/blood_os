@@ -119,6 +119,13 @@ small programs. It is not a replacement for Windows, macOS or Linux yet.
 - `hwtest` lists the processor, screen, drives, controllers and network cards, and which keyboards and pointers have
   answered. The same report is saved to the stick as `HWTEST.TXT`, without serial numbers or network addresses.
 
+## Choose what is on the stick
+
+- Three images: `mini` is the system alone, `core` adds the AI chat, test programs and samples, `full` adds the rest.
+- Single modules can be added or left out, and files of your own, such as a model, can go on the image.
+- `lua FILE` runs a Lua program that can read and write files and ask for input. `view FILE` shows a Markdown text with
+  its headings, lists and tables.
+
 ## Install (optional)
 
 - The running system can be copied to a FAT32 EFI partition on an internal disk and added to the

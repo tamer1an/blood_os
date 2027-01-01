@@ -4,7 +4,7 @@ namespace user.shell.listing
 priv const ENTRY_LIMIT: u64 = 1024
 
 /// All entries of an open directory, up to a limit.
-priv fn collect(fd: u64) -> Result<Vec<common.listing.Item>, i64> needs { user.sys.Sys } {
+pub fn collect(fd: u64) -> Result<Vec<common.listing.Item>, i64> needs { user.sys.Sys } {
     let record: Vec<u8> = Vec.filled(1024, 0u8)
     let items: Vec<common.listing.Item> = Vec.new()
     while items.len() < ENTRY_LIMIT {

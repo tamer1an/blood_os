@@ -73,13 +73,11 @@ class ProjectConfig:
     def dist_dir(self) -> Path:
         return self.root_dir / "dist"
 
-    @property
-    def usb_tree_dir(self) -> Path:
-        return self.dist_dir / "USB_drive"
+    def usb_tree_dir(self, suffix: str = "") -> Path:
+        return self.dist_dir / f"USB_drive{suffix}"
 
-    @property
-    def usb_disk_image(self) -> Path:
-        return self.dist_dir / "bloodos_usb.img"
+    def usb_disk_image(self, suffix: str = "") -> Path:
+        return self.dist_dir / f"bloodos_usb{suffix}.img"
 
     @property
     def boot_dir(self) -> Path:

@@ -24,11 +24,11 @@ def ensure_toolchain(config: ProjectConfig) -> bool:
     return built.returncode == 0
 
 
-def container_command(config: ProjectConfig, *target: str) -> list[str]:
-    """`make <target>` in the container, on this working copy."""
+def container_command(config: ProjectConfig, *target: str, network: bool = False) -> list[str]:
+    """`make <target>` in the container, on this working copy. Without a network unless a step is there to download."""
     home = config.root_dir / "target" / "blood-home"
     home.mkdir(parents=True, exist_ok=True)
-    command = [str(config.find_docker()), "run", "--rm", "--network", "none", "-v", f"{config.root_dir}:{SOURCE}", "-w", SOURCE]
+    command = [str(config.find_docker()), "run", "--rm", *([] if network else ["--network", "none"]), "-v", f"{config.root_dir}:{SOURCE}", "-w", SOURCE]
     if hasattr(os, "getuid"):
         command += ["-u", f"{os.getuid()}:{os.getgid()}"]
     # Git refuses a working copy of another user, which is what a mounted folder can look like.
@@ -38,10 +38,10 @@ def container_command(config: ProjectConfig, *target: str) -> list[str]:
     return [*command, IMAGE, "make", "-C", "blood", *target]
 
 
-def _make(config: ProjectConfig, *target: str) -> bool:
+def _make(config: ProjectConfig, *target: str, network: bool = False) -> bool:
     if not ensure_toolchain(config):
         return False
-    code = subprocess.run(container_command(config, *target), check=False).returncode
+    code = subprocess.run(container_command(config, *target, network=network), check=False).returncode
     if code != 0:
         log_error(f"make {' '.join(target)} failed with exit code {code}.")
     return code == 0
@@ -57,6 +57,22 @@ def build_project(config: ProjectConfig) -> bool:
         return False
     log_success(f"Build succeeded: {binary} ({binary.stat().st_size} bytes)")
     return True
+
+
+def build_modules(config: ProjectConfig) -> bool:
+    """The optional programs of modules/. Their packages are downloaded once for each package.lock."""
+    lock = (config.root_dir / "modules" / "package.lock").read_bytes()
+    fetched = config.root_dir / "target" / "blood-home" / "modules.lock"
+    if fetched.is_file() and fetched.read_bytes() == lock:
+        log_step("Building the modules")
+        if _make(config, "modules"):
+            return True
+        # Perhaps the packages have been deleted from the cache since.
+    log_step("Downloading the packages of the modules (needs the network)")
+    if not _make(config, "modules-fetch", network=True):
+        return False
+    log_step("Building the modules")
+    return _make(config, "modules")
 
 
 def check_project(config: ProjectConfig) -> bool:

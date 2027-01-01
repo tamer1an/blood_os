@@ -1,0 +1,7 @@
+namespace user.output
+
+test "control characters do not reach the terminal" {
+    assert plain("a\u{1b}[2J\u{0}\u{7}\u{7f}b\tc\r\nd") == "a[2Jb  c\nd"
+    assert plain("Крапля \u{a0}é") == "Крапля \u{a0}é"
+    assert plain("a\u{85}b\u{9b}2Jc\u{80}") == "ab2Jc"
+}

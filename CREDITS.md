@@ -6,6 +6,9 @@
 - **Andrii Trybynenko** — port from Rust to Blood, with its runtime layer, security changes, tests and look:
   [ORCID](https://orcid.org/0009-0008-6762-3671).
 
+The optional `lua` program uses a design by **Khaled Ferjani** from
+[rezk2ll/blood-os](https://github.com/rezk2ll/blood-os) (MIT). See [NOTICE](NOTICE).
+
 The port, its tests and its documents were written with Claude Code, an AI programming assistant, on behalf of
 Andrii Trybynenko.
 

@@ -15,7 +15,7 @@
 - [Internals](https://github.com/tamer1an/blood_os/blob/main/docs/INTERNALS.md) and [decisions](https://github.com/tamer1an/blood_os/tree/main/docs/adr): how the code is built.
 - [Reproducing](https://github.com/tamer1an/blood_os/blob/main/docs/REPRODUCE.md): build, tests and the port's own numbers.
 - [Citation](https://github.com/tamer1an/blood_os/blob/main/CITATION.cff), [licences](https://github.com/tamer1an/blood_os/blob/main/LICENSES.md), [brand](https://github.com/tamer1an/blood_os/blob/main/docs/BRAND.md).
-- DOI of the port: [10.5281/zenodo.25840300](https://doi.org/10.5281/zenodo.25840300) (software 0.1.0), [10.5281/zenodo.25840302](https://doi.org/10.5281/zenodo.25840302) (report).
+- DOI of the port: [10.5281/zenodo.25876508](https://doi.org/10.5281/zenodo.25876508) (software 0.2.1), [10.5281/zenodo.25876509](https://doi.org/10.5281/zenodo.25876509) (report).
 
 ## The original (upstream)
 

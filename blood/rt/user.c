@@ -313,6 +313,10 @@ double floor(double x) {
     double t = trunc(x);
     return t > x ? t - 1.0 : t;
 }
+double ceil(double x) {
+    double t = trunc(x);
+    return t < x ? t + 1.0 : t;
+}
 
 /* ---- 16-bit floats, for a CPU that cannot convert them ------------------------------------------ */
 

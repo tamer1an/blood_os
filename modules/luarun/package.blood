@@ -1,0 +1,7 @@
+/// `lua FILE`: runs a program in Lua 5.1, which may read and write files and ask for a line.
+Package {
+    name: "luarun"
+    version: "0.3.0"
+    deps: [Dep { name: "lua", source: .Blood }, Dep { name: "user", allow_ffi: true }, Dep { name: "common" }, Dep { name: "rs" }]
+    ffi: Ffi { symbols: ["luarun_main"] }
+}

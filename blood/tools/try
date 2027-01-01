@@ -1,0 +1,31 @@
+#!/bin/sh
+# Start an image from dist/ in a window, as if it were a USB stick: blood/tools/try [mini|core|full|PATH.img]
+# For Linux with a desktop and for WSL on Windows 11. Works on a copy, target/try.img, so dist/ stays as it is.
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+case ${1:-full} in
+  core) image=$root/dist/bloodos_usb.img ;;
+  mini|full) image=$root/dist/bloodos_usb_${1:-full}.img ;;
+  *) image=$1 ;;
+esac
+[ -f "$image" ] || { echo "No such image: $image. Make it with: python run.py --dist --image NAME" >&2; exit 1; }
+docker image inspect blood-os-window >/dev/null 2>&1 || docker build -t blood-os-window - <<'D'
+FROM blood-os-dev
+RUN apt-get update && apt-get install -y --no-install-recommends qemu-system-gui && rm -rf /var/lib/apt/lists/*
+D
+mkdir -p "$root/target/blood-home"
+cp "$image" "$root/target/try.img"
+# With access to /dev/kvm it runs at nearly full speed, otherwise every instruction is emulated.
+kvm="-cpu max"
+device=
+if [ -w /dev/kvm ]; then
+  kvm="-enable-kvm -cpu host"
+  device="--device /dev/kvm --group-add $(stat -c %g /dev/kvm)"
+fi
+# shellcheck disable=SC2086
+exec docker run --rm $device -u "$(id -u):$(id -g)" -v "$root/target:/target" -v /tmp/.X11-unix:/tmp/.X11-unix \
+  -e DISPLAY="${DISPLAY:-:0}" -e GDK_BACKEND=x11 -e HOME=/target/blood-home --network none --name "blood-os-try-$$" blood-os-window \
+  qemu-system-x86_64 $kvm -smp 4 -m 2G -vga std -net none -name "Blood OS" -display gtk,zoom-to-fit=off \
+  -bios /usr/share/ovmf/OVMF.fd -serial file:/target/try-serial.log \
+  -device qemu-xhci -drive if=none,id=stick,format=raw,file=/target/try.img \
+  -device usb-storage,drive=stick,bootindex=0

@@ -26,6 +26,7 @@ logs. The user-facing overview is in [README](../README.md).
 - [Terminal, logs and diagnostics](#terminal-logs-and-diagnostics)
 - [MindLM inference engine](#mindlm-inference-engine)
 - [Installing to an internal ESP](#installing-to-an-internal-esp)
+- [Images and modules](#images-and-modules)
 - [QEMU stand and tests](#qemu-stand-and-tests)
 
 ## Repository layout
@@ -52,6 +53,7 @@ blood_os/
 │   ├── rs/                # Helpers for text, numbers and lists
 │   ├── assets/fonts/      # Bitmap fonts from u8g2
 │   └── tools/             # Toolchain container, build helpers, boot and VM tests
+├── modules/               # Optional programs for the image, a workspace of its own
 ├── scripts/               # Build console, QEMU stand, image and release tooling
 ├── tests/                 # Python tests of the tooling, images and source rules
 ├── docs/                  # This document, decisions (adr/), security audit, report, brand, upstream/ (the original's texts)
@@ -338,6 +340,19 @@ reported to the user.
 
 To test NVRAM updates in QEMU use a writable pflash image or run `install` twice and `uninstall`
 in one session; firmware NVRAM is not persistent with the default `-bios OVMF.fd`.
+
+## Images and modules
+
+`scripts/modules.py` lists the modules and the images made of them; `python run.py --modules` prints both. A module is
+programs in `APPS` and the files that go with them, and the kernel knows nothing about modules
+([ADR 0006](adr/0006-modules-are-programs.md)). To add one:
+
+1. Write a package in `modules/NAME` with `@export("NAME_main")`, following `modules/view`. Files in `modules/NAME/files`
+   go to the root of the image, with the licences of its packages in `LICENSES/`.
+2. Add `NAME` to `modules/workspace.blood`, to `MODULES` in `blood/Makefile` and to `scripts/modules.py`.
+3. For a package from outside, run `blood pkg lock` in `target/blood/modules-src` after `make modules-source` and copy
+   `package.lock` back to `modules/`.
+4. Run `make -C blood modules-fetch modules-test modules`.
 
 ## QEMU stand and tests
 

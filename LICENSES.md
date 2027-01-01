@@ -5,14 +5,14 @@ and everything taken from it, Andrii Trybynenko in what the port added or change
 
 | Material | Author | Licence | File |
 |---|---|---|---|
-| Source code (`blood/`, `scripts/`, `tests/`, `run.py`) | Andrii Diakun; port by Andrii Trybynenko | GNU GPL v3.0 only | [LICENSE](LICENSE) |
+| Source code (`blood/`, `modules/`, `scripts/`, `tests/`, `run.py`) | Andrii Diakun; port by Andrii Trybynenko | GNU GPL v3.0 only | [LICENSE](LICENSE) |
 | Documents of the port (`README*.md`, `FEATURES.md`, `docs/INTERNALS.md`, `docs/REPRODUCE.md`: changed upstream texts; `CHANGELOG.md`, `docs/SECURITY-AUDIT.md`, `docs/BRAND.md`, `docs/adr/`, `spec/`, `tasks/`: new) | as named | GNU GPL v3.0 only | [LICENSE](LICENSE) |
 | Report on the port (`docs/REPORT.md`, `docs/report/`) | Andrii Trybynenko | CC BY 4.0 | this file |
 | Logo, mascot, screenshots and brand pictures (`docs/brand/`, `docs/screenshots/`) | Andrii Trybynenko | CC BY 4.0 | this file |
 | Rules for forks (`FORKING.md`, `FORKING.uk.md`) | Andrii Diakun, unchanged | GNU GPL v3.0 only | [LICENSE](LICENSE) |
 | Texts about the original (`docs/upstream/`) | Andrii Diakun, unchanged | GNU GPL v3.0 only; `PAPER.md` CC BY 4.0 | [docs/upstream](docs/upstream/README.md) |
 | Images of the original (`docs/upstream/concepts/`, `docs/upstream/screenshots/`, `social-preview.png`) | Andrii Diakun, unchanged | CC BY 4.0 | [docs/upstream](docs/upstream/README.md) |
-| Blood runtime, bitmap fonts | see NOTICE | MIT; public domain and SIL OFL 1.1 | [NOTICE](NOTICE) |
+| Blood runtime, packages of the modules, parts of `modules/luarun`, bitmap fonts | see NOTICE | MIT; public domain and SIL OFL 1.1 | [NOTICE](NOTICE) |
 
 ## Code — GPL-3.0-only
 

@@ -27,9 +27,12 @@ priv fn print_help(lang: common.i18n.Lang) needs { user.sys.Sys } {
 priv fn execute(line: str, mut lang: common.i18n.Lang, app: str, version: str) -> bool needs { user.sys.Sys } {
     let (name, rest) = common.command.split_command(line)
     let .Some(command) = common.command.Command.parse(name) else {
-        // Not a command: perhaps a program.
-        if user.shell.launch.launch(name, "") < 0 {
+        // Not a command: perhaps a program of the image, which then gets the rest of the line.
+        let code = user.shell.launch.launch(name, rest)
+        if user.shell.launch.not_there(code) {
             user.output.message(common.style.Style.Error, common.i18n.Msg.UnknownCommand, lang)
+        } else if code < 0 {
+            user.output.error(name, code, lang)
         }
         return true
     }
@@ -95,6 +98,8 @@ pub fn run(welcome: bool, app: str, version: str) needs { user.sys.Sys } {
         if line.is_empty() {
             continue
         }
+        // Esc pressed at the prompt is not meant for the command that follows.
+        let _ = user.sys.cancel()
         if !execute(line, mut lang, app, version) {
             break
         }

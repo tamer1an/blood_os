@@ -1,15 +1,18 @@
 import ctypes
 import hashlib
+import json
 import shutil
 import string
+import sys
 import zipfile
+from itertools import count
 from pathlib import Path
 
-from scripts.config import APPS_DIR, ProjectConfig, USER_PROGRAMS
+from scripts.config import APPS_DIR, ProjectConfig
 from scripts.logger import log_error, log_step, log_success, log_warning
-from scripts.mkfat_image import build_disk_image, demo_files
+from scripts.mkfat_image import build_disk_image, release_files, room_for
+from scripts.modules import Selection
 
-BOOT_EFI_REL = "EFI/BOOT/BOOTX64.EFI"
 DRIVE_REMOVABLE = 2
 
 DIST_README = """Blood OS USB distribution
@@ -29,12 +32,12 @@ path is what UEFI firmware looks up automatically.
 Requirements
 ------------
 - A 64-bit x86 PC or Intel Mac with UEFI (CSM/Legacy off, Secure Boot off).
-- Any FAT32 USB stick. The OS itself is one file of about a megabyte.
+- Any FAT32 USB stick. The OS itself is one file of about 4 MB.
 - A PS/2 or USB keyboard; a mouse is optional.
 - No internal disk is required: the system runs from the stick.
 
-Files
------
+Files of the core image
+-----------------------
 EFI/BOOT/BOOTX64.EFI      The OS itself (UEFI fallback boot path).
 README.TXT                Short greeting, try: cat README.TXT
 SYSTEM.CFG                Sample config readable from the OS shell.
@@ -77,12 +80,12 @@ Notes
 Вимоги
 ------
 - 64-бітний x86 ПК або Intel Mac з UEFI (CSM/Legacy вимкнено, Secure Boot вимкнено).
-- Будь-яка FAT32-флешка. Сама ОС — один файл розміром близько мегабайта.
+- Будь-яка FAT32-флешка. Сама ОС — один файл розміром близько 4 МБ.
 - Клавіатура PS/2 або USB; мишка необов'язкова.
 - Внутрішній диск не потрібен: система працює з флешки.
 
-Файли
------
+Файли образу core
+-----------------
 EFI/BOOT/BOOTX64.EFI      Сама ОС (fallback-шлях завантаження UEFI).
 README.TXT                Коротке привітання, спробуйте: cat README.TXT
 SYSTEM.CFG                Приклад конфігураційного файла для шелла ОС.
@@ -113,76 +116,81 @@ APPS/CHAT.MXE             Локальний AI-чат на MindLM: chat qwen
 """
 
 
-def package_usb(config: ProjectConfig) -> bool:
+def _readme(selection: Selection) -> str:
+    """The sheet for the stick, which names what this image holds."""
+    lines = [f"{module.name:<26}{module.about}" for module in selection.modules]
+    listed = "\n".join(["Modules of this image / Модулі цього образу", "-" * 43, *(lines or ["none / немає"])])
+    return f"{DIST_README}\n{listed}\n"
+
+
+def _write_tree(config: ProjectConfig, selection: Selection, files: list[tuple[str, bytes]]) -> None:
+    """The folder with the files of the image. What an earlier run put there and nobody changed goes; the rest stays."""
+    tree = config.usb_tree_dir(selection.suffix)
+    record = config.dist_dir / f".files{selection.suffix}.json"
+    try:
+        before = json.loads(record.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        before = {}
+    now = {name: hashlib.sha256(data).hexdigest().upper() for name, data in files}
+    current = {name.upper() for name in now}
+    for name, digest in before.items():
+        old = tree.joinpath(*name.split("/"))
+        if name.upper() not in current and old.is_file():
+            if _sha256(old) == digest:
+                old.unlink()
+            else:
+                log_warning(f"{old} was changed since it was made; it stays in the folder but is not in the image.")
+    made = {name.upper(): digest for name, digest in before.items()}
+    for name, data in files:
+        target = tree.joinpath(*name.split("/"))
+        target.parent.mkdir(parents=True, exist_ok=True)
+        # A folder from before there was a record holds only files of earlier builds.
+        if made and target.is_file() and _sha256(target) not in (now[name], made.get(name.upper())):
+            kept = next(path for n in count(1) if not (path := target.with_name(f"{target.name}.yours{n}")).exists())
+            target.rename(kept)
+            log_warning(f"{target} was yours or changed by you; it is now {kept.name}.")
+        target.write_bytes(data)
+    record.write_text(json.dumps(now, indent=1, ensure_ascii=False), encoding="utf-8")
+
+
+def _write_zip(path: Path, files: list[tuple[str, bytes]]) -> None:
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
+        for name, data in sorted(files):
+            archive.writestr(f"bloodos_usb/{name}", data)
+
+
+def package_all(config: ProjectConfig, selection: Selection = Selection()) -> bool:
+    """The folder, the disk image, the archive and their checksums, for one selection of modules."""
     src_efi = config.efi_binary()
     if not src_efi.is_file():
         log_error(f"File {src_efi} was not found. Build the project first.")
         return False
-    log_step("Creating USB distribution (dist/USB_drive)")
+    log_step(f"Packaging the {selection.label} image: {' '.join(selection.names) or 'no modules'}")
     try:
-        tree = config.usb_tree_dir
-        for rel, data in demo_files(config, test_files=False):
-            dest = tree.joinpath(*rel.split("/"))
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_bytes(data)
-        (tree / "README_DIST.txt").write_text(DIST_README, encoding="utf-8")
-        log_success(f"USB folder created: {tree}")
-        return True
-    except Exception as exc:
-        log_error(f"Failed to create USB folder: {exc}")
-        return False
-
-
-def package_usb_image(config: ProjectConfig) -> bool:
-    src_efi = config.efi_binary()
-    if not src_efi.is_file():
-        log_error(f"File {src_efi} was not found. Build the project first.")
-        return False
-    log_step("Creating USB disk image for Rufus/Etcher (dist/bloodos_usb.img)")
-    try:
-        build_disk_image(config.usb_disk_image, config, test_files=False)
-        log_success(f"USB disk image created: {config.usb_disk_image}")
-        return True
-    except Exception as exc:
-        log_error(f"Failed to create USB disk image: {exc}")
-        return False
-
-
-def package_assets(config: ProjectConfig) -> bool:
-    src_efi = config.efi_binary()
-    if not src_efi.is_file():
-        log_error(f"File {src_efi} was not found. Build the project first.")
-        return False
-    log_step("Packaging release assets: BOOTX64.EFI, bloodos_usb.zip, SHA256SUMS.txt")
-    try:
-        dist = config.dist_dir
+        dist, suffix = config.dist_dir, selection.suffix
         dist.mkdir(parents=True, exist_ok=True)
-        efi_out = dist / "BOOTX64.EFI"
-        shutil.copyfile(src_efi, efi_out)
-        zip_path = dist / "bloodos_usb.zip"
-        tree = config.usb_tree_dir
-        with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as archive:
-            for path in sorted(tree.rglob("*")):
-                if path.is_file():
-                    archive.write(path, Path("bloodos_usb") / path.relative_to(tree))
-        sums = "\n".join(
-            f"{_sha256(path)}  {path.name}"
-            for path in (config.usb_disk_image, zip_path, efi_out)
-        )
-        (dist / "SHA256SUMS.txt").write_text(sums + "\n", encoding="utf-8")
-        log_success(f"Release assets ready: {dist}")
+        files = release_files(config, selection)
+        shown = [*files, ("README_DIST.txt", _readme(selection).encode("utf-8"))]
+        image = config.usb_disk_image(suffix)
+        with room_for([len(data) for _, data in files]):
+            build_disk_image(image, config, base=files)
+        _write_tree(config, selection, shown)
+        archive = dist / f"bloodos_usb{suffix}.zip"
+        _write_zip(archive, shown)
+        made = [image, archive]
+        if not suffix:
+            made.append(dist / "BOOTX64.EFI")
+            shutil.copyfile(src_efi, made[-1])
+            for name in ("LICENSE", "NOTICE"):
+                shutil.copyfile(config.root_dir / name, dist / f"{name}.txt")
+        sums = "\n".join(f"{_sha256(path)}  {path.name}" for path in made)
+        (dist / f"SHA256SUMS{suffix}.txt").write_text(sums + "\n", encoding="utf-8")
+        content = sum(len(data) for _, data in files)
+        log_success(f"{image.name}: {content / 1e6:.1f} MB of files in an image of {image.stat().st_size / 1e6:.1f} MB")
         return True
-    except Exception as exc:
-        log_error(f"Failed to build release assets: {exc}")
+    except (OSError, RuntimeError, MemoryError) as exc:
+        log_error(f"Failed to package the image: {exc or 'not enough memory'}")
         return False
-
-
-def package_all(config: ProjectConfig) -> bool:
-    return (
-        package_usb(config)
-        and package_usb_image(config)
-        and package_assets(config)
-    )
 
 
 def _volume_info(letter: str) -> tuple[bool, str, str]:
@@ -211,35 +219,46 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest().upper()
 
 
-def _deploy_program(source: Path, destination: Path) -> bool:
-    if not source.is_file():
-        log_warning(f"File {source.name} was not found; skipping copy to USB stick.")
-        return True
-    digest = _sha256(source)
-    log_step(f"Copying {source.name} -> {destination}")
-    try:
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(source, destination)
-        if destination.stat().st_size != source.stat().st_size:
-            log_error(f"{destination.name}: copy size mismatch.")
+def _deploy_files(root: Path, files: list[tuple[str, bytes]], wanted: set[str]) -> bool:
+    """Copies files to a stick and reads them back. Files of the user's own that are in the way are not replaced."""
+    def differs(target: Path, data: bytes) -> bool:
+        return target.exists() and (not target.is_file() or target.stat().st_size != len(data) or target.read_bytes() != data)
+
+    places = [(name, root.joinpath(*name.split("/")), data) for name, data in files]
+    for name, target, data in places:
+        if name in wanted and differs(target, data):
+            log_error(f"{target} is already there and different. Rename or delete it first; nothing was copied.")
             return False
-        if _sha256(destination) != digest:
-            log_error(f"{destination.name}: copy sha256 mismatch.")
+        if target.is_dir() or any(parent.is_file() for parent in target.parents):
+            log_error(f"{target} cannot be written: a file and a folder have the same name. Nothing was copied.")
             return False
-        log_success(f"{destination.name} updated (sha256 {digest[:16]}).")
-        return True
-    except Exception as exc:
-        log_error(f"Failed to copy {source.name}: {exc}")
+    missing = sum(len(data) + 65536 for _, target, data in places if not target.exists())
+    if missing > shutil.disk_usage(root).free:
+        log_error(f"The stick has no room for {missing // 1000000 + 1} MB. Nothing was copied.")
         return False
+    for name, target, data in places:
+        ours = name.startswith(("EFI/BOOT/", f"{APPS_DIR}/", "LICENSES/"))
+        if not ours and differs(target, data):
+            log_warning(f"{target} is already there and different; it stays as it is.")
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+        if target.read_bytes() != data:
+            log_error(f"{target}: what was written cannot be read back.")
+            return False
+        log_success(f"{name} ({len(data)} bytes)")
+    return True
 
 
-def deploy_usb(config: ProjectConfig, letter: str | None = None) -> bool:
+def deploy_usb(config: ProjectConfig, letter: str | None = None, selection: Selection = Selection()) -> bool:
+    if sys.platform != "win32":
+        log_error("--usb finds sticks only on Windows. Here, use --dist and write the image to the stick.")
+        return False
     src_efi = config.efi_binary()
     if not src_efi.is_file():
         log_error(f"File {src_efi} was not found. Build the project first (--build).")
         return False
-    source_digest = _sha256(src_efi)
-    log_step(f"source {src_efi.name}: sha256 {source_digest}")
+    log_step(f"source {src_efi.name}: sha256 {_sha256(src_efi)}")
 
     if letter:
         target = letter.strip().rstrip(":\\/").upper()
@@ -266,25 +285,11 @@ def deploy_usb(config: ProjectConfig, letter: str | None = None) -> bool:
             log_error(f"Found multiple FAT32 sticks ({listing}) — specify a drive letter: run.py --usb <letter>")
             return False
 
-    root = f"{target}:\\"
-    dest = Path(root) / BOOT_EFI_REL.replace("/", "\\")
-    log_step(f"Copying {src_efi.name} -> {dest}")
     try:
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(src_efi, dest)
-        if dest.stat().st_size != src_efi.stat().st_size:
-            log_error("Copy size does not match the original — write not verified.")
-            return False
-        if _sha256(dest) != source_digest:
-            log_error("Copy sha256 does not match the original — write not verified.")
-            return False
+        files = release_files(config, selection)
         _, _, label = _volume_info(target)
-        size_kb = src_efi.stat().st_size / 1024
-        log_success(f"BOOTX64.EFI updated on {target}: ({label or 'no label'}, {size_kb:.0f} KB, sha256 {source_digest[:16]}). Updating APPS programs.")
-        for name, attribute in USER_PROGRAMS:
-            if not _deploy_program(getattr(config, attribute), Path(root) / APPS_DIR / name):
-                return False
-        return True
-    except Exception as exc:
-        log_error(f"Failed to copy EFI to {target}: {exc}")
+        log_step(f"Copying the {selection.label} image to {target}: ({label or 'no label'})")
+        return _deploy_files(Path(f"{target}:\\"), files, {path.name for path in selection.extra})
+    except (OSError, RuntimeError, MemoryError) as exc:
+        log_error(f"Failed to copy to {target}: {exc or 'not enough memory'}")
         return False

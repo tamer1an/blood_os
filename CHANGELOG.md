@@ -3,6 +3,14 @@
 The newest version is on top. The history of Mind OS, which Blood OS is a port of, is in
 [docs/upstream/CHANGELOG.md](docs/upstream/CHANGELOG.md).
 
+## 0.3.0
+
+- The image for a stick is made of modules: `--image mini` is the system alone, `core` what there was before, `full` everything, and `--with` and `--without` choose single ones.
+- `--add-file` puts files of your own on the image, such as a model; the image grows as needed, up to 4 GiB. Images pass `fsck.vfat`, and carry the licence and the notices.
+- New optional programs: `lua` runs Lua programs, and `view` shows Markdown. What follows the name of a program reaches the program, also when there is a folder of the same name.
+- The keyboard stays quick while a program writes a lot: 100,000 lines held it up for 13 seconds at a time in QEMU, now for less than one. Pressing Esc twice ends a busy program that does not react.
+- Esc at the question whether to replace a file leaves that file alone; before, it could stop the copy that followed and delete it.
+
 ## 0.2.1
 
 - The first start on a real computer, a desktop PC: screen, USB keyboard and mouse, `help` and `reboot` worked. Typing was slow there and the stick was not recognized as the boot drive; the next two points are about that. Tried there later the same day: typing is quick now, but the stick still got no `BOOT.LOG`.

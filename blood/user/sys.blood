@@ -27,6 +27,7 @@ priv const SYS_UPTIME: u64 = 4
 priv const SYS_OPEN: u64 = 5
 priv const SYS_CLOSE: u64 = 6
 priv const SYS_MMAP: u64 = 7
+priv const SYS_EXIT: u64 = 2
 priv const SYS_MUNMAP: u64 = 8
 priv const SYS_BRK: u64 = 9
 priv const SYS_GETCWD: u64 = 10
@@ -225,6 +226,11 @@ pub fn args(mut buffer: [u8]) -> i64 needs { Sys } {
 
 pub fn set_prompt(prompt: str, hint: str) needs { Sys } {
     let _ = Sys.pair(SYS_PROMPT, std.bytes.of_str(prompt), std.bytes.of_str(hint))
+}
+
+/// Ends the program at once, without anything that would run on the way out.
+pub fn exit(code: u64) needs { Sys } {
+    let _ = Sys.plain(SYS_EXIT, code, 0, 0, 0)
 }
 
 pub fn set_busy(busy: bool) needs { Sys } {

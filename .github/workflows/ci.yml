@@ -30,6 +30,9 @@ jobs:
       - name: Build the kernel and the programs
         run: blood/tools/dev make -C blood all
 
+      - name: Optional modules (their packages are pinned in modules/package.lock)
+        run: blood/tools/dev make -C blood modules-fetch modules-test modules
+
       - name: Tooling, image and source rule tests
         run: blood/tools/dev python3 -m pytest tests -q -p no:cacheprovider
 
@@ -50,6 +53,9 @@ jobs:
 
       - name: Toolchain container
         run: docker build -t blood-os-dev blood/tools
+
+      - name: Packages of the optional modules
+        run: blood/tools/dev make -C blood modules-fetch
 
       - name: Use the system in QEMU
         run: blood/tools/dev make -C blood vm-test

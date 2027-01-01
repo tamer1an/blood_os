@@ -1,14 +1,19 @@
 import struct
+from contextlib import contextmanager
 from datetime import datetime
+from pathlib import PurePosixPath
 
 from scripts.config import APPS_DIR, USER_PROGRAMS
+from scripts.modules import SAMPLES, Selection, module_files
 
 SECTOR = 512
 SECTORS_PER_CLUSTER = 1
 CLUSTER_BYTES = SECTOR * SECTORS_PER_CLUSTER
 RESERVED = 32
 NUM_FATS = 2
-TOTAL_SECTORS = 67584
+# The smallest size that is still FAT32, which needs 65525 clusters, with a little room.
+MIN_SECTORS = 67584
+TOTAL_SECTORS = MIN_SECTORS
 ROOT_CLUSTER = 2
 FSINFO_SECTOR = 1
 BACKUP_BOOT_SECTOR = 6
@@ -19,17 +24,53 @@ def set_geometry(sectors_per_cluster: int) -> None:
     SECTORS_PER_CLUSTER = sectors_per_cluster
     CLUSTER_BYTES = SECTOR * sectors_per_cluster
 
+
+# Room for logs and files of the user's own on an image that had to grow.
+SPARE_BYTES = 32 * 1024 * 1024
+# Above this, clusters of 4 KiB keep the file table short and there are still enough of them for FAT32.
+BIG_IMAGE = 512 * 1024 * 1024
+# A file on FAT32 is shorter than 4 GiB. The image is put together in memory, so it ends there too.
+MAX_IMAGE = 4 * 1024 * 1024 * 1024
+
+
+@contextmanager
+def room_for(sizes: list[int]):
+    """An image as small as the format allows, or larger when the files need it."""
+    global TOTAL_SECTORS
+    before = TOTAL_SECTORS, SECTORS_PER_CLUSTER
+    content = sum(size + 4096 + 768 for size in sizes)
+    # Two file tables take 8 bytes for a cluster, of 512 bytes or of 4 KiB.
+    needed = content + content // 64 + SPARE_BYTES
+    if needed >= BIG_IMAGE:
+        needed = max(content + content // 512 + SPARE_BYTES, BIG_IMAGE)
+    if content > (MIN_SECTORS * SECTOR) * 3 // 4:
+        if needed >= MAX_IMAGE:
+            raise RuntimeError(f"{needed // 1024 // 1024} MiB do not fit: an image ends at 4 GiB")
+        TOTAL_SECTORS = (needed + 1024 * 1024 - 1) // (1024 * 1024) * 2048
+        set_geometry(8 if needed >= BIG_IMAGE else 1)
+    try:
+        yield
+    finally:
+        TOTAL_SECTORS = before[0]
+        set_geometry(before[1])
+
+
 SHORT_OK = set("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!#$%&'()-_@^`{}~")
 
 FRAGMENTED_FILES = {"FRAGMENTED.BIN": 129}
 
 
 def fat_sectors_per_fat() -> int:
-    spf = 8
-    for _ in range(16):
-        data_clusters = TOTAL_SECTORS - RESERVED - NUM_FATS * spf
-        spf = (data_clusters * 4 + SECTOR - 1) // SECTOR
-    return spf
+    """The smallest table with an entry for every cluster. A larger table leaves fewer clusters, so one size fits."""
+    low, high = 1, TOTAL_SECTORS // 2
+    while low < high:
+        spf = (low + high) // 2
+        clusters = (TOTAL_SECTORS - RESERVED - NUM_FATS * spf) // SECTORS_PER_CLUSTER
+        if spf * (SECTOR // 4) >= clusters + 2:
+            high = spf
+        else:
+            low = spf + 1
+    return low
 
 
 def data_start() -> int:
@@ -37,7 +78,7 @@ def data_start() -> int:
 
 
 def total_clusters() -> int:
-    return TOTAL_SECTORS - data_start()
+    return (TOTAL_SECTORS - data_start()) // SECTORS_PER_CLUSTER
 
 
 def dos_datetime(dt: datetime) -> tuple[int, int, int]:
@@ -67,7 +108,8 @@ def make_short(long_name: str, used: set[str]) -> str:
     base = stem_u[:6] or "FILE"
     tail = 1
     while True:
-        candidate = f"{base}~{tail}.{ext_u}" if ext_u else f"{base}~{tail}"
+        stem_u = f"{base[:7 - len(str(tail))]}~{tail}"
+        candidate = f"{stem_u}.{ext_u}" if ext_u else stem_u
         if candidate not in used:
             used.add(candidate)
             return candidate
@@ -84,12 +126,37 @@ def short_name_bytes(short: str) -> bytes:
     return field
 
 
+def utf16_units(name: str) -> list[int]:
+    raw = name.encode("utf-16-le")
+    return list(struct.unpack(f"<{len(raw) // 2}H", raw))
+
+
+DEVICE_NAMES = {"CON", "PRN", "AUX", "NUL", *(f"{port}{n}" for port in ("COM", "LPT") for n in range(1, 10))}
+
+
+def check_name(name: str) -> None:
+    """Refuses what FAT or Windows cannot store as the name of a file."""
+    bad = sorted({c for c in name if c in '"*/:<>?\\|' or ord(c) < 32 or ord(c) == 127})
+    try:
+        length = len(utf16_units(name))
+    except UnicodeEncodeError:
+        raise RuntimeError(f"the name {name!r} is not valid text") from None
+    if bad:
+        raise RuntimeError(f"the name {name!r} has characters that FAT32 does not allow: {' '.join(map(repr, bad))}")
+    if name.split(".")[0].rstrip().upper() in DEVICE_NAMES:
+        raise RuntimeError(f"Windows does not allow a file with the name {name!r}")
+    if not name or name[-1] in ". " or length > 255:
+        raise RuntimeError(f"the name {name!r} is empty, too long, or ends with a dot or a space")
+
+
 def lfn_entry_count(long_name: str) -> int:
-    return (len(long_name) + 1 + 12) // 13
+    return (len(utf16_units(long_name)) + 12) // 13
 
 
 def lfn_entries(long_name: str, checksum: int) -> list[bytes]:
-    units = [ord(c) for c in long_name] + [0x0000]
+    units = utf16_units(long_name)
+    if len(units) % 13:
+        units.append(0x0000)
     slots = []
     for start in range(0, len(units), 13):
         chunk = units[start:start + 13]
@@ -110,6 +177,11 @@ def lfn_entries(long_name: str, checksum: int) -> list[bytes]:
     return entries
 
 
+def put_cluster(raw: bytearray, cluster: int) -> None:
+    struct.pack_into("<H", raw, 20, cluster >> 16)
+    struct.pack_into("<H", raw, 26, cluster & 0xFFFF)
+
+
 def short_entry(short11: bytes, attr: int, first_cluster: int, size: int, when: tuple[int, int, int]) -> bytes:
     date, time, _ = when
     raw = bytearray(32)
@@ -120,7 +192,7 @@ def short_entry(short11: bytes, attr: int, first_cluster: int, size: int, when: 
     struct.pack_into("<H", raw, 18, date)
     struct.pack_into("<H", raw, 22, time)
     struct.pack_into("<H", raw, 24, date)
-    struct.pack_into("<H", raw, 26, first_cluster)
+    put_cluster(raw, first_cluster)
     struct.pack_into("<I", raw, 28, size)
     return bytes(raw)
 
@@ -162,10 +234,12 @@ def cluster_layout(start: int, count: int, free_every: int) -> list[int]:
 
 
 def assign_clusters(node: Node, next_free: list[int]) -> None:
-    if node.is_dir:
-        size = entry_slots(node) * 32
-    else:
-        size = len(node.data)
+    if not node.is_dir and not node.data:
+        # An empty file has no clusters, and 0 as its first.
+        return
+    if node.is_dir and entry_slots(node) > 65536:
+        raise RuntimeError("too many files in one folder for FAT32")
+    size = entry_slots(node) * 32 if node.is_dir else len(node.data)
     count = max(1, (size + CLUSTER_BYTES - 1) // CLUSTER_BYTES)
     node.clusters = cluster_layout(next_free[0], count, node.free_every)
     node.first_cluster = node.clusters[0]
@@ -182,12 +256,12 @@ def dir_entries_for(node: Node, when: tuple[int, int, int]) -> bytes:
         dot = bytearray(32)
         dot[0:11] = b".          "
         dot[11] = 0x10
-        struct.pack_into("<H", dot, 26, node.first_cluster)
+        put_cluster(dot, node.first_cluster)
         dotdot = bytearray(32)
         dotdot[0:11] = b"..         "
         dotdot[11] = 0x10
-        parent_cluster = node.parent.first_cluster if node.parent.parent is not None else ROOT_CLUSTER
-        struct.pack_into("<H", dotdot, 26, parent_cluster)
+        parent_cluster = node.parent.first_cluster if node.parent.parent is not None else 0
+        put_cluster(dotdot, parent_cluster)
         entries.append(bytes(dot))
         entries.append(bytes(dotdot))
     used: set[str] = set()
@@ -231,7 +305,10 @@ def place_data(image: bytearray, node: Node) -> None:
         place_data(image, child)
 
 
-def demo_files(config, extra=(), test_files: bool = True) -> list[tuple[str, bytes]]:
+SAMPLE_FILES = ("BINARY.BIN", "Протокол запуску ядра.txt", "My Long File Name.txt")
+
+
+def demo_files(config, extra=(), test_files: bool = True, programs: bool = True) -> list[tuple[str, bytes]]:
     efi_path = config.efi_binary()
     efi_bytes = efi_path.read_bytes() if efi_path.is_file() else b""
     binary = bytes(range(256)) * 256
@@ -245,7 +322,7 @@ def demo_files(config, extra=(), test_files: bool = True) -> list[tuple[str, byt
         "This English line verifies Latin rendering inside an LFN file.\n"
     ).encode("utf-8-sig")
     readme = "Вітаємо у файловій системі Blood OS!\nПряме читання секторів ATA PIO та FAT працює успішно.\n".encode("utf-8")
-    cfg = "OS=blood_os\nVERSION=0.2.1\nARCH=x86_64\nMODE=Ring3\nVFS=FAT32\n".encode("ascii")
+    cfg = "OS=blood_os\nVERSION=0.3.0\nARCH=x86_64\nMODE=Ring3\nVFS=FAT32\n".encode("ascii")
     files = [
         ("EFI/BOOT/BOOTX64.EFI", efi_bytes),
         ("README.TXT", readme),
@@ -263,11 +340,50 @@ def demo_files(config, extra=(), test_files: bool = True) -> list[tuple[str, byt
         fragmented = fragmented_line * (4_000_000 // len(fragmented_line))
         files.append(("BIGLOG.TXT", biglog))
         files.append(("FRAGMENTED.BIN", fragmented))
-    for name, attribute in USER_PROGRAMS:
+    for name, attribute in USER_PROGRAMS if programs else ():
         program = getattr(config, attribute)
         if program.is_file():
             files.append((f"{APPS_DIR}/{name}", program.read_bytes()))
     return files + list(extra)
+
+
+ALWAYS = ("EFI/BOOT/BOOTX64.EFI", "README.TXT", "SYSTEM.CFG")
+
+
+def check_selection(config, selection: Selection) -> None:
+    """Refuses names and sizes that cannot be on an image, before anything is built or read."""
+    names = [*ALWAYS, "LICENSES/LICENSE.TXT", "LICENSES/NOTICE.TXT"]
+    if SAMPLES in selection.names:
+        names += SAMPLE_FILES
+    names += [name for module in selection.modules for name, _ in module_files(config, module)]
+    for path in selection.extra:
+        check_name(path.name)
+        names.append(path.name)
+    folders = {str(parent).upper() for name in names for parent in PurePosixPath(name).parents}
+    taken: set[str] = set()
+    for name in names:
+        if name.upper() in taken or name.upper() in folders:
+            raise RuntimeError(f"two files or folders of the image have the name {name}")
+        taken.add(name.upper())
+    with room_for([path.stat().st_size for path in selection.extra]):
+        pass
+
+
+def release_files(config, selection: Selection) -> list[tuple[str, bytes]]:
+    """The files of an image for a stick: the system, its modules and what the user adds."""
+    check_selection(config, selection)
+    samples = demo_files(config, test_files=False, programs=False)
+    # The licences ask for a copy with every copy of the system.
+    files = [(f"LICENSES/{name}.TXT", (config.root_dir / name).read_bytes()) for name in ("LICENSE", "NOTICE")]
+    for name, data in samples:
+        if name == "SYSTEM.CFG":
+            data += f"MODULES={' '.join(selection.names)}\n".encode("ascii")
+        if name in ALWAYS or SAMPLES in selection.names:
+            files.append((name, data))
+    for module in selection.modules:
+        for name, source in module_files(config, module):
+            files.append((name, source.read_bytes()))
+    return files + [(path.name, path.read_bytes()) for path in selection.extra]
 
 
 def build_tree(config, extra=(), base=None, test_files: bool = True) -> Node:
@@ -277,7 +393,7 @@ def build_tree(config, extra=(), base=None, test_files: bool = True) -> Node:
         parts = path.split("/")
         node = root
         for part in parts[:-1]:
-            child = next((c for c in node.children if c.is_dir and c.name == part), None)
+            child = next((c for c in node.children if c.is_dir and c.name.upper() == part.upper()), None)
             if child is None:
                 child = Node(part, True)
                 node.children.append(child)
@@ -318,14 +434,14 @@ def build_vbr() -> bytes:
 def build_fsinfo() -> bytes:
     fsinfo = bytearray(SECTOR)
     struct.pack_into("<I", fsinfo, 0, 0x41615252)
-    struct.pack_into("<I", fsinfo, 484, 0x6A72B5F6)
+    struct.pack_into("<I", fsinfo, 484, 0x61417272)
     struct.pack_into("<I", fsinfo, 488, 0xFFFFFFFF)
     struct.pack_into("<I", fsinfo, 492, 0xFFFFFFFF)
     fsinfo[510:512] = b"\x55\xAA"
     return bytes(fsinfo)
 
 
-def build_fs_bytes(config, extra=(), base=None, test_files: bool = True) -> bytes:
+def build_fs_bytes(config, extra=(), base=None, test_files: bool = True) -> bytearray:
     root = build_tree(config, extra, base, test_files)
     link_parents(root, None)
     assign_clusters(root, [ROOT_CLUSTER])
@@ -350,7 +466,7 @@ def build_fs_bytes(config, extra=(), base=None, test_files: bool = True) -> byte
         image[base:base + len(fat_bytes)] = fat_bytes
 
     place_data(image, root)
-    return bytes(image)
+    return image
 
 
 def build_image(out_path, config, extra=(), base=None, test_files: bool = True) -> None:
@@ -366,7 +482,6 @@ PARTITION_START_LBA = 2048
 def build_disk_image(out_path, config, extra=(), signature=0x19991024, base=None, test_files: bool = True) -> None:
     fs = build_fs_bytes(config, extra, base, test_files)
     fs_sectors = len(fs) // SECTOR
-    disk = bytearray((PARTITION_START_LBA + fs_sectors) * SECTOR)
 
     mbr = bytearray(SECTOR)
     struct.pack_into("<I", mbr, 440, signature)
@@ -382,12 +497,13 @@ def build_disk_image(out_path, config, extra=(), signature=0x19991024, base=None
     struct.pack_into("<I", entry, 12, fs_sectors)
     mbr[446:462] = entry
     mbr[510:512] = b"\x55\xAA"
-    disk[0:SECTOR] = mbr
-    disk[PARTITION_START_LBA * SECTOR:PARTITION_START_LBA * SECTOR + len(fs)] = fs
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_bytes(disk)
-    print(f"MBR disk image written: {out_path} ({len(disk)} bytes)")
+    with out_path.open("wb") as disk:
+        disk.write(mbr)
+        disk.write(bytes(PARTITION_START_LBA * SECTOR - len(mbr)))
+        disk.write(fs)
+    print(f"MBR disk image written: {out_path} ({out_path.stat().st_size} bytes)")
 
 
 if __name__ == "__main__":

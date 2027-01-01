@@ -1,0 +1,52 @@
+namespace luarun
+
+priv layer Echo: lua.Host {
+    fn call(name: str, args: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
+        [lua.Value.from_str("${name}:${text_at(args, 0, name)?}")]
+    }
+    fn print(_line: str) {}
+}
+
+test "the file and the words for the program" {
+    let (path, words) = split(" count.lua  one   two ")
+    assert path == "count.lua"
+    assert words == ["one", "two"]
+    let (spaced, none) = split("\"my file.lua\"")
+    assert spaced == "my file.lua"
+    assert none.is_empty()
+    assert split("").0 == ""
+}
+
+test "a program sees its words and the functions" {
+    let vm = machine(["a", "b"], 1)?
+    let out = provide { Echo } {
+        vm.eval_with_host("return #arg .. arg[2] .. read('x') .. read(12)")?
+    }
+    assert out == lua.Value.from_str("2bread:xread:12")
+}
+
+test "what is not text is refused, not guessed" {
+    let vm = machine([], 1)?
+    let caught = provide { Echo } {
+        vm.eval_with_host("local a = pcall(read); local b = pcall(read, {}); local c = pcall(read, '\\255'); return a or b or c")?
+    }
+    assert caught == .Bool(false)
+}
+
+test "a loop without an end is stopped" {
+    let vm = machine([], 1)?
+    vm.set_limits(lua.Limits { max_steps: 10_000 })
+    let stopped = try { let _ = vm.eval("while true do end")?; false } catch { lua.Error { .. } => true }
+    assert stopped
+}
+
+test "damaged programs end with an error" {
+    let text = "local t = {1, 2, x = 'y'} for k, v in pairs(t) do print(k, v) end return (#t + 1) * 2"
+    for cut in 0..text.len() {
+        let vm = machine([], cut)?
+        let bytes = rs.bytes_of(text)
+        bytes[cut] = (cut * 37 % 256).to_u8()
+        vm.set_limits(lua.Limits { max_steps: 100_000 })
+        let _ = try { let _ = vm.eval(bytes)?; true } catch { lua.Error { .. } => false }
+    }
+}

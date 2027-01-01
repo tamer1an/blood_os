@@ -257,11 +257,18 @@ pub fn fold<T, U>(v: [T], move init: U, f: (U, T) -> U) -> U {
     a
 }
 
+/// In one pass: a full console has 65,536 elements in front.
 pub fn drain<T>(mut v: Vec<T>, from: u64, to: u64) -> Vec<T> {
     let out: Vec<T> = Vec.new()
-    for _ in from..to {
-        out.push(remove(mut v, from))
+    let rest: Vec<T> = Vec.new()
+    let at: u64 = 0
+    let all: Vec<T> = Vec.new()
+    all.append_move(move v)
+    for x in move all {
+        if at >= from && at < to { out.push(move x) } else { rest.push(move x) }
+        at += 1
     }
+    v = rest
     out
 }
 

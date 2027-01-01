@@ -14,19 +14,24 @@ from pathlib import Path
 
 from PIL import Image
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+ROOT = Path(__file__).resolve().parents[2]
+sys.path[:0] = [str(ROOT / "scripts"), str(ROOT)]
 import test_model as tiny_model
 from net_peer import MAC, Peer
 from usb_peer import Peer as UsbPeer
 from vm import KVM, Machine
+
+from scripts.config import ProjectConfig
+from scripts.mkfat_image import build_disk_image, release_files, room_for
+from scripts.modules import select
 
 OUT = Path(sys.argv[1])
 PROGRAMS = ["hello", "session", "chat"]
 FATAL = ["[rt] halted", "blood trap", "PANIC:", "unhandled CPU exception", "smoke test FAILED"]
 
 
-def run(*command) -> str:
-    return subprocess.run([str(part) for part in command], check=True, capture_output=True, text=True).stdout
+def run(*command, input: str | None = None) -> str:
+    return subprocess.run([str(part) for part in command], input=input, check=True, capture_output=True, text=True).stdout
 
 
 def disk(name: str, megabytes: int = 64, boot: bool = True, kind: str = "fat") -> Path:
@@ -169,6 +174,11 @@ def test_programs():
         command(m, 'cp "two words.txt" target.txt')
         m.shot("overwrite")
         command(m, "n")
+        # Esc at the question, then yes: the copy is made and the file it replaces is not lost.
+        command(m, "write esc.txt old")
+        command(m, 'cp "two words.txt" esc.txt')
+        m.key("esc")
+        command(m, "y", 1.5)
         command(m, "cp target.txt apps/../TARGET.TXT -y")
         m.shot("copies")
         for line in ["lang uk", "theme classic", "info", "lang en", "theme toon", "about", "cp none.txt x.txt",
@@ -189,6 +199,101 @@ def test_programs():
     assert run("mtype", "-i", path, "::/USER.TXT") == "blood os file io\n"
     assert run("mtype", "-i", path, "::/two words.txt") == "kept text\n"
     assert run("mtype", "-i", path, "::/target.txt") == "other\n"
+    assert run("mtype", "-i", path, "::/esc.txt") == "kept text\n"
+
+
+def image(name: str, **chosen) -> Path:
+    """An image as `run.py --dist` makes it."""
+    config = ProjectConfig(root_dir=ROOT)
+    path = OUT / "vm" / f"{name}.img"
+    files = release_files(config, select(**chosen))
+    with room_for([len(data) for _, data in files]):
+        build_disk_image(path, config, base=files)
+    return path
+
+
+def test_modules():
+    """The optional programs on the full image, started from a USB stick by their bare names."""
+    path = image("modules", image="full")
+    for name, text in {
+        "LOOP.LUA": "while true do pcall(write, 'loop.out', 'x') pcall(print, '\\27[2Jtick') end",
+        "BIG.LUA": "print(string.rep('a', 200000)) write('big.out', string.rep('b', 3000000)) "
+                   "pcall(print, string.rep('c\\n', 400000)) write('big.txt', 'ended')",
+        "WAIT.LUA": "while true do pcall(input, 'name? ') end",
+        "DEAF.LUA": "local s = string.rep('x', 4000000) while true do local b = s:reverse() end",
+    }.items():
+        run("mcopy", "-i", f"{path}@@{ESP_START * 512}", "-", f"::/{name}", input=text)
+    usb = ["-device", "qemu-xhci", *drive(path, "d0"), "-device", "usb-storage,drive=d0"]
+    with Machine(OUT, "modules", usb) as m:
+        m.wait("USER: prompt")
+        time.sleep(0.5)
+        command(m, "view guide.md", 2)
+        m.shot("view")
+        command(m, "clear")
+        command(m, "lua lua/hello.lua Kraplia", 2)
+        command(m, "lua lua/primes.lua 100", 3)
+        command(m, "lua missing.lua", 1)
+        m.shot("lua")
+        command(m, "lua BIG.LUA", 9)
+        # Esc ends a program that keeps writing, one that waits, and, pressed twice, one that does not look.
+        for name, presses in (("LOOP.LUA", 1), ("WAIT.LUA", 1), ("DEAF.LUA", 2)):
+            command(m, f"lua {name}", 2)
+            for _ in range(presses):
+                m.key("esc")
+                time.sleep(0.4)
+            time.sleep(12 if presses > 1 else 2)
+            m.shot(name[:4].lower())
+            command(m, f"write {name[:4]}.txt ended", 2)
+        command(m, "write after.txt alive", 2)
+        healthy(m)
+        command(m, "shutdown", 0)
+        m.process.wait(20)
+    inside = f"{path}@@{ESP_START * 512}"
+    primes = run("mtype", "-i", inside, "::/PRIMES.TXT")
+    assert primes.split()[-1] == "97" and len(primes.split()) == 25, primes
+    assert run("mtype", "-i", inside, "::/after.txt").strip() == "alive"
+    assert run("mtype", "-i", inside, "::/big.txt").strip() == "ended"
+    assert len(run("mtype", "-i", inside, "::/big.out")) == 3000000
+    for name in ("LOOP", "WAIT", "DEAF"):
+        assert run("mtype", "-i", inside, f"::/{name}.txt").strip() == "ended", name
+
+
+def test_grown():
+    """An image that had to grow: clusters of 4 KiB, and a file that starts behind cluster 65535."""
+    large, small = OUT / "vm" / "LARGE.BIN", OUT / "vm" / "BEHIND.TXT"
+    large.parent.mkdir(exist_ok=True)
+    with open(large, "wb") as file:
+        file.truncate(560 << 20)
+    small.write_text("found behind the large file\n")
+    path = image("grown", image="mini", extra=[large, small])
+    large.unlink()
+    with Machine(OUT, "grown", ["-device", "qemu-xhci", *drive(path, "d0"), "-device", "usb-storage,drive=d0"]) as m:
+        m.wait("USER: prompt")
+        time.sleep(0.5)
+        command(m, "cp behind.txt copy.txt", 3)
+        command(m, "ls", 1)
+        m.shot("grown")
+        healthy(m)
+        command(m, "shutdown", 0)
+        m.process.wait(30)
+    assert run("mtype", "-i", f"{path}@@{ESP_START * 512}", "::/copy.txt") == "found behind the large file\n"
+    path.unlink()
+
+
+def test_mini():
+    """The system without any module still starts, keeps files and says what is missing."""
+    path = image("mini", image="mini")
+    with Machine(OUT, "mini", ["-device", "qemu-xhci", *drive(path, "d0"), "-device", "usb-storage,drive=d0"]) as m:
+        m.wait("USER: prompt")
+        time.sleep(0.5)
+        command(m, "lua lua/hello.lua", 1)
+        command(m, "chat qwen", 1)
+        command(m, "write small.txt enough", 2)
+        m.shot("mini")
+        healthy(m)
+        command(m, "shutdown", 0)
+        m.process.wait(20)
+    assert run("mtype", "-i", f"{path}@@{ESP_START * 512}", "::/small.txt").strip() == "enough"
 
 
 def test_torture():

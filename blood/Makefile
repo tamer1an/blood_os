@@ -1,4 +1,5 @@
 # Run through blood/tools/dev from the repository root: make -C blood [build|all|test|boot-test|vm-test]
+# Optional programs (../modules): make -C blood modules-fetch (once, needs the network), then modules or modules-test.
 ROOT := $(abspath ..)
 OUT := $(ROOT)/target/blood
 CC := clang-19 --target=x86_64-unknown-windows
@@ -13,7 +14,7 @@ PROGRAMS := smoke fault hello session init shell net
 DISK_PROGRAMS := $(OUT)/user/hello.elf $(OUT)/user/session.elf $(OUT)/user/chat.elf
 CARRIED := $(PROGRAMS:%=$(OUT)/user/%.elf) $(OUT)/user/none
 
-.PHONY: build all test boot-test vm-test clean
+.PHONY: build all test boot-test vm-test clean modules-fetch modules modules-test modules-source
 build: $(OUT)/BOOTX64.EFI
 # With the programs that go on the disk.
 all: build $(DISK_PROGRAMS)
@@ -68,6 +69,27 @@ $(OUT)/assets.obj: rt/assets.S stamp $(CARRIED) $(wildcard assets/fonts/*)
 $(OUT)/BOOTX64.EFI: $(OUT)/host.obj $(OUT)/cpu.obj $(OUT)/entry.obj $(OUT)/assets.obj $(OUT)/kernel.lib
 	lld-link /nologo /subsystem:efi_application /entry:efi_main /nodefaultlib /opt:ref /out:$@ $^
 
+# The steps below share one folder.
+.NOTPARALLEL:
+# Optional programs. Their workspace cannot name packages outside its folder, so everything is copied into one. Nothing
+# in the system itself depends on this, and only `modules-fetch` uses the network; package.lock pins what it gets.
+MODULES := luarun view
+MODULES_SRC := $(OUT)/modules-src
+modules-source:
+	@rm -rf $(MODULES_SRC) && mkdir -p $(MODULES_SRC)
+	@cp -r $(ROOT)/modules/. user rs common lm net $(MODULES_SRC)/
+modules-fetch: modules-source
+	cd $(MODULES_SRC) && blood pkg fetch && cmp package.lock $(ROOT)/modules/package.lock
+	@cp $(ROOT)/modules/package.lock $(HOME)/modules.lock
+$(MODULES:%=$(OUT)/user/%.a): $(OUT)/user/%.a: modules-source tools/clang-user
+	@mkdir -p $(OUT)/user
+	cd $(MODULES_SRC) && BLOOD_CC=$(CURDIR)/tools/clang-user blood --frozen build $* --emit staticlib --target linux-x64 -o $@
+$(MODULES:%=$(OUT)/user/%.elf): $(OUT)/user/%.elf: $(OUT)/user/start.o $(OUT)/user/user.o $(OUT)/user/%.a rt/user.ld
+	$(LINK_USER) --defsym=user_main=$*_main -o $@ $(filter %.o %.a,$^)
+modules: $(MODULES:%=$(OUT)/user/%.elf)
+modules-test: modules-source
+	cd $(MODULES_SRC) && blood --frozen check . && blood --frozen test $(MODULES)
+
 test:
 	python3 tools/slots.py && blood check . && blood test .
 boot-test: build
@@ -75,7 +97,8 @@ boot-test: build
 # MindLM for the development machine, for comparisons and measurements.
 $(OUT)/mindlm: $(shell find host rs lm -name '*.blood')
 	BLOOD_CPU=$(or $(MINDLM_CPU),x86-64-v3) blood build host --release -o $@
-vm-test: build $(DISK_PROGRAMS) $(OUT)/user/torture.elf $(OUT)/mindlm
+# Needs the packages of the modules, see modules-fetch.
+vm-test: build $(DISK_PROGRAMS) $(OUT)/user/torture.elf $(OUT)/mindlm modules
 	python3 tools/vm_test.py $(OUT)
 clean:
 	rm -rf $(OUT)

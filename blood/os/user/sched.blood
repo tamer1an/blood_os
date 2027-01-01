@@ -24,6 +24,10 @@ pub fn Session.none() -> Session {
 
 pub const SESSION: hw.Lock<Session> = hw.Lock<Session> { slot: 604, key: std.hot.box_key<Session>() }
 
+/// Programs on the other CPUs wait while the terminal has this much to show, or one that only writes would fill the heap.
+priv const OUTPUT_LINES: u64 = 512
+priv const OUTPUT_BYTES: u64 = 1048576
+
 pub const OUTPUT: hw.Lock<Vec<os.services.console.Line>> = hw.Lock<Vec<os.services.console.Line>> { slot: 607, key: std.hot.box_key<Vec<os.services.console.Line>>() }
 
 pub const EXECUTED: hw.AtomicBool = hw.AtomicBool { slot: 608 }
@@ -117,6 +121,23 @@ priv fn with_table<R>(f: |mut os.user.table.Table| -> R from { f }) -> Option<R>
     SESSION.with({ mut s => if s.tables.is_empty() { Option<R>.None } else { Option<R>.Some(f(mut s.tables[0])) } })
 }
 
+priv fn output_full() -> bool needs { hw.Hw } {
+    OUTPUT.with({ mut lines =>
+        let bytes: u64 = 0
+        if lines.len() < OUTPUT_LINES {
+            for line in lines {
+                bytes += line.text.len()
+            }
+        }
+        lines.len() >= OUTPUT_LINES || bytes >= OUTPUT_BYTES
+    })
+}
+
+/// Whether the session's root program has started another that has not ended.
+pub fn child_running() -> bool needs { hw.Hw } {
+    with_table({ mut t => t.slots.len() > 1 }) ?? false
+}
+
 priv fn has_work() -> bool needs { hw.Hw } {
     ACTIVE.load() && (with_table({ mut t => t.has_ready(false) }) ?? false)
 }
@@ -142,6 +163,9 @@ priv fn run() -> bool needs { hw.Hw } {
         return false
     }
     let cpu = os.cpu_.current()
+    if cpu != 0 && output_full() {
+        return false
+    }
     let claim = with_table({ mut t => t.claim(cpu == 0, cpu != 0 || os.interrupts.smp.ap_count() == 0) })
     let .Some(.Some(os.user.table.Claim { owner, process, files })) = claim else {
         return false

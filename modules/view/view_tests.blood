@@ -1,0 +1,59 @@
+namespace view
+
+priv fn has(all: [Line], style: common.style.Style, word: str) -> bool {
+    for line in all {
+        if line.style == style && line.text.contains(word) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn plain(text: str) -> str {
+    let out = ""
+    for line in lines(text) {
+        out.push(line.text)
+        out.push("\n")
+    }
+    out
+}
+
+test "only headings and blocks of code are coloured" {
+    let all = lines(md.to_ansi("# Title\n\nSay `ls` now.\n\n`ls` first\n\n```\ncode\n```\n", 60))
+    assert has(all, .Title, "Title")
+    assert has(all, .Text, "Say ls now.")
+    assert has(all, .Text, "ls first")
+    assert has(all, .Muted, "code")
+}
+
+test "bullets and tables use characters the fonts have" {
+    let shown = plain(md.to_ansi("- one\n\n| A | B |\n|---|---|\n| 1 | 2 |\n", 60))
+    assert shown.contains("- one")
+    assert shown.contains("1 | 2")
+    for byte in rs.bytes_of(shown) {
+        assert byte < 128
+    }
+}
+
+test "no control character reaches the terminal" {
+    assert plain("a\u{1b}[1mb\u{1b}[0m\u{7}c\n") == "abc\n"
+    assert plain("x\u{1b}") == "x\n"
+    assert plain("x\u{1b}[") == "x\n"
+    assert plain("x\u{1b}[99999999999999999999999m") == "x\n"
+    assert !plain(md.to_ansi("bad \u{1b}[2J text", 60)).contains("\u{1b}")
+}
+
+test "a file cannot set colours or hide a tab" {
+    let text = readable(rs.bytes_of("\u{1b}[1mloud\u{7f}\n\tcode\n"))
+    assert text == "[1mloud\n    code\n"
+    assert has(lines(md.to_ansi(text, 60)), .Text, "loud")
+}
+
+test "damaged files are shown, not trapped" {
+    let text = "# A\n\n- *b* [c](d)\n\n| x | y |\n|---|---|\n| 1 | 2 |\n\n```\ncode\n```\n"
+    for cut in 0..text.len() {
+        let bytes = rs.bytes_of(text)
+        bytes[cut] = (cut * 91 % 256).to_u8()
+        let _ = lines(md.to_ansi(std.text.from_utf8_lossy(bytes), 40))
+    }
+}

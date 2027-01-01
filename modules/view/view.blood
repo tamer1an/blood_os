@@ -1,0 +1,143 @@
+// Markdown on the terminal. Blood's own `md` package lays the text out for an ANSI terminal; here its colour codes
+// become the styles of this system.
+namespace view
+
+priv const FILE_MAX: u64 = 4 * 1024 * 1024
+priv const ESC: u8 = 27
+
+pub struct Line {
+    pub style: common.style.Style
+    pub text: str
+}
+
+priv struct Look {
+    bold: bool
+    dim: bool
+    code: bool
+}
+
+priv fn Look.style(this: Look) -> common.style.Style {
+    if this.code {
+        .Accent
+    } else if this.bold {
+        .Title
+    } else if this.dim {
+        .Muted
+    } else {
+        .Text
+    }
+}
+
+priv fn Look.set(mut this: Look, code: u64) {
+    match code {
+        0 => { this = Look { bold: false, dim: false, code: false } }
+        1 => { this.bold = true }
+        2 => { this.dim = true }
+        22 => { this.bold = false; this.dim = false }
+        36 => { this.code = true }
+        39 => { this.code = false }
+        _ => {}
+    }
+}
+
+/// The fonts have no glyphs for bullets and the lines of tables.
+priv fn with_our_glyphs(text: str) -> str {
+    text.replace("\u{2022}", "-").replace("\u{2502}", "|").replace("\u{2500}", "-").replace("\u{253c}", "+")
+}
+
+/// Terminal text as lines. This terminal has one colour for a line, so a line gets a colour only when all of it
+/// has that one: a heading, or a block of code. Control characters are dropped, also those of the file.
+pub fn lines(text: str) -> Vec<Line> {
+    let bytes = rs.bytes_of(text)
+    let out: Vec<Line> = Vec.new()
+    let look = Look { bold: false, dim: false, code: false }
+    let held: Vec<u8> = Vec.new()
+    let style: Option<common.style.Style> = .None
+    let at: u64 = 0
+    while at < bytes.len() {
+        let byte = bytes[at]
+        if byte == '\n' {
+            out.push(Line { style: style ?? .Text, text: with_our_glyphs(std.text.from_utf8_lossy(held)) })
+            held.clear()
+            style = .None
+        } else if byte == ESC {
+            let end = at + 1
+            let code: u64 = 0
+            if end < bytes.len() && bytes[end] == '[' {
+                end += 1
+                while end < bytes.len() && bytes[end] >= '0' && bytes[end] <= '9' {
+                    code = std.num.min(code * 10 + (bytes[end] - '0').to_u64(), 1000)
+                    end += 1
+                }
+                if end < bytes.len() && bytes[end] == 'm' {
+                    look.set(code)
+                    end += 1
+                }
+            }
+            at = end
+            continue
+        } else if byte >= 32 {
+            held.push(byte)
+            if byte != ' ' {
+                let now = look.style()
+                style = .Some(if (style ?? now) == now { now } else { .Text })
+            }
+        }
+        at += 1
+    }
+    if !held.is_empty() {
+        out.push(Line { style: style ?? .Text, text: with_our_glyphs(std.text.from_utf8_lossy(held)) })
+    }
+    out
+}
+
+/// The file without control characters, so that every one that `lines` meets is from the package.
+pub fn readable(bytes: [u8]) -> str {
+    user.output.plain(std.text.from_utf8_lossy(bytes).replace("\t", "    "))
+}
+
+priv fn show(path: str) -> i64 needs { user.sys.Sys } {
+    let file = match user.files.open(path) {
+        .Ok(file) => file
+        .Err(code) => return code
+    }
+    if file.len > FILE_MAX {
+        let _ = user.sys.close(file.fd)
+        return -(common.errno.EFBIG.to_i64())
+    }
+    let bytes: Vec<u8> = Vec.filled(file.len, 0u8)
+    let done = user.files.read_at(file, 0, mut bytes)
+    let _ = user.sys.close(file.fd)
+    if done is .Err(_) {
+        return -(common.errno.EIO.to_i64())
+    }
+    for line in lines(md.to_ansi(readable(bytes), user.sys.term_columns())) {
+        user.sys.set_style(line.style)
+        if !user.output.whole("${line.text}\n") {
+            break
+        }
+    }
+    user.sys.set_style(common.style.Style.Text)
+    0
+}
+
+@export("view_main")
+pub fn view_main() -> u64 {
+    provide { user.sys.Sys } {
+        let buffer: Vec<u8> = Vec.filled(1024, 0u8)
+        let count = user.sys.args(mut buffer)
+        let path = user.paths.unquote((user.sys.text_in(buffer, count) ?? "").trim())
+        if path.is_empty() {
+            user.output.line(common.style.Style.Hint, "view FILE.MD")
+            return 0
+        }
+        user.sys.set_busy(true)
+        let code = show(path)
+        user.sys.set_busy(false)
+        if code < 0 {
+            user.output.error("view", code, user.sys.lang())
+            return 1
+        }
+        0
+    }
+}

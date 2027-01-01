@@ -256,6 +256,10 @@ pub fn drain_lines() -> Vec<Line> needs { hw.Hw } {
     }
     if consumed > 0 {
         let _ = rs.drain(mut state.buffer, 0, consumed)
+    } else if state.buffer.len() >= OUTPUT_LIMIT {
+        // One endless line: it is broken here, or there would never be room again.
+        lines.push(Line { text: std.text.from_utf8_lossy(current), style })
+        state.buffer.clear()
     }
     lines
 }

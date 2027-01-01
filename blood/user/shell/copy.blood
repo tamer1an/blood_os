@@ -91,6 +91,8 @@ priv fn confirm_overwrite(path: str, lang: common.i18n.Lang) -> bool needs { use
 
 priv fn copy_file(source: str, target: str) -> Result<(u64, Timing), Failure> needs { user.sys.Sys } {
     user.sys.set_busy(true)
+    // Esc at the question before must not stop the copy, which would delete the file it replaces.
+    let _ = user.sys.cancel()
     let started = user.sys.uptime_ms()
     user.sys.progress_wait(common.progress.PREPARE)
     let timing = Timing.default()

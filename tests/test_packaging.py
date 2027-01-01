@@ -2,7 +2,7 @@ from pathlib import Path
 
 from scripts.config import APPS_DIR, ProjectConfig, USER_PROGRAMS
 from scripts.mkfat_image import demo_files
-from scripts.packager import _deploy_program
+from scripts.packager import _deploy_files
 
 
 def test_demo_files_include_every_user_program(tmp_path: Path) -> None:
@@ -37,19 +37,29 @@ def test_release_files_skip_test_fixtures(tmp_path: Path) -> None:
     assert f"{APPS_DIR}/CHAT.MXE" in release_files
 
 
-def test_deploy_program_copies_and_verifies(tmp_path: Path) -> None:
-    source = tmp_path / "hello.elf"
-    source.write_bytes(b"HELLO")
-    destination = tmp_path / "usb" / "hello.elf"
-    destination.parent.mkdir()
+def test_a_stick_gets_the_files(tmp_path: Path) -> None:
+    files = [("EFI/BOOT/BOOTX64.EFI", b"NEW"), ("APPS/HELLO.MXE", b"HELLO"), ("README.TXT", b"ours"), ("MODEL.GGUF", b"model")]
+    (tmp_path / "EFI" / "BOOT").mkdir(parents=True)
+    (tmp_path / "EFI" / "BOOT" / "BOOTX64.EFI").write_bytes(b"OLD")
+    (tmp_path / "README.TXT").write_bytes(b"notes of the user")
 
-    assert _deploy_program(source, destination) is True
-    assert destination.read_bytes() == b"HELLO"
+    assert _deploy_files(tmp_path, files, {"MODEL.GGUF"}) is True
+    assert (tmp_path / "EFI" / "BOOT" / "BOOTX64.EFI").read_bytes() == b"NEW"
+    assert (tmp_path / "APPS" / "HELLO.MXE").read_bytes() == b"HELLO"
+    assert (tmp_path / "README.TXT").read_bytes() == b"notes of the user"
 
 
-def test_deploy_program_skips_missing_source(tmp_path: Path) -> None:
-    destination = tmp_path / "usb" / "hello.elf"
-    destination.parent.mkdir()
+def test_a_folder_in_the_way_stops_the_copy(tmp_path: Path) -> None:
+    (tmp_path / "APPS").write_bytes(b"a file with the name of our folder")
 
-    assert _deploy_program(tmp_path / "missing.elf", destination) is True
-    assert not destination.exists()
+    assert _deploy_files(tmp_path, [("README.TXT", b"ours"), ("APPS/HELLO.MXE", b"HELLO")], set()) is False
+    assert not (tmp_path / "README.TXT").exists()
+
+
+def test_a_file_in_the_way_stops_the_copy(tmp_path: Path) -> None:
+    (tmp_path / "MODEL.GGUF").write_bytes(b"another model")
+    files = [("EFI/BOOT/BOOTX64.EFI", b"NEW"), ("MODEL.GGUF", b"model")]
+
+    assert _deploy_files(tmp_path, files, {"MODEL.GGUF"}) is False
+    assert (tmp_path / "MODEL.GGUF").read_bytes() == b"another model"
+    assert not (tmp_path / "EFI").exists()

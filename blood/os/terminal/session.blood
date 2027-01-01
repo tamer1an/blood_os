@@ -20,6 +20,8 @@ priv const SECOND_ESCAPE_MS: u64 = 2_000
 
 /// How long a chat may take to end before its session is closed.
 priv const FORCE_EXIT_MS: u64 = 4_000
+/// The same for other programs, and how long a second Escape counts for them.
+priv const FORCE_END_MS: u64 = 10_000
 
 priv const PROGRESS_REDRAW_MS: u64 = 100
 
@@ -62,6 +64,14 @@ pub fn os.terminal.KernelTerminal.request_chat_cancel(mut this: os.terminal.Kern
 }
 
 pub fn os.terminal.KernelTerminal.request_copy_cancel(mut this: os.terminal.KernelTerminal) needs { hw.Hw } {
+    let now = os.utils.timer.uptime_ms()
+    // The second one is for a program that does not look at the first. The shell itself does, and needs its time: a
+    // copy it has stopped leaves an unfinished file to delete.
+    let again = rs.some_and(this.chat_esc_at, { at => now.saturating_sub(at) < FORCE_END_MS })
+    if this.force_exit_at.is_none() && again && os.user.sched.child_running() {
+        this.force_exit_at = .Some(now.saturating_add(FORCE_END_MS))
+    }
+    this.chat_esc_at = .Some(now)
     os.services.console.request_session_cancel(false)
     os.services.input.reset()
     this.dirty.input = true
@@ -72,10 +82,13 @@ pub fn os.terminal.KernelTerminal.cancel_input(mut this: os.terminal.KernelTermi
         this.input.clear()
         this.cursor = 0
         this.session_input_changed()
+    } else {
+        // For a program that waits for input; the shell ignores it.
+        os.services.console.request_session_cancel(false)
     }
 }
 
-/// Whether a chat was told to end and did not.
+/// Whether a program was told to end and did not.
 pub fn os.terminal.KernelTerminal.watchdog_expired(mut this: os.terminal.KernelTerminal) -> bool needs { hw.Hw } {
     if !os.services.console.session_busy() {
         this.chat_esc_at = .None

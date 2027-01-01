@@ -1,0 +1,7 @@
+/// `view FILE`: a Markdown text with headings, lists and tables laid out.
+Package {
+    name: "view"
+    version: "0.3.0"
+    deps: [Dep { name: "md", source: .Blood }, Dep { name: "user", allow_ffi: true }, Dep { name: "common" }, Dep { name: "rs" }]
+    ffi: Ffi { symbols: ["view_main"] }
+}
