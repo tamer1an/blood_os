@@ -245,3 +245,36 @@ pub fn split_quoted(rest: str) -> (str, str) {
     }
 }
 
+
+/// What the Tab key does to a line with the beginning of a command: what to add, or, when there is nothing to
+/// add, the commands it could be. A command that takes something gets its space.
+pub fn complete(line: str, target: Target) -> (str, Vec<str>) {
+    let none: Vec<str> = Vec.new()
+    if line.is_empty() || line.contains(" ") {
+        return ("", none)
+    }
+    let names: Vec<str> = Vec.new()
+    let takes_more = false
+    for entry in help_entries(target) {
+        let (name, rest) = split_command(entry.usage)
+        if name.len() >= line.len() && rs.str_eq_ignore_ascii_case(name[..line.len()], line) {
+            takes_more = !rest.is_empty()
+            names.push(name.clone())
+        }
+    }
+    if names.is_empty() {
+        return ("", none)
+    }
+    names.sort()
+    let first = names[0].clone()
+    if names.len() == 1 {
+        return ("${first[line.len()..]}${if takes_more { " " } else { "" }}", none)
+    }
+    let agreed = first.len()
+    for name in names {
+        while !(name.len() >= agreed && name[..agreed] == first[..agreed]) {
+            agreed -= 1
+        }
+    }
+    if agreed > line.len() { (first[line.len()..agreed].clone(), none) } else { ("", names) }
+}

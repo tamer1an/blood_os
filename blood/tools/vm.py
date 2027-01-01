@@ -9,7 +9,7 @@ import zlib
 from pathlib import Path
 
 OVMF = Path("/usr/share/OVMF")
-KEYS = {" ": "spc", "\n": "ret", ".": "dot", "/": "slash", "-": "minus", ",": "comma", ";": "semicolon",
+KEYS = {" ": "spc", "\n": "ret", "\t": "tab", ".": "dot", "/": "slash", "-": "minus", ",": "comma", ";": "semicolon",
         "\\": "backslash", "=": "equal", "'": "apostrophe"}
 SHIFTED = {"_": "minus", ":": "semicolon", "?": "slash", "!": "1", ">": "dot", "<": "comma", "|": "backslash",
            '"': "apostrophe", "+": "equal", "*": "8", "(": "9", ")": "0"}

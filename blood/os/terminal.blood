@@ -433,6 +433,7 @@ pub fn KernelTerminal.handle_key(mut this: KernelTerminal, key: os.drivers.keys.
         .Delete => os.terminal.line_edit.delete(mut this.input, mut this.cursor)
         .Backspace => this.backspace()
         .Paste => this.paste_input(INPUT_LIMIT)
+        .Tab => this.complete(.Kernel, INPUT_LIMIT)
         .Enter => {
             let entered = std.mem.take(mut this.input)
             os.terminal.history.remember(mut this.input_history, entered)
@@ -464,6 +465,23 @@ pub fn KernelTerminal.handle_key(mut this: KernelTerminal, key: os.drivers.keys.
         _ => false
     }
     this.dirty.input = this.dirty.input || changed
+}
+
+/// The Tab key: finishes the command at the end of the line, or shows which ones it could be.
+pub fn KernelTerminal.complete(mut this: KernelTerminal, target: common.command.Target, limit: u64) -> bool needs { hw.Hw } {
+    if this.cursor != this.input.len() {
+        return false
+    }
+    let (more, choices) = common.command.complete(this.input, target)
+    if !choices.is_empty() {
+        this.push_line(rs.join(choices, "  "), os.terminal.theme.note())
+    }
+    if more.is_empty() || this.input.len() + more.len() > limit {
+        return false
+    }
+    this.input.push(more)
+    this.cursor = this.input.len()
+    true
 }
 
 /// How many characters one backspace removes now.

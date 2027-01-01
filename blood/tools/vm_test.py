@@ -509,7 +509,10 @@ def test_usb_input():
     with Machine(OUT, "usbinput", args) as m:
         m.wait("USER: prompt")
         time.sleep(0.5)
-        command(m, "mkdir typed")
+        m.type("m\t")
+        m.shot("choices")
+        m.key("backspace")
+        command(m, "MKD\ttyped")
         m.move(80, 40)
         time.sleep(0.3)
         m.shot("usb")

@@ -45,3 +45,25 @@ test "shared system commands exist in both targets" {
     }
 }
 
+
+test "tab finishes a command" {
+    assert complete("reb", Target.Shell) == ("oot ", [])
+    assert complete("hw", Target.Shell) == ("test", [])
+    assert complete("MKD", Target.Shell) == ("ir ", [])
+    assert complete("hwtest", Target.Shell) == ("", [])
+    assert complete("mkdir", Target.Shell) == (" ", [])
+}
+
+test "tab goes as far as all commands agree, then shows them" {
+    assert complete("dr", Target.Shell) == ("ive", [])
+    assert complete("drive", Target.Shell) == ("", ["drive", "drives"])
+    assert complete("m", Target.Shell) == ("", ["mem", "mkdir", "model", "mv"])
+}
+
+test "tab leaves everything else alone" {
+    for line in ["", " ", "xyz", "cat no", "reboot ", "\u{440}\u{435}"] {
+        assert complete(line, Target.Shell) == ("", [])
+    }
+    assert complete("insta", Target.Shell) == ("", [])
+    assert complete("insta", Target.Kernel) == ("ll ", [])
+}

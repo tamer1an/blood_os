@@ -176,6 +176,7 @@ pub fn os.terminal.KernelTerminal.handle_session_key(mut this: os.terminal.Kerne
         .Backspace => os.terminal.line_edit.backspace(mut this.input, mut this.cursor)
         .Delete => os.terminal.line_edit.delete(mut this.input, mut this.cursor)
         .Paste => this.paste_input(SESSION_INPUT_LIMIT)
+        .Tab => !this.chat_session() && this.complete(.Shell, SESSION_INPUT_LIMIT)
         .Up => {
             this.session_previous()
             false
