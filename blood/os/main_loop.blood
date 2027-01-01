@@ -93,6 +93,7 @@ priv struct Loop {
     auto_start: bool
     guard: SessionGuard
     online: Vec<u8>
+    notice: common.i18n.Msg
     ready_at: u64
     last_input: u64
     mouse_reports: u32
@@ -141,6 +142,7 @@ pub fn run(move boot: os.uefi.BootInfo) needs { hw.Hw } {
     let terminal = os.terminal.KernelTerminal.new(ui, w, h)
     terminal.set_mode(if recovery { os.terminal.ConsoleMode.Recovery } else { os.terminal.ConsoleMode.User })
     let ready_at = os.utils.timer.uptime_ms()
+    os.pace.READY_MS.store(ready_at)
     log("BOOT: terminal ready at ${ready_at} ms\n")
     display.fill_background()
     os.drivers.keyboard.flush()
@@ -156,6 +158,7 @@ pub fn run(move boot: os.uefi.BootInfo) needs { hw.Hw } {
         auto_start: !recovery,
         guard: SessionGuard.new(),
         online: Vec.new(),
+        notice: os.safe.notice().0,
         ready_at,
         last_input: 0,
         mouse_reports: 0,
@@ -198,7 +201,9 @@ priv fn start_input(mut stage: Boot, w: i32, h: i32, keyboard: bool) -> bool nee
     log("BOOT: PCI scan done at ${os.utils.timer.uptime_ms()} ms, ${controllers.len()} USB controller(s)\n")
     let i2c = os.utils.acpi.log_i2c_hid_devices()
     log("BOOT: ACPI scan done at ${os.utils.timer.uptime_ms()} ms\n")
+    let usb_started = os.utils.timer.uptime_ms()
     os.drivers.usb.init(controllers, { => stage.step(4) })
+    os.pace.USB_START_MS.store(os.utils.timer.uptime_ms().saturating_sub(usb_started))
     log("BOOT: usb done at ${os.utils.timer.uptime_ms()} ms\n")
     let _ = os.drivers.i2c_hid.init(w, h, i2c, { => stage.step(4) })
     log("BOOT: input drivers ready at ${os.utils.timer.uptime_ms()} ms\n")
@@ -277,18 +282,26 @@ priv fn Loop.save_first_log(mut this: Loop) needs { hw.Hw } {
 /// One turn of the console: devices, then programs, then the screen.
 priv fn Loop.round(mut this: Loop) needs { hw.Hw } {
     this.power()
+    let started = os.utils.timer.uptime_ms()
     this.hotplug()
+    os.pace.note(.Ports, started)
+    started = os.utils.timer.uptime_ms()
     this.mouse()
+    os.pace.note(.Pointer, started)
     this.start_session()
     this.keys()
     this.session()
+    started = os.utils.timer.uptime_ms()
     this.late_log()
+    os.pace.note(.Journal, started)
     let now = os.utils.timer.uptime_ms()
     if this.terminal.auto_pager_active() && now.saturating_sub(this.page_at) >= DIAGNOSTICS_PAGE_MS {
         this.page_at = now
         this.terminal.fill_pager_page(this.host.vfs)
     }
+    started = os.utils.timer.uptime_ms()
     this.paint()
+    os.pace.note(.Screen, started)
     this.power()
 }
 
@@ -330,11 +343,25 @@ priv fn Loop.hotplug(mut this: Loop) needs { hw.Hw } {
         }
     }
     this.online = online
+    let (notice, safe) = os.safe.notice()
+    if notice != this.notice {
+        this.notice = notice
+        if safe {
+            this.note(os.utils.i18n.tr(notice), os.terminal.theme.accent())
+        }
+        // The boot drive is there at last, and with it a place for what was noted so far.
+        this.save_quietly()
+    }
 }
 
 priv fn Loop.note_event(mut this: Loop, move text: os.utils.events.EventText, color: common.palette.Rgb) needs { hw.Hw } {
     let line = text.resolve()
     os.utils.events.record_event(text)
+    this.note(line, color)
+}
+
+/// One line for the user, unless the dashboard is in the way.
+priv fn Loop.note(mut this: Loop, line: str, color: common.palette.Rgb) needs { hw.Hw } {
     this.terminal.close_menu()
     if this.terminal.dashboard_visible() {
         this.terminal.invalidate()

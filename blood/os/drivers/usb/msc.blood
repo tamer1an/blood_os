@@ -379,10 +379,12 @@ pub fn probe(mut hosts: [os.drivers.usb.host.UsbHost], budget: os.drivers.usb.Bu
         for position in 0..devices.len() {
             let device = devices[position]
             if budget.expired() {
-                os.utils.bootlog.log("USB: storage probe stopped, ${total - position} device(s) not probed\n")
-                return
+                os.utils.bootlog.log("USB: storage probe stopped, ${total - position} device(s) tried again later\n")
             }
-            attach(mut hosts, host_index, device, budget)
+            // A drive that is slow to wake up may be the one the kernel came from.
+            if budget.expired() || may_wake_up(attach_with(mut hosts, host_index, device, budget, Recovery.Full)) {
+                os.drivers.usb.hotplug.enqueue(host_index, os.drivers.usb.host.PortLocation { root_port: device.root_port, path: device.path() })
+            }
             progress()
         }
     }
@@ -457,13 +459,18 @@ priv fn take_drive_id() -> Option<u8> needs { hw.Hw } {
     .Some(next)
 }
 
-priv fn attach(
-    mut hosts: [os.drivers.usb.host.UsbHost],
-    host_index: u64,
-    device: os.drivers.usb.device.UsbDevice,
-    budget: os.drivers.usb.Budget,
-) needs { hw.Hw } {
-    let _ = attach_with(mut hosts, host_index, device, budget, Recovery.Full)
+/// Whether asking again later makes sense. A card reader without a card refuses, which is an answer.
+pub fn may_wake_up(outcome: AttachOutcome) -> bool {
+    match outcome {
+        AttachOutcome.Failed(error) => (error is .Timeout | .Transaction | .NoDevice)
+        _ => false
+    }
+}
+
+test "only a drive that gave no answer is tried again" {
+    assert may_wake_up(AttachOutcome.Failed(.Timeout)) && may_wake_up(AttachOutcome.Failed(.Transaction))
+    assert !may_wake_up(AttachOutcome.Failed(.Unsupported)) && !may_wake_up(AttachOutcome.Failed(.Halted))
+    assert !may_wake_up(AttachOutcome.Ignored) && !may_wake_up(AttachOutcome.Attached)
 }
 
 pub fn attach_location(

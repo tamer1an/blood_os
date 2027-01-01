@@ -1,8 +1,26 @@
 namespace os.drivers.usb.hotplug
 
-priv const ATTACH_ATTEMPTS: u32 = 3
+priv const ATTACH_ATTEMPTS: u32 = 5
 
 priv const ATTACH_RETRY_MS: u64 = 300
+
+/// The wait before attempt `attempt + 1`. Together 12 seconds, enough for a hard disk to start turning.
+pub fn retry_ms(attempt: u32) -> u64 {
+    match attempt {
+        0 | 1 => ATTACH_RETRY_MS
+        2 => ATTACH_RETRY_MS * 3
+        3 => ATTACH_RETRY_MS * 9
+        _ => ATTACH_RETRY_MS * 27
+    }
+}
+
+test "a slow drive has twelve seconds" {
+    let total: u64 = 0
+    for attempt in 1..ATTACH_ATTEMPTS {
+        total += retry_ms(attempt)
+    }
+    assert total == 12_000
+}
 
 @derive(Copy)
 pub struct Pending {
@@ -57,7 +75,8 @@ pub fn poll(mut hosts: [os.drivers.usb.host.UsbHost]) -> bool needs { hw.Hw } {
     changed || hid_synced || msc_synced
 }
 
-priv fn enqueue(host: u64, location: os.drivers.usb.host.PortLocation) needs { hw.Hw } {
+/// Has the main loop look at a port again.
+pub fn enqueue(host: u64, location: os.drivers.usb.host.PortLocation) needs { hw.Hw } {
     let (pending_lease, pending) = PENDING.lock()
     defer PENDING.unlock(move pending_lease, move pending)
     if (rs.any(pending, { job => job.host == host && job.location == location })) {
@@ -72,7 +91,7 @@ priv fn forget(host: u64, location: os.drivers.usb.host.PortLocation) needs { hw
     pending.retain({ job => job.host != host || job.location.root_port != location.root_port || !location.path.is_prefix_of(job.location.path) })
 }
 
-priv fn schedule(job: Pending, now: u64) needs { hw.Hw } {
+priv fn schedule(job: Pending) needs { hw.Hw } {
     let (pending_lease, pending) = PENDING.lock()
     defer PENDING.unlock(move pending_lease, move pending)
     if (rs.any(pending, { item => item.host == job.host && item.location == job.location })) {
@@ -80,7 +99,7 @@ priv fn schedule(job: Pending, now: u64) needs { hw.Hw } {
     }
     pending.push(Pending {
         attempts: job.attempts + 1,
-        due: now.saturating_add(ATTACH_RETRY_MS),
+        due: os.utils.timer.uptime_ms().saturating_add(retry_ms(job.attempts)),
         replug: true,
         ..job,
     })
@@ -129,7 +148,7 @@ priv fn run_pending(mut hosts: [os.drivers.usb.host.UsbHost]) -> bool needs { hw
                 os.utils.bootlog.log("USB: ${hosts[job.host].name()} ${job.location.label()}: giving up after ${job.attempts} attempt(s) (${error})\n")
                 os.drivers.usb.events.record(os.drivers.usb.events.EventKind.Attach, job.host.to_u8(), .Some(job.location), 0, "give-up", os.drivers.usb.events.EventData.Failed(error))
             } else {
-                schedule(job, now)
+                schedule(job)
             }
             false
         }

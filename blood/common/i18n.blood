@@ -13,7 +13,7 @@ pub fn Lang.tag(this: Lang) -> u64 {
     }
 }
 
-@derive(Copy)
+@derive(Copy, Eq)
 pub enum Msg {
     HelpDrives
     HelpDrive
@@ -209,6 +209,9 @@ pub enum Msg {
     HwCpu
     HwMemory
     HwClock
+    HwStart
+    HwResponse
+    HwSlow
     HwDrive
     HwUsb
     HwKeyboard
@@ -2021,6 +2024,27 @@ pub fn text(msg: Msg, lang: Lang) -> str {
                 "Годинник"
             } else {
                 "Clock"
+            }
+        }
+        Msg.HwStart => {
+            if uk {
+                "Запуск"
+            } else {
+                "Start"
+            }
+        }
+        Msg.HwResponse => {
+            if uk {
+                "Відгук"
+            } else {
+                "Response"
+            }
+        }
+        Msg.HwSlow => {
+            if uk {
+                "повільно"
+            } else {
+                "slow"
             }
         }
         Msg.HwDrive => {

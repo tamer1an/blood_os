@@ -1,0 +1,69 @@
+/// How long the main loop was held up, and by what. One loop serves the devices, the keyboard and the screen, so
+/// whatever takes long in it is felt as slow typing. On a real computer this is often all there is to go by.
+namespace os.pace
+
+/// A wait that is felt.
+pub const SLOW_MS: u64 = 200
+
+priv const LOGGED_WAITS: u64 = 12
+
+@derive(Copy, Eq, Show)
+pub enum Step {
+    Ports
+    Pointer
+    Screen
+    Journal
+}
+
+pub fn Step.name(this: Step) -> str {
+    match this {
+        .Ports => "USB ports"
+        .Pointer => "pointer"
+        .Screen => "screen"
+        .Journal => "journal"
+    }
+}
+
+/// The longest wait of each step, in the order of `Step`.
+pub const LONGEST: hw.AtomicsU64 = hw.AtomicsU64 { slot: 3065, len: 4 }
+
+pub const SLOW: hw.AtomicU64 = hw.AtomicU64 { slot: 3069 }
+
+pub const USB_START_MS: hw.AtomicU64 = hw.AtomicU64 { slot: 3070 }
+
+pub const READY_MS: hw.AtomicU64 = hw.AtomicU64 { slot: 3071 }
+
+priv const STEPS: [Step; 4] = [.Ports, .Pointer, .Screen, .Journal]
+
+/// Notes that `step` ran from `started` until now.
+pub fn note(step: Step, started: u64) needs { hw.Hw } {
+    let took = os.utils.timer.uptime_ms().saturating_sub(started)
+    for i in 0..STEPS.len() {
+        if STEPS[i] == step && took > LONGEST.at(i).load() {
+            LONGEST.at(i).store(took)
+        }
+    }
+    if took >= SLOW_MS && SLOW.fetch_add(1) < LOGGED_WAITS {
+        os.utils.bootlog.log("PACE: ${step.name()} held up the system for ${took} ms\n")
+    }
+}
+
+/// The step with the longest wait, its time, and how many waits were felt.
+pub fn summary() -> (Step, u64, u64) needs { hw.Hw } {
+    let worst: u64 = 0
+    for i in 1..STEPS.len() {
+        if LONGEST.at(i).load() > LONGEST.at(worst).load() {
+            worst = i
+        }
+    }
+    (STEPS[worst], LONGEST.at(worst).load(), SLOW.load())
+}
+
+/// Milliseconds as seconds with one digit.
+pub fn seconds(ms: u64) -> str {
+    "${ms / 1000}.${ms % 1000 / 100} s"
+}
+
+test "times are easy to read" {
+    assert seconds(0) == "0.0 s" && seconds(1060) == "1.0 s" && seconds(10_449) == "10.4 s"
+}

@@ -20,6 +20,11 @@ pub const HOST_SCAN_BUDGET_MS: u64 = 2_000
 
 pub const HOTPLUG_CONTROL_MS: u64 = 300
 
+/// Limits for asking one hub about its ports, which the keyboard has to wait for.
+pub const HUB_POLL_BUDGET_MS: u64 = 120
+
+pub const HUB_POLL_CONTROL_MS: u64 = 60
+
 priv const HID_BUDGET_MS: u64 = 2_000
 
 priv const STORAGE_BUDGET_MS: u64 = 5_000
@@ -258,8 +263,10 @@ pub fn poll_hotplug() -> bool needs { hw.Hw } {
     if last != 0 && now.saturating_sub(last) < HOTPLUG_INTERVAL_MS {
         return false
     }
-    LAST_HOTPLUG_MS.store(now)
-    HOSTS.with({ mut hosts => os.drivers.usb.hotplug.poll(mut hosts) })
+    let changed = HOSTS.with({ mut hosts => os.drivers.usb.hotplug.poll(mut hosts) })
+    // Counted from the end, so that a slow look at the ports is not followed by the next one at once.
+    LAST_HOTPLUG_MS.store(os.utils.timer.uptime_ms())
+    changed
 }
 
 pub fn log_interrupt_state() needs { hw.Hw } {

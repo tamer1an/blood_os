@@ -147,43 +147,101 @@ pub fn rescan(mut host: os.drivers.usb.host.UsbHost, budget: os.drivers.usb.Budg
     run(mut host, budget, progress, false)
 }
 
+/// A hub that did not answer, and when to ask it again.
+pub struct Quiet {
+    pub key: os.drivers.usb.device.DeviceKey
+    pub failures: u32
+    pub due: u64
+}
+
+pub const QUIET: hw.Lock<Vec<Quiet>> = hw.Lock<Vec<Quiet>> { slot: 3064, key: std.hot.box_key<Vec<Quiet>>() }
+
+priv const QUIET_LIMIT: u64 = 32
+
+priv const QUIET_FIRST_MS: u64 = 2_000
+
+priv const QUIET_DOUBLINGS: u64 = 5
+
+/// How long a hub is left alone after it failed `failures` times in a row: 2 seconds, doubled up to 64.
+pub fn quiet_ms(failures: u32) -> u64 {
+    QUIET_FIRST_MS << std.num.min(failures.saturating_sub(1).to_u64(), QUIET_DOUBLINGS)
+}
+
+priv fn may_ask(key: os.drivers.usb.device.DeviceKey, now: u64) -> bool needs { hw.Hw } {
+    QUIET.with({ mut list => !rs.any(list, { entry => entry.key == key && entry.due > now }) })
+}
+
+priv fn note_answer(key: os.drivers.usb.device.DeviceKey, address: u8, result: Result<(), os.drivers.usb.error.UsbError>) needs { hw.Hw } {
+    let now = os.utils.timer.uptime_ms()
+    QUIET.with({ mut list =>
+        let failures: u32 = match rs.position(list, { entry => entry.key == key }) {
+            .Some(at) => rs.remove(mut list, at).failures
+            .None => 0
+        }
+        if result is .Err(error) {
+            failures = failures.saturating_add(1)
+            os.utils.bootlog.log("USB: hub addr ${address}: no answer (${error}), asked again in ${quiet_ms(failures)} ms\n")
+            if list.len() >= QUIET_LIMIT {
+                let _ = rs.remove(mut list, 0)
+            }
+            list.push(Quiet { key, failures, due: now.saturating_add(quiet_ms(failures)) })
+        }
+    })
+}
+
+/// Looks for devices that came or went. This runs while somebody may be typing, so a hub that does not answer
+/// is asked less and less often.
 pub fn poll(mut host: os.drivers.usb.host.UsbHost, visit: (os.drivers.usb.host.PortEvent) -> ()) needs { hw.Hw } {
     let v1 = host.devices()
     let hubs: Vec<os.drivers.usb.device.UsbDevice> = [x1 for x1 in v1 if (x1).device_class == HUB_CLASS]
     for hub in hubs {
-        if !host.root_port_connected(hub.root_port) {
+        let key = os.drivers.usb.device.DeviceKey.new(host.location(), hub)
+        if !host.root_port_connected(hub.root_port) || !may_ask(key, os.utils.timer.uptime_ms()) {
             continue
         }
-        let target = os.drivers.usb.device.UsbTarget.of(hub)
-        let info: HubInfo = match read_hub_descriptor(mut host, target) {
-            .Ok(info) => info
+        host.set_budget(os.drivers.usb.Budget.after(os.drivers.usb.HUB_POLL_BUDGET_MS).control_sliced(os.drivers.usb.HUB_POLL_CONTROL_MS))
+        let result = poll_hub(mut host, hub, visit)
+        // What comes next, the keyboard's lights for one, has the usual time again.
+        host.set_budget(os.drivers.usb.Budget.after(os.drivers.usb.HOST_SCAN_BUDGET_MS))
+        note_answer(key, hub.address, result)
+    }
+}
+
+priv fn poll_hub(mut host: os.drivers.usb.host.UsbHost, hub: os.drivers.usb.device.UsbDevice, visit: (os.drivers.usb.host.PortEvent) -> ()) -> Result<(), os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    let target = os.drivers.usb.device.UsbTarget.of(hub)
+    let info = read_hub_descriptor(mut host, target)?
+    let base = os.drivers.usb.host.PortLocation { root_port: hub.root_port, path: hub.path() }
+    for port in 1..=info.ports {
+        let status: PortStatus = match read_port_status(mut host, target, port) {
+            .Ok(status) => status
+            // Without an answer the other ports would only cost the same time again.
+            .Err(error) if (error is .Timeout | .Transaction | .NoDevice) => return .Err(error)
             .Err(_) => continue
         }
-        let base = os.drivers.usb.host.PortLocation { root_port: hub.root_port, path: hub.path() }
-        for port in 1..=info.ports {
-            let status: PortStatus = match read_port_status(mut host, target, port) {
-                .Ok(status) => status
-                .Err(_) => continue
+        if status.change & PORT_STATUS_CONNECTION == 0 {
+            continue
+        }
+        let location = base.child(port)
+        let connected = status.connected()
+        if clear_port_changes(mut host, target, port, PORT_STATUS_CONNECTION).is_err() {
+            continue
+        }
+        if connected {
+            let v2 = host.devices()
+            let known = rs.any(v2, { device => device.route.map_or(false, { move route => route.hub_address == hub.address && route.hub_port == port }) })
+            if !known {
+                visit(os.drivers.usb.host.PortEvent.Attached { location })
             }
-            if status.change & PORT_STATUS_CONNECTION == 0 {
-                continue
-            }
-            let location = base.child(port)
-            let connected = status.connected()
-            if clear_port_changes(mut host, target, port, PORT_STATUS_CONNECTION).is_err() {
-                continue
-            }
-            if connected {
-                let v2 = host.devices()
-                let known = rs.any(v2, { device => device.route.map_or(false, { move route => route.hub_address == hub.address && route.hub_port == port }) })
-                if !known {
-                    visit(os.drivers.usb.host.PortEvent.Attached { location })
-                }
-            } else {
-                visit(os.drivers.usb.host.PortEvent.Removed { location })
-            }
+        } else {
+            visit(os.drivers.usb.host.PortEvent.Removed { location })
         }
     }
+    .Ok(())
+}
+
+test "a silent hub is asked less and less often" {
+    assert quiet_ms(1) == 2_000 && quiet_ms(2) == 4_000
+    assert quiet_ms(6) == 64_000 && quiet_ms(std.u32.MAX) == 64_000
 }
 
 priv fn run(

@@ -62,6 +62,7 @@ pub enum State {
     WaitKey
     WaitPointer
     NoDriver
+    Slow
 }
 
 pub fn State.message(this: State) -> common.i18n.Msg {
@@ -73,6 +74,7 @@ pub fn State.message(this: State) -> common.i18n.Msg {
         .WaitKey => .HwPressKey
         .WaitPointer => .HwMovePointer
         .NoDriver => .HwNoDriver
+        .Slow => .HwSlow
     }
 }
 
@@ -80,7 +82,7 @@ priv fn State.style(this: State) -> common.style.Style {
     match this {
         .Works => .Success
         .Found => .Dir
-        .Failed => .Error
+        .Failed | .Slow => .Error
         .Missing | .NoDriver => .Muted
         .WaitKey | .WaitPointer => .Accent
     }
@@ -144,6 +146,10 @@ pub fn lines(vfs: os.fs.vfs.VfsManager, lang: common.i18n.Lang) -> Vec<(str, com
     out.push(row(.HwMemory, .Works, "${usable >> 20} / ${total >> 20} MB", lang))
     let clock = os.utils.cmos.now()
     out.push(row(.HwClock, if clock.is_some() { .Works } else { .Missing }, if os.utils.timer.tsc_hz() is .Some(hz) { "TSC ${hz / 1_000_000} MHz" } else { "" }, lang))
+    out.push(row(.HwStart, .Works, "${os.pace.seconds(os.pace.READY_MS.load())}, USB ${os.pace.seconds(os.pace.USB_START_MS.load())}", lang))
+    let (step, longest, slow) = os.pace.summary()
+    let waits = if slow > 0 { ", ${slow} x over ${os.pace.SLOW_MS} ms" } else { "" }
+    out.push(row(.HwResponse, if longest >= os.pace.SLOW_MS { .Slow } else { .Works }, "max ${longest} ms (${step.name()})${waits}", lang))
     drive_rows(mut out, vfs, lang)
     let usb = os.drivers.usb.dashboard_stats()
     let usb_state: State = if usb.controllers.is_empty() { .Missing } else if usb.devices > 0 { .Works } else { .Found }

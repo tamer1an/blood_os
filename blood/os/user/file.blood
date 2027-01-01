@@ -113,9 +113,14 @@ pub const TABLE: hw.Locks<FileTable> = hw.Locks<FileTable> { slot: 475, len: 32,
 
 pub const FS: hw.Locks<os.fs.context.FsContext> = hw.Locks<os.fs.context.FsContext> { slot: 507, len: 32, key: std.hot.box_key<os.fs.context.FsContext>() }
 
-/// The running program's folder.
+/// The folder of the running program. One that was started before any drive was found has none, and gets the
+/// system's as soon as there is one.
 pub fn context() -> os.fs.context.FsContext needs { hw.Hw } {
-    FS.at(os.cpu_.current()).get()
+    let own = FS.at(os.cpu_.current()).get()
+    if own == os.fs.context.FsContext.default() && os.fs.vfs.shared() is .Some(vfs) && vfs.partition_of(own).is_none() {
+        return vfs.current_context()
+    }
+    own
 }
 
 pub fn set_context(move next: os.fs.context.FsContext) needs { hw.Hw } {

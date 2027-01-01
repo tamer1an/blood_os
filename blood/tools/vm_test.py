@@ -17,6 +17,7 @@ from PIL import Image
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 import test_model as tiny_model
 from net_peer import MAC, Peer
+from usb_peer import Peer as UsbPeer
 from vm import KVM, Machine
 
 OUT = Path(sys.argv[1])
@@ -535,6 +536,67 @@ def test_hotplug():
         time.sleep(1)
         m.shot("removed")
         healthy(m)
+
+
+def test_silent_hub():
+    """A hub that stops answering must not hold up the keyboard: every letter arrives, once and soon."""
+    path = disk("silenthub")
+    hub = UsbPeer(OUT / "vm", "hub")
+    args = ["-device", "qemu-xhci,id=xhci", "-device", "usb-kbd,bus=xhci.0", *hub.arguments(),
+            *drive(path, "d0"), "-device", "nvme,serial=BLOODOS,drive=d0"]
+    with Machine(OUT, "silenthub", args) as m:
+        m.wait("BOOT: journal enabled")
+        hub.plug()
+        m.wait("USER: prompt")
+        assert "class 0x09" in m.text(), "the hub was not found"
+        hub.silent = True
+        time.sleep(3)
+        names = ["reboot", "balloon", "kraplia"]
+        started = time.monotonic()
+        for name in names:
+            m.type(f"mkdir {name}\n")
+            time.sleep(0.3)
+        print(f"     typed in {time.monotonic() - started:.1f} s, {hub.unanswered} request(s) without an answer")
+        time.sleep(1)
+        m.shot("typed")
+        command(m, "hwtest", 2)
+        m.shot("hwtest")
+        healthy(m)
+        command(m, "shutdown", 0)
+        m.process.wait(60)
+    waits = [int(line.split()[-2]) for line in m.text().splitlines() if line.startswith("PACE: USB ports")]
+    assert max(waits, default=0) < 500, waits
+    listing = run("mdir", "-b", "-i", path).lower().split()
+    assert all(f"::/{name}/" in listing for name in names), listing
+
+
+def test_slow_stick():
+    """The boot stick does not answer while the kernel looks for drives, as some do. It is found a little later, and
+    what was typed in the meantime is not lost, although every try holds up the kernel for half a second."""
+    path = stick("slowstick")
+    script = UsbPeer(OUT / "vm", "disk", image=path)
+    args = ["-device", "qemu-xhci,id=xhci", "-device", "usb-kbd,bus=xhci.0", *script.arguments()]
+    letters = "abcdefghijklmnopqrstuvwxyz0123456789"
+    with Machine(OUT, "slowstick", args) as m:
+        script.plug()
+        m.wait("BOOT: journal enabled", 120)
+        script.silent = True
+        m.wait("USER: prompt", 90)
+        assert script.unanswered, "nobody asked the drive"
+        m.type(f"write typed.txt {letters}")
+        m.shot("without")
+        script.silent = False
+        m.wait("started from USB 1: Verdict.BootOnly", 30)
+        time.sleep(3)
+        m.shot("found")
+        command(m, "", 2)
+        healthy(m)
+        command(m, "shutdown", 0)
+        m.process.wait(60)
+    image = f"{path}@@{ESP_START * 512}"
+    typed = run("mtype", "-i", image, "::/typed.txt").strip()
+    assert typed == letters, typed
+    assert "SAFE:" in run("mtype", "-i", image, "::/BOOT.LOG")
 
 
 def test_foreign_volumes():
