@@ -31,5 +31,8 @@
 - [x] Slow boot stick is never asked again: reproduced in QEMU, fixed, `slow_stick`
 - [x] Name the longest wait in `hwtest`, so that a photo is enough
 - [x] Tried and dropped: keyboard idle rate 0. No difference in typing during waits of 0.3 to 1 s
-- [ ] Start 0.2.1 on the same PC, run `hwtest`, keep the photo, `BOOT.LOG` and `HWTEST.TXT`
+- [x] Start 0.2.1 on the same PC (17:00): typing is quick
+- [ ] The stick holds `BLOODOS.LOG` from that start, but no `BOOT.LOG` or `HWTEST.TXT`: the kernel most likely still
+  does not recognize it. Needed: photos of `hwtest`, and of `usb` and `log` in the recovery console
+- [ ] GGUF: version 1 passes the version check but has 32-bit counts; refuse it by name (same in the original)
 - [ ] Noticed: USB 3 hubs need descriptor type 0x2A, and the xHCI slot context does not get its hub flag

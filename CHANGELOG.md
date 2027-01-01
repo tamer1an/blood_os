@@ -5,7 +5,7 @@ The newest version is on top. The history of Mind OS, which Blood OS is a port o
 
 ## 0.2.1
 
-- The first start on a real computer, a desktop PC: screen, USB keyboard and mouse, `help` and `reboot` worked. Typing was slow there and the stick was not recognized as the boot drive; the next two points are about that and still have to be tried on that computer.
+- The first start on a real computer, a desktop PC: screen, USB keyboard and mouse, `help` and `reboot` worked. Typing was slow there and the stick was not recognized as the boot drive; the next two points are about that. Tried there later the same day: typing is quick now, but the stick still got no `BOOT.LOG`.
 - Typing stays quick in QEMU when a USB hub stops answering: it is asked briefly, and then less and less often.
 - A USB drive that is slow to wake up is tried again for about 12 seconds, and the screen says so when the boot stick turns up.
 - `hwtest` shows how long the start took and what held up the system.

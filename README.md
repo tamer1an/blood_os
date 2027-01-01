@@ -49,9 +49,9 @@ The full list is in [FEATURES.md](FEATURES.md). It is not a replacement for Linu
 
 ## What it was tested on
 
-**QEMU with OVMF firmware, and one short start on a real computer.**
+**QEMU with OVMF firmware, and two short starts on one real computer.**
 
-On 1 January 2027 version 0.2.0 started from a USB stick on a desktop PC with MSI firmware. A 98-second video shows the screen, a USB keyboard, the mouse pointer, `help` and `reboot` working. Two things went wrong: typed letters came late or got lost, and the stick was not recognized as the boot drive, so no log could be saved. Version 0.2.1 deals with causes that give the same picture in QEMU. Whether they were the causes on that PC is not known yet. Files, programs, network and AI models have not been tried on real hardware.
+On 1 January 2027 version 0.2.0 started from a USB stick on a desktop PC with MSI firmware. A 98-second video shows the screen, a USB keyboard, the mouse pointer, `help` and `reboot` working. Two things went wrong: typed letters came late or got lost, and the stick was not recognized as the boot drive, so no log could be saved. Version 0.2.1, started on the same PC that day, no longer lags. The stick then held the log of the UEFI stage but not `BOOT.LOG`, so the kernel most likely still does not recognize it. Files, programs, network and AI models have not been tried on real hardware.
 
 | Check | Where |
 |---|---|
@@ -83,7 +83,7 @@ blood/tools/dev make -C blood test     # unit tests
 blood/tools/dev make -C blood vm-test  # uses the system in QEMU; takes long
 ```
 
-The computer needs a 64-bit Intel or AMD processor and UEFI; Secure Boot has to be off, because the file is not signed. On a real computer, start it from a stick: it is then in safe test mode and writes only to that stick. Nobody has tried this on a real computer yet, so unplug disks you need if you can. `hwtest` shows what was found and saves it to the stick as `HWTEST.TXT`; `safe off` in the recovery console ends the protection.
+The computer needs a 64-bit Intel or AMD processor and UEFI; Secure Boot has to be off, because the file is not signed. On a real computer, start it from a stick: it is then in safe test mode and writes only to that stick. It has been started on one real computer only, so unplug disks you need if you can. `hwtest` shows what was found and saves it to the stick as `HWTEST.TXT`; `safe off` in the recovery console ends the protection.
 
 `install <drive>` copies the system to an existing EFI partition as `\EFI\BloodOS\BOOTX64.EFI` and adds a boot entry; `uninstall <drive>` removes both. It lives next to Mind OS without touching it.
 

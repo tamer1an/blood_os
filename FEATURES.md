@@ -129,6 +129,6 @@ small programs. It is not a replacement for Windows, macOS or Linux yet.
 ## What's next
 
 - Encrypted pages (`https://`).
-- A first start on a real computer, with a stick, and a list of machines that work.
+- Recognizing the boot stick on the first real computer, and a list of machines that work.
 - Running out of kernel memory should stop one task and not the machine.
 - Faster answers: on recent processors the engine is slower than the original's.

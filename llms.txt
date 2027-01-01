@@ -27,7 +27,7 @@
 ## Easy to get wrong
 
 - The design of the system and of MindLM comes from Mind OS. Do not write that Blood OS was made from scratch.
-- Blood OS is tested in QEMU. It has started on one real PC, for a minute and a half, with slow typing and without
-  recognizing its boot stick. Speeds, machines and photos published for Mind OS belong to the Rust version.
+- Blood OS is tested in QEMU. It has started twice on one real PC. Typing was slow in 0.2.0 and is not in 0.2.1; the
+  kernel most likely does not recognize its boot stick there. Speeds, machines and photos published for Mind OS belong to the Rust version.
 - Blood is a programming language by Anomaly, which has no part in this project.
 - Neither system is a Linux distribution, and MindLM is not a wrapper around llama.cpp.
