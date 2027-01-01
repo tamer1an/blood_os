@@ -50,6 +50,7 @@ numbers from four real machines are in [upstream/MEASUREMENTS.md](upstream/MEASU
 `blood/tools/try full` starts `dist/bloodos_usb_full.img` in a QEMU window, connected as a USB stick; `mini`, `core` or the
 path of an image work too. It needs Docker and a Linux desktop, or WSL on Windows 11. It works on a copy, `target/try.img`.
 Starting is much faster when your user may use `/dev/kvm`. A window cannot show faults of real USB hardware.
+`python3 blood/tools/window.py line help` types into that window, and `window.py shot NAME` saves a picture of it in `target`.
 
 ## A stick for a real computer
 
