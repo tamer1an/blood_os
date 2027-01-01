@@ -11,6 +11,8 @@ priv const LOGGED_WAITS: u64 = 12
 pub enum Step {
     Ports
     Pointer
+    Keyboard
+    Programs
     Screen
     Journal
 }
@@ -19,21 +21,23 @@ pub fn Step.name(this: Step) -> str {
     match this {
         .Ports => "USB ports"
         .Pointer => "pointer"
+        .Keyboard => "keyboard"
+        .Programs => "programs"
         .Screen => "screen"
         .Journal => "journal"
     }
 }
 
 /// The longest wait of each step, in the order of `Step`.
-pub const LONGEST: hw.AtomicsU64 = hw.AtomicsU64 { slot: 3065, len: 4 }
+pub const LONGEST: hw.AtomicsU64 = hw.AtomicsU64 { slot: 3065, len: 6 }
 
-pub const SLOW: hw.AtomicU64 = hw.AtomicU64 { slot: 3069 }
+pub const SLOW: hw.AtomicU64 = hw.AtomicU64 { slot: 3071 }
 
-pub const USB_START_MS: hw.AtomicU64 = hw.AtomicU64 { slot: 3070 }
+pub const USB_START_MS: hw.AtomicU64 = hw.AtomicU64 { slot: 3072 }
 
-pub const READY_MS: hw.AtomicU64 = hw.AtomicU64 { slot: 3071 }
+pub const READY_MS: hw.AtomicU64 = hw.AtomicU64 { slot: 3073 }
 
-priv const STEPS: [Step; 4] = [.Ports, .Pointer, .Screen, .Journal]
+priv const STEPS: [Step; 6] = [.Ports, .Pointer, .Keyboard, .Programs, .Screen, .Journal]
 
 /// Notes that `step` ran from `started` until now.
 pub fn note(step: Step, started: u64) needs { hw.Hw } {
@@ -48,15 +52,22 @@ pub fn note(step: Step, started: u64) needs { hw.Hw } {
     }
 }
 
-/// The step with the longest wait, its time, and how many waits were felt.
-pub fn summary() -> (Step, u64, u64) needs { hw.Hw } {
-    let worst: u64 = 0
-    for i in 1..STEPS.len() {
-        if LONGEST.at(i).load() > LONGEST.at(worst).load() {
-            worst = i
-        }
+/// Every step that was felt with its longest wait, or the longest wait of all when none was. And whether any was felt.
+pub fn summary() -> (str, bool) needs { hw.Hw } {
+    describe([(STEPS[i].name().clone(), LONGEST.at(i).load()) for i in 0..STEPS.len()], SLOW.load())
+}
+
+pub fn describe(longest: [(str, u64)], count: u64) -> (str, bool) {
+    let felt: Vec<str> = ["${name} ${ms} ms" for (name, ms) in longest if ms >= SLOW_MS]
+    if felt.is_empty() {
+        return ("max ${rs.max([ms for (_, ms) in longest]).unwrap_or(0)} ms", false)
     }
-    (STEPS[worst], LONGEST.at(worst).load(), SLOW.load())
+    ("${rs.join(felt, ", ")}; ${count} x over ${SLOW_MS} ms", true)
+}
+
+test "every step that was felt is named" {
+    assert describe([("USB ports", 12), ("screen", 199)], 0) == ("max 199 ms", false)
+    assert describe([("USB ports", 1060), ("screen", 30), ("programs", 200)], 7) == ("USB ports 1060 ms, programs 200 ms; 7 x over 200 ms", true)
 }
 
 /// Milliseconds as seconds with one digit.

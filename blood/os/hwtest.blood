@@ -147,9 +147,8 @@ pub fn lines(vfs: os.fs.vfs.VfsManager, lang: common.i18n.Lang) -> Vec<(str, com
     let clock = os.utils.cmos.now()
     out.push(row(.HwClock, if clock.is_some() { .Works } else { .Missing }, if os.utils.timer.tsc_hz() is .Some(hz) { "TSC ${hz / 1_000_000} MHz" } else { "" }, lang))
     out.push(row(.HwStart, .Works, "${os.pace.seconds(os.pace.READY_MS.load())}, USB ${os.pace.seconds(os.pace.USB_START_MS.load())}", lang))
-    let (step, longest, slow) = os.pace.summary()
-    let waits = if slow > 0 { ", ${slow} x over ${os.pace.SLOW_MS} ms" } else { "" }
-    out.push(row(.HwResponse, if longest >= os.pace.SLOW_MS { .Slow } else { .Works }, "max ${longest} ms (${step.name()})${waits}", lang))
+    let (waits, felt) = os.pace.summary()
+    out.push(row(.HwResponse, if felt { .Slow } else { .Works }, waits, lang))
     drive_rows(mut out, vfs, lang)
     let usb = os.drivers.usb.dashboard_stats()
     let usb_state: State = if usb.controllers.is_empty() { .Missing } else if usb.devices > 0 { .Works } else { .Found }
