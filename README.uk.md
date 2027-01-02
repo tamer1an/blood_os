@@ -26,7 +26,7 @@
 | Автор | **Андрій Дякун**, автор, архітектор і єдиний розробник Mind OS та MindLM ([ORCID](https://orcid.org/0009-0001-5573-1885)) | **Андрій Трибиненко** ([ORCID](https://orcid.org/0009-0008-6762-3671)) |
 | Робота | Ідея, архітектура, усі можливості, рушій інференсу, вимірювання на справжніх машинах | Переклад на Blood, шар, завдяки якому Blood працює без операційної системи, зміни для безпеки, тести в QEMU, назва й вигляд |
 | Репозиторій | [AndriiDiakun/mind_os](https://github.com/AndriiDiakun/mind_os) | [tamer1an/blood_os](https://github.com/tamer1an/blood_os) |
-| Як цитувати | [10.5281/zenodo.25729381](https://doi.org/10.5281/zenodo.25729381) (1.1.0), [10.5281/zenodo.25349303](https://doi.org/10.5281/zenodo.25349303) (усі версії) | [10.5281/zenodo.25887076](https://doi.org/10.5281/zenodo.25887076) (0.3.0), [10.5281/zenodo.25876509](https://doi.org/10.5281/zenodo.25876509) (звіт), [CITATION.cff](CITATION.cff) |
+| Як цитувати | [10.5281/zenodo.25729381](https://doi.org/10.5281/zenodo.25729381) (1.1.0), [10.5281/zenodo.25349303](https://doi.org/10.5281/zenodo.25349303) (усі версії) | [10.5281/zenodo.25901347](https://doi.org/10.5281/zenodo.25901347) (0.5.0), [10.5281/zenodo.25901348](https://doi.org/10.5281/zenodo.25901348) (звіт), [CITATION.cff](CITATION.cff) |
 
 Порт відповідає Mind OS 1.1.0. Його написано у грудні 2026 року за допомогою Claude Code, ШІ-помічника для програмування.
 

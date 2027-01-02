@@ -16,8 +16,8 @@ type: software
 license: GPL-3.0-only
 repository-code: "https://github.com/tamer1an/blood_os"
 url: "https://github.com/tamer1an/blood_os"
-version: 0.3.0
-doi: 10.5281/zenodo.25887076
+version: 0.5.0
+doi: 10.5281/zenodo.25901347
 date-released: 2027-01-02
 keywords:
   - operating system
@@ -37,7 +37,7 @@ references:
         orcid: "https://orcid.org/0009-0008-6762-3671"
     year: 2027
     license: CC-BY-4.0
-    doi: 10.5281/zenodo.25876509
+    doi: 10.5281/zenodo.25901348
     notes: "Technical report on this port, not peer-reviewed."
   - type: software
     title: Mind OS
