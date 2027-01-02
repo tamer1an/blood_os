@@ -47,7 +47,15 @@ class Machine:
                 raise RuntimeError("QEMU did not start")
             time.sleep(0.05)
         self.socket = socket.socket(socket.AF_UNIX)
-        self.socket.connect(str(qmp))
+        # The file is there a moment before QEMU listens on it.
+        while True:
+            try:
+                self.socket.connect(str(qmp))
+                break
+            except ConnectionRefusedError:
+                if self.process.poll() is not None:
+                    raise
+                time.sleep(0.05)
         self.stream = self.socket.makefile("rw")
         self.stream.readline()
         self.call("qmp_capabilities")

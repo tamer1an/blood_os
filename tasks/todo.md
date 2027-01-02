@@ -35,7 +35,8 @@
 - [ ] Find out why the guest's kernel crashed twice while starting, see ADR 0007; `linux_test.py often` keeps the evidence
 - [ ] Try it on a real PC: VT-x on in the firmware, 1.2 GB stick, wired USB adapter
 - [x] AMD processors (SVM), on QEMU's imitation of one: test `amd` (ADR 0009)
-- [ ] Linux inside on a real AMD processor, the Steam Deck
+- [ ] Linux inside on a real AMD processor, the Steam Deck: the owner saw the system work there on 2 January 2027; `HWTEST.TXT` and `BOOT.LOG` of that start are still to be saved
+- [ ] Two processors can mix their lines on the serial port (the wait in `os/utils/serial.blood` is short on purpose), so a test may miss a mark: seen once, in `lan`
 - [ ] Not planned yet: more than one virtual CPU, containers inside Linux
 
 ## Home Assistant inside Linux (0.5.0), see spec/SPEC-home.md
