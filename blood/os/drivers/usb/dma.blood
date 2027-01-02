@@ -14,6 +14,13 @@ pub fn DmaMemory.new(pages: u64) -> Option<DmaMemory> needs { hw.Hw } {
     .Some(DmaMemory { phys_base: base })
 }
 
+/// Memory for transfers of up to 64 KiB. One of them may not reach over a multiple of 64 KiB (xHCI 6.4.1), which
+/// QEMU does not mind and real controllers do.
+pub fn DmaMemory.for_transfers(pages: u64) -> Option<DmaMemory> needs { hw.Hw } {
+    let base = hw.Hw.dma_alloc(pages * DMA_PAGE_BYTES, 64 * 1024)
+    if base == 0 { .None } else { .Some(DmaMemory { phys_base: base }) }
+}
+
 pub fn DmaMemory.page(this: DmaMemory, index: u64) -> u64 {
     this.phys_base + index * DMA_PAGE_BYTES
 }

@@ -25,6 +25,7 @@ pub enum Msg {
     HelpCat
     HelpLang
     HelpTheme
+    HelpRotate
     HelpMem
     HelpPaging
     PagingTitle
@@ -146,6 +147,9 @@ pub enum Msg {
     LangNow
     BadTheme
     ThemeNowPrefix
+    TurnNowPrefix
+    TurnNotKept
+    UsageRotate
     UnknownCommand
     RebootMsg
     RebootRecoveryMsg
@@ -167,6 +171,33 @@ pub enum Msg {
     HelpNet
     HelpPing
     HelpGet
+    HelpLinux
+    HelpLogin
+    LinuxStarting
+    LinuxGone
+    LinuxLockHint
+    LinuxKeyHint
+    LinuxNoVtx
+    LinuxVtxOff
+    LinuxVtxOld
+    LinuxNoFiles
+    LinuxBadFile
+    LinuxNoMemory
+    LinuxFailed
+    LinuxReady
+    LinuxIsOff
+    LinuxIsOn
+    LinuxStopping
+    LinuxStopped
+    LinuxPassword
+    LinuxPasswordHint
+    LinuxAddress
+    LinuxHasNet
+    LinuxNoNet
+    LoginOn
+    LoginOff
+    LoginNoPassword
+    UsageLogin
     UsageNet
     UsagePing
     UsageGet
@@ -217,6 +248,7 @@ pub enum Msg {
     HwKeyboard
     HwPointer
     HwNetwork
+    HwVirtual
     HwProtected
     HwBootDrive
     BootDiagTitle
@@ -561,6 +593,13 @@ pub fn text(msg: Msg, lang: Lang) -> str {
                 "тема термінала: toon або classic"
             } else {
                 "Terminal theme: toon or classic"
+            }
+        }
+        Msg.HelpRotate => {
+            if uk {
+                "повернути зображення на екрані"
+            } else {
+                "Turn the picture on the screen"
             }
         }
         Msg.HelpMem => {
@@ -1410,6 +1449,27 @@ pub fn text(msg: Msg, lang: Lang) -> str {
                 "Theme: "
             }
         }
+        Msg.TurnNowPrefix => {
+            if uk {
+                "Поворот зображення за годинниковою стрілкою, градусів: "
+            } else {
+                "Picture turned clockwise, degrees: "
+            }
+        }
+        Msg.TurnNotKept => {
+            if uk {
+                "Це діє до перезапуску: завантажувальний диск не зберіг вибір."
+            } else {
+                "This lasts until the restart: the boot drive could not keep it."
+            }
+        }
+        Msg.UsageRotate => {
+            if uk {
+                "Використання: rotate right, left, flip або 0, 90, 180, 270"
+            } else {
+                "Usage: rotate right, left, flip or 0, 90, 180, 270"
+            }
+        }
         Msg.UnknownCommand => {
             if uk {
                 "Невідома команда. Введи 'help' для списку команд."
@@ -1723,6 +1783,195 @@ pub fn text(msg: Msg, lang: Lang) -> str {
                 "перевірити, чи відповідає комп'ютер"
             } else {
                 "check whether a computer answers"
+            }
+        }
+        Msg.HelpLogin => {
+            if uk {
+                "відкривати Blood OS лише після входу"
+            } else {
+                "open Blood OS only after signing in"
+            }
+        }
+        Msg.LinuxStarting => {
+            if uk {
+                "Linux запускається"
+            } else {
+                "Linux is starting"
+            }
+        }
+        Msg.LinuxGone => {
+            if uk {
+                "Linux зупинився"
+            } else {
+                "Linux has stopped"
+            }
+        }
+        Msg.LinuxLockHint => {
+            if uk {
+                "Увійдіть, щоб відкрити Blood OS. Відновлення: F11 під час запуску"
+            } else {
+                "Sign in to open Blood OS. Recovery: F11 at the start"
+            }
+        }
+        Msg.LinuxKeyHint => {
+            if uk {
+                "Ctrl+Alt+B повертає до Blood OS"
+            } else {
+                "Ctrl+Alt+B returns to Blood OS"
+            }
+        }
+        Msg.LinuxNoVtx => {
+            if uk {
+                "Linux потребує Intel VT-x або AMD-V, яких цей процесор не має."
+            } else {
+                "Linux needs Intel VT-x or AMD-V, and this CPU has neither."
+            }
+        }
+        Msg.LinuxVtxOff => {
+            if uk {
+                "Віртуалізацію вимкнено. Увімкніть її в налаштуваннях прошивки (Virtualization Technology, на AMD також SVM Mode)."
+            } else {
+                "Virtualisation is switched off. Turn it on in the firmware settings (Virtualization Technology, on AMD also SVM Mode)."
+            }
+        }
+        Msg.LinuxVtxOld => {
+            if uk {
+                "Linux потребує новішої віртуалізації, ніж має цей процесор."
+            } else {
+                "Linux needs newer virtualisation than this CPU has."
+            }
+        }
+        Msg.LinuxNoFiles => {
+            if uk {
+                "На цьому диску немає Linux: теки LINUX немає або вона неповна. Вона є в образі linux."
+            } else {
+                "This disk has no Linux: the folder LINUX is missing or incomplete. The image linux has it."
+            }
+        }
+        Msg.LinuxBadFile => {
+            if uk {
+                "Файл Linux не читається або пошкоджений"
+            } else {
+                "A file of Linux cannot be read or is damaged"
+            }
+        }
+        Msg.LinuxNoMemory => {
+            if uk {
+                "Для Linux бракує вільної памʼяті."
+            } else {
+                "There is not enough free memory for Linux."
+            }
+        }
+        Msg.LinuxFailed => {
+            if uk {
+                "Віртуальна машина зупинилася з помилкою"
+            } else {
+                "The virtual machine stopped with an error"
+            }
+        }
+        Msg.LinuxReady => {
+            if uk {
+                "Linux готовий. Команда linux показує його екран, Ctrl+Alt+B повертає назад."
+            } else {
+                "Linux is ready. The command linux shows its screen, Ctrl+Alt+B returns."
+            }
+        }
+        Msg.LinuxIsOff => {
+            if uk {
+                "Linux вимкнено. Його запускає команда linux."
+            } else {
+                "Linux is off. The command linux starts it."
+            }
+        }
+        Msg.LinuxIsOn => {
+            if uk {
+                "Linux працює."
+            } else {
+                "Linux is running."
+            }
+        }
+        Msg.LinuxStopping => {
+            if uk {
+                "Linux завершує роботу"
+            } else {
+                "Linux is shutting down"
+            }
+        }
+        Msg.LinuxStopped => {
+            if uk {
+                "Linux вимкнено."
+            } else {
+                "Linux is off now."
+            }
+        }
+        Msg.LinuxPassword => {
+            if uk {
+                "Вхід: користувач admin, пароль"
+            } else {
+                "Sign-in: user admin, password"
+            }
+        }
+        Msg.LinuxPasswordHint => {
+            if uk {
+                "Запишіть його, більше він не показується. Команда linux password створить новий."
+            } else {
+                "Write it down, it is not shown again. The command linux password makes a new one."
+            }
+        }
+        Msg.LinuxAddress => {
+            if uk {
+                "Відкрито для локальної мережі"
+            } else {
+                "Open to the local network"
+            }
+        }
+        Msg.LinuxNoNet => {
+            if uk {
+                "Linux без мережі. Щоб дати її: net on, linux stop, linux."
+            } else {
+                "Linux has no network. To give it one: net on, linux stop, linux."
+            }
+        }
+        Msg.LinuxHasNet => {
+            if uk {
+                "Мережевим адаптером зараз користується Linux. Щоб виконати цю команду, зупиніть його: linux stop."
+            } else {
+                "Linux uses the network adapter now. Stop it with linux stop to use this command."
+            }
+        }
+        Msg.LoginOn => {
+            if uk {
+                "З наступного запуску Blood OS відкриватиметься лише після входу."
+            } else {
+                "From the next start Blood OS opens only after signing in."
+            }
+        }
+        Msg.LoginOff => {
+            if uk {
+                "Blood OS відкривається без входу."
+            } else {
+                "Blood OS opens without a sign-in."
+            }
+        }
+        Msg.LoginNoPassword => {
+            if uk {
+                "Спочатку один раз запустіть linux: пароля ще немає."
+            } else {
+                "Start linux once first: there is no password yet."
+            }
+        }
+        Msg.UsageLogin => {
+            if uk {
+                "Використання: login [on|off]"
+            } else {
+                "Usage: login [on|off]"
+            }
+        }
+        Msg.HelpLinux => {
+            if uk {
+                "запустити Linux усередині Blood OS"
+            } else {
+                "run Linux inside Blood OS"
             }
         }
         Msg.HelpGet => {
@@ -2080,6 +2329,13 @@ pub fn text(msg: Msg, lang: Lang) -> str {
                 "Мережа"
             } else {
                 "Network"
+            }
+        }
+        Msg.HwVirtual => {
+            if uk {
+                "Вірт. ПК"
+            } else {
+                "Virtual PC"
             }
         }
         Msg.HwProtected => {

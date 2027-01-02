@@ -6,6 +6,8 @@ priv const FILE_CHUNK: u64 = 64 * 1024
 
 priv const MAX_WRITE: u64 = 64 * 1024
 
+priv const DISK_MAX: u64 = 128 * 1024
+
 priv const INFO_MAX: u64 = 16 * 1024
 
 priv const MAP_FILL_MAX: u64 = 4 * 1024 * 1024
@@ -190,6 +192,8 @@ priv fn dispatch(c: os.user.context.UserContext) -> Outcome needs { hw.Hw } {
         os.user.abi.SYS_INFO => answer(sys_info(c.rdi, c.rsi, c.rdx))
         os.user.abi.SYS_DRIVE => guarded(os.user.cap.CAP_SYS_MOUNT, { => answer(sys_drive(c.rdi, c.rsi, c.rdx, c.r10)) })
         os.user.abi.SYS_NET => guarded(os.user.cap.CAP_NET, { => with_interrupts({ => answer(sys_net(c.rdi, c.rsi, c.rdx)) }) })
+        os.user.abi.SYS_VM => guarded(os.user.cap.CAP_VM, { => answer(sys_vm(c.rdi, c.rsi, c.rdx, c.r10)) })
+        os.user.abi.SYS_DISK => guarded(os.user.cap.CAP_VM, { => with_interrupts({ => answer(sys_disk(c.rdi & 0xFF, c.rdi >> 8, c.rsi, c.rdx, c.r10)) }) })
         os.user.abi.SYS_EXEC => leave_with_path(c, { p => .Exec(p.clone()) })
         os.user.abi.SYS_EDIT => leave_with_path(c, { p => .Edit(p.clone()) })
         os.user.abi.SYS_PAGER => leave_with_path(c, { p => .Pager(p.clone()) })
@@ -260,6 +264,166 @@ priv fn sys_net(op: u64, pointer: u64, len: u64) -> Result<u64, u64> needs { hw.
             }
             os.drivers.usb.net.set_notes(bytes)
             .Ok(0)
+        }
+        _ => .Err(os.user.abi.EINVAL)
+    }
+}
+
+/// The virtual machine. Running and resting are called with interrupts off and take care of them on their own.
+priv fn sys_vm(op: u64, a: u64, b: u64, c: u64) -> Result<u64, u64> needs { hw.Hw } {
+    match op {
+        os.user.abi.VM_SUPPORT => return .Ok(os.vm.vcpu.support())
+        os.user.abi.VM_CLOCK => return .Ok(os.utils.timer.tsc_hz() ?? 0)
+        os.user.abi.VM_IDLE => {
+            os.vm.vcpu.idle(a)
+            return .Ok(0)
+        }
+        os.user.abi.VM_LOG => {
+            if b > FILE_CHUNK {
+                return .Err(os.user.abi.EINVAL)
+            }
+            let text: Vec<u8> = Vec.filled(b, 0u8)
+            checked(os.user.memory.read_user(a, mut text))?
+            os.utils.serial.write_str(std.text.from_utf8_lossy(text))
+            return .Ok(b)
+        }
+        os.user.abi.VM_INPUT => {
+            let events = os.vm.input.take(std.num.min(b, 128))
+            let bytes: Vec<u8> = Vec.new()
+            for e in events {
+                bytes.push_u64_le(e)
+            }
+            checked(os.user.memory.write_user(a, bytes))?
+            return .Ok(events.len())
+        }
+        os.user.abi.VM_STATE => {
+            if a <= os.vm.screen.READY {
+                os.vm.screen.set_state(a)
+                os.utils.bootlog.log("VM: linux state ${a}\n")
+            }
+            return .Ok(os.vm.screen.state() | rs.bool_u64(os.vm.screen.front()) << 8 | rs.bool_u64(os.vm.screen.locked()) << 9)
+        }
+        os.user.abi.VM_FRONT => {
+            os.vm.screen.show(a != 0)
+            return .Ok(0)
+        }
+        os.user.abi.VM_SEND => {
+            if a > 1 || c > os.vm.post.MESSAGE_MAX {
+                return .Err(os.user.abi.EINVAL)
+            }
+            let message: Vec<u8> = Vec.filled(c, 0u8)
+            checked(os.user.memory.read_user(b, mut message))?
+            return if os.vm.post.send(a, message) { .Ok(0) } else { .Err(os.user.abi.EBUSY) }
+        }
+        os.user.abi.VM_TAKE => {
+            if a > 1 || c < os.vm.post.MESSAGE_MAX {
+                return .Err(os.user.abi.EINVAL)
+            }
+            checked(os.user.memory.validate_user(b, os.vm.post.MESSAGE_MAX, true))?
+            let .Some(message) = os.vm.post.take(a) else {
+                return .Err(os.user.abi.ENOENT)
+            }
+            checked(os.user.memory.write_user(b, message))?
+            return .Ok(message.len())
+        }
+        os.user.abi.VM_SIGNED_IN => {
+            if os.vm.screen.signed_in() {
+                os.utils.bootlog.log("VM: signed in, the system is open\n")
+            }
+            return .Ok(0)
+        }
+        os.user.abi.VM_LOGIN => {
+            hw.Hw.sti()
+            let done: Result<(), os.fs.error.FsError> = if a <= 1 { os.vm.screen.choose_login(a == 1) } else { .Ok(()) }
+            let on = os.vm.screen.login_chosen()
+            hw.Hw.cli()
+            done.map_err({ move e => os.user.file.fs_errno(e) })?
+            return .Ok(rs.bool_u64(on))
+        }
+        os.user.abi.VM_TIME => {
+            let .Some(t) = os.utils.cmos.now() else {
+                return .Ok(0)
+            }
+            return .Ok(t.year.to_u64() << 40 | t.month.to_u64() << 32 | t.day.to_u64() << 24 | t.hour.to_u64() << 16 | t.minute.to_u64() << 8 | t.second.to_u64())
+        }
+        os.user.abi.VM_CREATE => {
+            if os.vm.vcpu.support() != os.vm.vmx.READY {
+                return .Err(os.user.abi.ENODEV)
+            }
+            hw.Hw.sti()
+            let made = os.user.mem.with({ mut m => m.create_vm(a) })
+            hw.Hw.cli()
+            return made
+        }
+        _ => {}
+    }
+    let .Some(vm) = os.user.mem.with({ mut m => m.vm }) else {
+        return .Err(os.user.abi.EINVAL)
+    }
+    match op {
+        os.user.abi.VM_DISPLAY => {
+            if a == 0 {
+                return .Ok(os.vm.screen.SIZE.load())
+            }
+            let (width, height) = (b >> 32, b & 0xFFFF_FFFF)
+            if !os.vm.screen.fits(a, width, height, c, vm.bytes) {
+                return .Err(os.user.abi.EINVAL)
+            }
+            let large = os.memory.paging.layout.LARGE_PAGE_SIZE
+            os.vm.screen.PICTURE.set(.Some(os.vm.screen.Picture { blocks: vm.blocks(a, c * height), offset: a % large, width, height, stride: c }))
+            .Ok(0)
+        }
+        os.user.abi.VM_BOOT => if vm.boot(a, b, c) { .Ok(0) } else { .Err(os.user.abi.EINVAL) }
+        os.user.abi.VM_RUN => {
+            let bytes: [u8; 256] = [0u8; 256]
+            checked(os.user.memory.read_user(a, mut bytes))?
+            let block: [u64; 32] = [0u64; 32]
+            for i in 0..os.vm.vcpu.BLOCK_WORDS {
+                block[i] = std.bytes.load_u64_le(bytes, i * 8)
+            }
+            if !vm.run(mut block) {
+                return .Err(os.user.abi.EINVAL)
+            }
+            for i in 0..os.vm.vcpu.BLOCK_WORDS {
+                rs.copy(mut bytes[i * 8..i * 8 + 8], rs.to_le_bytes_u64(block[i]))
+            }
+            checked(os.user.memory.write_user(a, bytes))?
+            .Ok(0)
+        }
+        _ => .Err(os.user.abi.EINVAL)
+    }
+}
+
+/// Opening takes the path and whether to write; the others a place in the image and a buffer of whole sectors.
+priv fn sys_disk(op: u64, fd: u64, a: u64, b: u64, c: u64) -> Result<u64, u64> needs { hw.Hw } {
+    match op {
+        os.user.abi.DISK_OPEN => os.user.file.open_disk(read_path(a, b)?, c != 0)
+        os.user.abi.DISK_READ | os.user.abi.DISK_WRITE => {
+            if c == 0 || c > DISK_MAX {
+                return .Err(os.user.abi.EINVAL)
+            }
+            let buffer: Vec<u8> = Vec.filled(c, 0u8)
+            if op == os.user.abi.DISK_READ {
+                checked(os.user.memory.validate_user(b, c, true))?
+                os.user.file.with_disk(fd, { d => d.read(a, mut buffer) })?
+                checked(os.user.memory.write_user(b, buffer))?
+            } else {
+                checked(os.user.memory.read_user(b, mut buffer))?
+                os.user.file.with_disk(fd, { d => d.write(a, buffer) })?
+            }
+            .Ok(c)
+        }
+        os.user.abi.DISK_SYNC => os.user.file.with_disk(fd, { d =>
+            d.drive.sync()
+            .Ok(())
+        }).map({ move _ => 0u64 })
+        os.user.abi.DISK_SIZE => {
+            let size: u64 = 0
+            os.user.file.with_disk(fd, { d =>
+                size = d.sectors.to_u64() * 512
+                .Ok(())
+            })?
+            .Ok(size)
         }
         _ => .Err(os.user.abi.EINVAL)
     }
@@ -466,8 +630,24 @@ priv fn sys_term(op: u64, value: u64) -> Outcome needs { hw.Hw } {
             .Value(0)
         })
         2 => guarded(os.user.cap.CAP_SYS_TTY_CONFIG, { => show_ram(value) })
+        3 => .Value(os.turn.wanted().quarters())
+        4 => guarded(os.user.cap.CAP_SYS_TTY_CONFIG, { => turn_screen(value) })
         _ => failed(os.user.abi.EINVAL)
     }
+}
+
+/// 0, or 1 when the boot drive could not keep it for the next start.
+priv fn turn_screen(quarters: u64) -> Outcome needs { hw.Hw } {
+    if quarters > 3 {
+        return failed(os.user.abi.EINVAL)
+    }
+    if !os.turn.possible() {
+        return failed(os.user.abi.ENOSYS)
+    }
+    hw.Hw.sti()
+    let kept = os.turn.choose(common.turn.Turn.from_quarters(quarters)).is_ok()
+    hw.Hw.cli()
+    .Value(rs.bool_u64(!kept))
 }
 
 priv fn show_ram(mode: u64) -> Outcome needs { hw.Hw } {
@@ -492,6 +672,7 @@ priv fn sys_prompt(prompt_at: u64, prompt_len: u64, hint_at: u64, hint_len: u64)
         os.utils.bootlog.log("USER: prompt ${prompt.len()} hint ${hint.len()} (busy ${rs.bool_u8(os.services.console.session_busy())})\n")
     }
     os.services.console.set_session_text(prompt, hint)
+    os.user.file.PROMPT.set(os.user.file.context())
     .Ok(())
 }
 

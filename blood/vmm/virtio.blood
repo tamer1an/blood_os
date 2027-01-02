@@ -1,0 +1,309 @@
+/// Devices for a virtual machine after the standard "Virtual I/O Device (VIRTIO) 1.2": the register page of a device in
+/// memory (4.2) and split queues (2.7). What lies in the guest's memory can change at any moment, so every value is read
+/// once and checked before use.
+namespace vmm.virtio
+
+pub const BLOCK: u32 = 2
+pub const NETWORK: u32 = 1
+pub const INPUT: u32 = 18
+
+pub const QUEUE_MAX: u32 = 256
+/// Pieces of memory in one request. Linux uses at most what the block device allows, plus two.
+pub const PARTS_MAX: u64 = 256
+
+priv const VERSION_1: u64 = 1u64 << 32
+
+@derive(Copy, Eq, Show)
+pub struct Queue {
+    pub size: u32
+    pub ready: bool
+    pub descriptors: u64
+    pub available: u64
+    pub used: u64
+    /// The next request to take, and the next answer to give.
+    pub next: u16
+    pub answered: u16
+}
+
+priv fn Queue.new() -> Queue {
+    Queue { size: 0, ready: false, descriptors: 0, available: 0, used: 0, next: 0, answered: 0 }
+}
+
+/// A piece of the guest's memory. All of it has been checked to exist.
+@derive(Copy, Eq, Show)
+pub struct Part {
+    pub at: u64
+    pub len: u32
+    /// The device writes here; otherwise it reads.
+    pub write: bool
+}
+
+pub struct Chain {
+    pub head: u16
+    pub parts: Vec<Part>
+}
+
+pub struct Device {
+    pub kind: u32
+    pub offered: u64
+    pub accepted: u64
+    pub config: Vec<u8>
+    pub queues: [Queue; 2]
+    pub status: u32
+    pub interrupt: u32
+    pub offered_select: u32
+    pub accepted_select: u32
+    pub queue_select: u32
+    /// Which queues the guest has rung since the last look, one bit each.
+    pub rung: u32
+    /// The guest broke the rules; it has to reset the device.
+    pub broken: bool
+    /// Of the two input devices, which one.
+    pub mouse: bool
+}
+
+pub fn Device.new(kind: u32, features: u64, move config: Vec<u8>) -> Device {
+    Device {
+        kind, offered: features | VERSION_1, accepted: 0, config, queues: [Queue.new(); 2], status: 0, interrupt: 0,
+        offered_select: 0, accepted_select: 0, queue_select: 0, rung: 0, broken: false, mouse: false,
+    }
+}
+
+pub fn Device.input(mouse: bool) -> Device {
+    let d = Device.new(INPUT, 0, vmm.input.describe(mouse, 0, 0))
+    d.mouse = mouse
+    d
+}
+
+pub fn Device.reset(mut this: Device) {
+    this.accepted = 0
+    this.queues = [Queue.new(); 2]
+    this.status = 0
+    this.interrupt = 0
+    this.offered_select = 0
+    this.accepted_select = 0
+    this.queue_select = 0
+    this.rung = 0
+    this.broken = false
+}
+
+/// The driver has finished its set-up.
+pub fn Device.live(this: Device) -> bool {
+    this.status & 4 != 0 && !this.broken
+}
+
+priv fn half(value: u64, upper: u32) -> u64 {
+    if upper == 0 { value & 0xFFFF_FFFF } else if upper == 1 { value >> 32 } else { 0 }
+}
+
+pub fn Device.read(this: Device, offset: u64, size: u64) -> u64 {
+    if offset >= 0x100 {
+        let value: u64 = 0
+        for i in 0..size {
+            value |= (rs.at(this.config, offset - 0x100 + i) ?? 0).to_u64() << (i * 8).to_u32()
+        }
+        return value
+    }
+    match offset {
+        0x00 => 0x7472_6976
+        0x04 => 2
+        0x08 => this.kind.to_u64()
+        0x0C => 0x444F_4C42
+        0x10 => half(this.offered, this.offered_select)
+        0x34 => if this.queue_select < 2 { QUEUE_MAX.to_u64() } else { 0 }
+        0x44 => if this.queue_select < 2 { rs.bool_u64(this.queues[this.queue_select.to_u64()].ready) } else { 0 }
+        0x60 => this.interrupt.to_u64()
+        0x70 => (this.status | (if this.broken { 0x40 } else { 0 })).to_u64()
+        _ => 0
+    }
+}
+
+priv fn with_low(old: u64, value: u32) -> u64 {
+    old & 0xFFFF_FFFF_0000_0000 | value.to_u64()
+}
+
+priv fn with_high(old: u64, value: u32) -> u64 {
+    old & 0xFFFF_FFFF | value.to_u64() << 32
+}
+
+pub fn Device.write(mut this: Device, offset: u64, value: u32) {
+    if offset >= 0x100 {
+        // Only the input devices have something there: the question comes before the answer.
+        if this.kind == INPUT && offset < 0x102 {
+            let byte = (value & 0xFF).to_u8()
+            let (select, sub) = if offset == 0x100 { (byte, this.config[1]) } else { (this.config[0], byte) }
+            this.config = vmm.input.describe(this.mouse, select, sub)
+        }
+        return
+    }
+    match offset {
+        0x14 => { this.offered_select = value }
+        0x20 => if this.status & 8 == 0 {
+            if this.accepted_select == 0 {
+                this.accepted = with_low(this.accepted, value)
+            } else if this.accepted_select == 1 {
+                this.accepted = with_high(this.accepted, value)
+            }
+        }
+        0x24 => { this.accepted_select = value }
+        0x30 => { this.queue_select = value }
+        0x50 => if value < 2 { this.rung |= 1u32 << value }
+        0x64 => { this.interrupt &= ~value }
+        0x70 => {
+            if value == 0 {
+                this.reset()
+                return
+            }
+            this.status = value & 0xFF
+            // Agreeing on something that was not offered fails, which the guest sees when it reads back.
+            if value & 8 != 0 && (this.accepted & ~this.offered != 0 || this.accepted & VERSION_1 == 0) {
+                this.status &= ~8
+            }
+        }
+        _ => this.write_queue(offset, value)
+    }
+}
+
+priv fn Device.write_queue(mut this: Device, offset: u64, value: u32) {
+    if this.queue_select >= 2 {
+        return
+    }
+    let i = this.queue_select.to_u64()
+    let q = this.queues[i]
+    if offset == 0x44 {
+        // The size has to be a power of two; the addresses are checked at every use.
+        q.ready = value & 1 != 0 && q.size > 0 && q.size <= QUEUE_MAX && q.size & q.size - 1 == 0
+    } else if !q.ready {
+        match offset {
+            0x38 => { q.size = value }
+            0x80 => { q.descriptors = with_low(q.descriptors, value) }
+            0x84 => { q.descriptors = with_high(q.descriptors, value) }
+            0x90 => { q.available = with_low(q.available, value) }
+            0x94 => { q.available = with_high(q.available, value) }
+            0xA0 => { q.used = with_low(q.used, value) }
+            0xA4 => { q.used = with_high(q.used, value) }
+            _ => {}
+        }
+    }
+    this.queues[i] = q
+}
+
+/// The next request in queue `i`. A request that breaks the rules breaks the device.
+pub fn Device.take(mut this: Device, i: u64) -> Option<Chain> needs { vmm.ram.Ram } {
+    let q = this.queues[i]
+    if !this.live() || !q.ready {
+        return .None
+    }
+    let size = q.size.to_u64()
+    let end = (try q.available.checked_add(6 + size * 2)).ok()
+    if end.is_none() || !vmm.ram.Ram.fits(q.available, 4 + size * 2) {
+        this.broken = true
+        return .None
+    }
+    let index = vmm.ram.Ram.r16(q.available + 2)
+    let pending = index.wrapping_sub(q.next)
+    if pending == 0 {
+        return .None
+    }
+    if pending.to_u32() > q.size {
+        this.broken = true
+        return .None
+    }
+    let head = vmm.ram.Ram.r16(q.available + 4 + q.next.to_u64() % size * 2)
+    let parts = chain(q, head)
+    if parts.is_none() {
+        this.broken = true
+        return .None
+    }
+    this.queues[i].next = q.next.wrapping_add(1)
+    .Some(Chain { head, parts: rs.unwrap(parts) })
+}
+
+/// Follows the links between descriptors, no further than there are any.
+priv fn chain(q: Queue, head: u16) -> Option<Vec<Part>> needs { vmm.ram.Ram } {
+    let parts: Vec<Part> = Vec.new()
+    let index = head
+    for _ in 0..std.num.min(q.size.to_u64(), PARTS_MAX) {
+        if index.to_u32() >= q.size {
+            return .None
+        }
+        let raw: [u8; 16] = [0u8; 16]
+        let at = (try q.descriptors.checked_add(index.to_u64() * 16)).ok()?
+        if !vmm.ram.Ram.get(at, mut raw) {
+            return .None
+        }
+        let part = Part { at: std.bytes.load_u64_le(raw, 0), len: std.bytes.load_u32_le(raw, 8), write: raw[12] & 2 != 0 }
+        // Tables of descriptors inside descriptors were not offered.
+        if raw[12] & 4 != 0 || !vmm.ram.Ram.fits(part.at, part.len.to_u64()) {
+            return .None
+        }
+        parts.push(part)
+        if raw[12] & 1 == 0 {
+            return .Some(parts)
+        }
+        index = std.bytes.load_u16_le(raw, 14)
+    }
+    .None
+}
+
+/// Answers a request: `written` bytes were put into its memory.
+pub fn Device.answer(mut this: Device, i: u64, head: u16, written: u32) needs { vmm.ram.Ram } {
+    let q = this.queues[i]
+    let size = q.size.to_u64()
+    if size == 0 || !vmm.ram.Ram.fits(q.used, 4 + size * 8) {
+        this.broken = true
+        return
+    }
+    let slot = q.used + 4 + q.answered.to_u64() % size * 8
+    vmm.ram.Ram.w32(slot, head.to_u32())
+    vmm.ram.Ram.w32(slot + 4, written)
+    this.queues[i].answered = q.answered.wrapping_add(1)
+    vmm.ram.Ram.w16(q.used + 2, this.queues[i].answered)
+    vmm.ram.Ram.fence()
+    // The guest may have asked not to be disturbed.
+    if vmm.ram.Ram.r16(q.available) & 1 == 0 {
+        this.interrupt |= 1
+    }
+}
+
+/// Whether the guest should look at the device, asked once per change: the line is an edge.
+pub fn Device.wants_line(this: Device, before: u32) -> bool {
+    this.interrupt != 0 && before != this.interrupt || this.interrupt & 1 != 0 && before & 1 == 0
+}
+
+pub fn total(parts: [Part], write: bool) -> u64 {
+    let sum: u64 = 0
+    for p in parts {
+        if p.write == write {
+            sum += p.len.to_u64()
+        }
+    }
+    sum
+}
+
+/// Copies what the device may read into one list, at most `limit` bytes.
+pub fn gather(parts: [Part], limit: u64) -> Vec<u8> needs { vmm.ram.Ram } {
+    let out: Vec<u8> = Vec.new()
+    for p in parts {
+        let len = std.num.min(p.len.to_u64(), limit - out.len())
+        if !p.write && len > 0 {
+            let piece: Vec<u8> = Vec.filled(len, 0u8)
+            let _ = vmm.ram.Ram.get(p.at, mut piece)
+            out.append_move(piece)
+        }
+    }
+    out
+}
+
+/// Spreads `data` over what the device may write. Returns how many bytes found room.
+pub fn scatter(parts: [Part], data: [u8]) -> u64 needs { vmm.ram.Ram } {
+    let done: u64 = 0
+    for p in parts {
+        let len = std.num.min(p.len.to_u64(), data.len() - done)
+        if p.write && len > 0 {
+            let _ = vmm.ram.Ram.put(p.at, data[done..done + len])
+            done += len
+        }
+    }
+    done
+}

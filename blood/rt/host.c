@@ -293,6 +293,30 @@ uint64_t hw_slot_new(uint64_t n) {
 void hw_mem_get(uint64_t from, uint8_t *to, size_t n) { memcpy(to, (const void *)from, n); }
 void hw_mem_put(uint64_t to, const uint8_t *from, size_t n) { memcpy((void *)to, from, n); }
 void hw_mem_copy(uint64_t to, uint64_t from, uint64_t n) { memmove((void *)to, (const void *)from, n); }
+uint8_t hw_copy_changed(uint64_t screen, uint64_t shadow, uint64_t from, uint64_t n, uint8_t swap, uint8_t always) {
+    uint8_t any = 0;
+    for (uint64_t at = 0; at + 4 <= n; at += 64) {
+        uint64_t count = n - at < 64 ? (n - at) / 4 : 16, differ = always;
+        uint32_t now[16];
+        /* Somebody may be drawing there: each pixel is read once. */
+        for (uint64_t i = 0; i < count; i++) {
+            uint32_t v = ((const volatile uint32_t *)(from + at))[i];
+            if (swap) v = (v & 0xFF00FF00) | (v >> 16 & 0xFF) | (v & 0xFF) << 16;
+            now[i] = v;
+            differ |= v ^ ((const uint32_t *)(shadow + at))[i];
+        }
+        if (!differ) continue;
+        any = 1;
+        for (uint64_t i = 0; i < count; i++) {
+            ((uint32_t *)(shadow + at))[i] = now[i];
+            ((volatile uint32_t *)(screen + at))[i] = now[i];
+        }
+    }
+    return any;
+}
+void hw_gather32(uint64_t to, uint64_t from, uint64_t step, uint64_t n) {
+    for (uint64_t i = 0; i < n; i++) ((uint32_t *)to)[i] = *(const uint32_t *)(from + i * step);
+}
 void hw_mem_fill(uint64_t to, uint8_t v, uint64_t n) { memset((void *)to, v, n); }
 
 uint64_t hw_dma_alloc(uint64_t n, uint64_t align) {
@@ -304,14 +328,14 @@ void hw_dma_free(uint64_t a) { _aligned_free((void *)a); }
 
 /* ---- entry code addresses and the calls from it into Blood ---------------------------------------- */
 
-extern uint8_t entry_start[], entry_end[], vector_stubs[], syscall_entry[], ap_enter[];
+extern uint8_t entry_start[], entry_end[], vector_stubs[], syscall_entry[], ap_enter[], vm_exit[];
 extern uint8_t ap_real_start[], ap_real_end[], ap_protected_start[], ap_protected_end[], ap_long_start[], ap_long_end[];
 /* Start and end of every file `assets.S` carries, from number 16 on. */
 #define ASSETS_FROM 16
 extern const uint64_t asset_table[], assets_len;
 uint64_t hw_symbol(uint64_t which) {
     uint8_t *at[] = {entry_start, entry_end, vector_stubs, syscall_entry, ap_enter, ap_real_start, ap_real_end,
-                     ap_protected_start, ap_protected_end, ap_long_start, ap_long_end};
+                     ap_protected_start, ap_protected_end, ap_long_start, ap_long_end, vm_exit};
     if (which >= ASSETS_FROM && which - ASSETS_FROM < assets_len) return asset_table[which - ASSETS_FROM];
     if (which >= sizeof at / sizeof *at) rt_halt("unknown entry symbol");
     return (uint64_t)at[which];

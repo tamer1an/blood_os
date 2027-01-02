@@ -186,6 +186,30 @@ pub fn KernelTerminal.new(metrics: os.ui.Metrics, screen_w: i32, screen_h: i32) 
     }
 }
 
+/// Another screen size, as after turning the picture. Rows that are too long now are broken again.
+pub fn KernelTerminal.resize(mut this: KernelTerminal, metrics: os.ui.Metrics, screen_w: i32, screen_h: i32) needs { hw.Hw } {
+    let fresh = KernelTerminal.new(metrics, screen_w, screen_h)
+    this.metrics = metrics
+    this.screen_w = screen_w
+    this.screen_h = screen_h
+    this.text_px = fresh.text_px
+    this.capacity = fresh.capacity
+    this.layout = fresh.layout
+    this.layout_lang = fresh.layout_lang
+    this.menu = .None
+    this.hover = .None
+    this.selection = .None
+    this.selecting = false
+    this.history_scroll = 0
+    for line in std.mem.take(mut this.history) {
+        let rows = os.utils.text.wrap_px(line.text, this.text_px, { ch => metrics.terminal_char_w(ch) })
+        for i in 0..rows.len() {
+            this.push_row(rows[i].clone(), line.color, line.continuation && i == 0)
+        }
+    }
+    this.dirty = all_dirty()
+}
+
 priv fn all_dirty() -> TerminalDirty {
     let dirty: TerminalDirty = TerminalDirty.default()
     dirty.full = true
@@ -467,12 +491,50 @@ pub fn KernelTerminal.handle_key(mut this: KernelTerminal, key: os.drivers.keys.
     this.dirty.input = this.dirty.input || changed
 }
 
-/// The Tab key: finishes the command at the end of the line, or shows which ones it could be.
+/// The files of a folder for the Tab key. A folder that cannot be read has none.
+priv fn file_names(context: os.fs.context.FsContext, folder: str, spaces: bool, mark: str) -> Vec<(str, str)> needs { hw.Hw } {
+    let out: Vec<(str, str)> = Vec.new()
+    if os.fs.vfs.shared() is .Some(vfs) && vfs.list_dir_in(context, folder) is .Ok((_, entries)) {
+        for e in entries {
+            if e.name != "." && e.name != ".." && (spaces || !e.name.contains(" ")) {
+                out.push((e.name.clone(), if e.is_dir { mark.clone() } else { "" }))
+            }
+        }
+    }
+    out
+}
+
+/// The programs of the system, which are started by name from anywhere.
+priv fn program_names() -> Vec<(str, str)> needs { hw.Hw } {
+    if os.fs.vfs.shared() is .Some(vfs) && vfs.boot_context() is .Some(boot) {
+        return [(name.clone(), "") for (name, mark) in file_names(boot, os.user.config.APPS_DIR, false, "/") if mark.is_empty()]
+    }
+    Vec.new()
+}
+
+/// The Tab key: finishes the command, program or file at the end of the line, or shows which ones it could be.
 pub fn KernelTerminal.complete(mut this: KernelTerminal, target: common.command.Target, limit: u64) -> bool needs { hw.Hw } {
     if this.cursor != this.input.len() {
         return false
     }
-    let (more, choices) = common.command.complete(this.input, target)
+    let (more, choices) = match common.command.wanted(this.input, target) {
+        .Nothing => return false
+        .Command => {
+            let names = common.command.command_names(target)
+            if target == .Shell {
+                names.append_move(program_names())
+            }
+            common.command.finish(this.input, names)
+        }
+        .File { folder, typed, spaces, programs } => {
+            let context = if target == .Shell { os.user.file.PROMPT.get() } else { rs.map_or(os.fs.vfs.shared(), os.fs.context.FsContext.default(), { vfs => vfs.current_context() }) }
+            let names = file_names(context, folder, spaces, if folder.contains("\\") { "\\" } else { "/" })
+            if programs && folder.is_empty() {
+                names.append_move(program_names())
+            }
+            common.command.finish(typed, names)
+        }
+    }
     if !choices.is_empty() {
         this.push_line(rs.join(choices, "  "), os.terminal.theme.note())
     }

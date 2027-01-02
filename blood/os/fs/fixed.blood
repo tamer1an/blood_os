@@ -1,0 +1,191 @@
+/// Files that keep their place while they are open: the disks of the virtual machine. Where their sectors lie is worked
+/// out once, so reading and writing in any order costs no search. Nobody may delete or replace such a file meanwhile.
+namespace os.fs.fixed
+
+priv const SECTOR: u64 = 512
+
+/// `count` sectors of the file, from its sector `first` on, lie at `lba`.
+@derive(Copy, Eq, Show)
+pub struct Run {
+    pub first: u32
+    pub lba: u32
+    pub count: u32
+}
+
+pub struct FixedFile {
+    pub drive: os.drivers.block.BlockDevice
+    pub runs: Vec<Run>
+    pub sectors: u32
+    pub writable: bool
+}
+
+/// Open files of this kind.
+pub const HELD: hw.Lock<Vec<os.fs.context.FileTarget>> = hw.Lock<Vec<os.fs.context.FileTarget>> { slot: 121, key: std.hot.box_key<Vec<os.fs.context.FileTarget>>() }
+
+priv fn same(a: os.fs.context.FileTarget, b: os.fs.context.FileTarget) -> bool {
+    a.mount == b.mount && a.dir == b.dir && os.fs.name.eq_ignore_case(a.name, b.name)
+}
+
+/// Whether the file is open this way. Whoever would change or remove it has to ask.
+pub fn held(target: os.fs.context.FileTarget) -> bool needs { hw.Hw } {
+    HELD.with({ mut list => rs.any(list, { t => same(t, target) }) })
+}
+
+/// False when it is held already.
+pub fn hold(target: os.fs.context.FileTarget) -> bool needs { hw.Hw } {
+    HELD.with({ mut list =>
+        if rs.any(list, { t => same(t, target) }) {
+            false
+        } else {
+            list.push(target.clone())
+            true
+        }
+    })
+}
+
+pub fn let_go(target: os.fs.context.FileTarget) needs { hw.Hw } {
+    HELD.with({ mut list => list.retain({ t => !same(t, target) }) })
+}
+
+/// Adds a cluster to the runs.
+pub fn extend(mut runs: Vec<Run>, lba: u32, count: u32) {
+    let first: u32 = 0
+    if !runs.is_empty() {
+        let i = runs.len() - 1
+        if runs[i].lba + runs[i].count == lba {
+            runs[i].count += count
+            return
+        }
+        first = runs[i].first + runs[i].count
+    }
+    runs.push(Run { first, lba, count })
+}
+
+/// Follows a file's clusters to its end. Only whole sectors count.
+pub fn of_fat(fs: os.fs.fat.FatFs, drive: os.drivers.block.BlockDevice, first: u32, size: u64) -> Result<Vec<Run>, os.fs.error.FsError> needs { hw.Hw } {
+    let runs: Vec<Run> = Vec.new()
+    let cluster_bytes = fs.sectors_per_cluster.to_u64() * SECTOR
+    if cluster_bytes == 0 {
+        return .Err(.Corrupt)
+    }
+    let cluster = first
+    let cache: Option<(u32, [u8; 512])> = .None
+    let wanted = (size + cluster_bytes - 1) / cluster_bytes
+    if wanted > fs.cluster_count.to_u64() {
+        return .Err(.Corrupt)
+    }
+    for i in 0..wanted {
+        if !fs.valid_cluster(cluster) {
+            return .Err(.Corrupt)
+        }
+        extend(mut runs, fs.cluster_to_lba(cluster)?, fs.sectors_per_cluster)
+        if i + 1 < wanted {
+            cluster = fs.read_fat_entry_cached(drive, cluster, mut cache)?
+        }
+    }
+    .Ok(runs)
+}
+
+/// Where sector `sector` lies and how many follow it in one piece.
+pub fn locate(runs: [Run], sector: u32) -> Option<(u32, u32)> {
+    let (low, high) = (0u64, runs.len())
+    while low < high {
+        let middle = (low + high) / 2
+        let r = runs[middle]
+        if sector < r.first {
+            high = middle
+        } else if sector - r.first >= r.count {
+            low = middle + 1
+        } else {
+            return .Some((r.lba + (sector - r.first), r.count - (sector - r.first)))
+        }
+    }
+    .None
+}
+
+/// First sector and number of sectors, when both ends lie on sectors inside the file.
+priv fn FixedFile.span(this: FixedFile, offset: u64, len: u64) -> Result<(u32, u32), os.fs.error.FsError> {
+    let size = this.sectors.to_u64() * SECTOR
+    if offset % SECTOR != 0 || len % SECTOR != 0 || len == 0 || offset > size || len > size - offset {
+        return .Err(.BufferTooSmall)
+    }
+    .Ok(((offset / SECTOR).to_u32(), (len / SECTOR).to_u32()))
+}
+
+pub fn FixedFile.read(this: FixedFile, offset: u64, mut out: [u8]) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    let (sector, left) = this.span(offset, out.len())?
+    let done: u64 = 0
+    while left > 0 {
+        let (lba, room) = locate(this.runs, sector).ok_or(os.fs.error.FsError.Corrupt)?
+        let count = std.num.min(room, left)
+        let bytes = count.to_u64() * SECTOR
+        this.drive.read_sectors(lba, count, mut out[done..done + bytes])?
+        done += bytes
+        sector += count
+        left -= count
+    }
+    .Ok(())
+}
+
+pub fn FixedFile.write(this: FixedFile, offset: u64, data: [u8]) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    if !this.writable {
+        return .Err(.ReadOnly)
+    }
+    let (sector, left) = this.span(offset, data.len())?
+    let done: u64 = 0
+    while left > 0 {
+        let (lba, room) = locate(this.runs, sector).ok_or(os.fs.error.FsError.Corrupt)?
+        let count = std.num.min(room, left)
+        let bytes = count.to_u64() * SECTOR
+        this.drive.write_sectors(lba, count, data[done..done + bytes])?
+        done += bytes
+        sector += count
+        left -= count
+    }
+    .Ok(())
+}
+
+test "neighbouring clusters become one run" {
+    let runs: Vec<Run> = Vec.new()
+    for lba in [100u32, 108, 116, 300, 308, 50] {
+        extend(mut runs, lba, 8)
+    }
+    assert runs == [Run { first: 0, lba: 100, count: 24 }, Run { first: 24, lba: 300, count: 16 }, Run { first: 40, lba: 50, count: 8 }]
+    assert locate(runs, 0) == .Some((100u32, 24u32))
+    assert locate(runs, 25) == .Some((301u32, 15u32))
+    assert locate(runs, 47) == .Some((57u32, 1u32))
+    assert locate(runs, 48).is_none()
+    assert locate([], 0).is_none()
+}
+
+test "reads and writes go to the right sectors and nowhere else" {
+    provide { hw.Hw } {
+        let disk = os.units.disk.blank(64)
+        let f = FixedFile { drive: disk.clone(), runs: [Run { first: 0, lba: 10, count: 2 }, Run { first: 2, lba: 40, count: 2 }], sectors: 3, writable: true }
+        let data: Vec<u8> = Vec.filled(1024, 7u8)
+        assert f.write(512, data).is_ok()
+        assert disk.sector(10)[0] == 0 && disk.sector(11)[511] == 7 && disk.sector(40)[0] == 7 && disk.sector(41)[0] == 0
+        let back: Vec<u8> = Vec.filled(1536, 1u8)
+        assert f.read(0, mut back).is_ok()
+        assert back[511] == 0 && back[512] == 7 && back[1535] == 7
+        // Past the end, off a sector, and a length that would wrap around.
+        assert f.write(1024, data).is_err()
+        assert f.read(1, mut back[..512]).is_err()
+        assert f.write(std.u64.MAX - 511, data[..512]).is_err()
+        let fixed = FixedFile { drive: disk.clone(), runs: f.runs.clone(), sectors: 3, writable: false }
+        assert fixed.write(0, data[..512]).is_err()
+    }
+}
+
+test "a file is held once" {
+    provide { hw.Hw } {
+        HELD.set(Vec.new())
+        let key = os.fs.context.MountKey { drive: 1, start_lba: 0, number: 1 }
+        let target = os.fs.context.FileTarget.new(key, 5, "DATA.IMG")
+        assert hold(target)
+        assert !hold(os.fs.context.FileTarget.new(key, 5, "data.img"))
+        assert held(target) && !held(os.fs.context.FileTarget.new(key, 6, "DATA.IMG"))
+        let_go(target)
+        assert !held(target)
+    }
+}

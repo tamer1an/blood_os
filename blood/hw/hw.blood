@@ -20,6 +20,11 @@ pub shareable extern service Hw {
     fn w64(addr: u64, value: u64) = "hw_mmio_w64"
     fn mem_get(from: u64, mut to: [u8]) = "hw_mem_get"
     fn mem_put(to: u64, from: [u8]) = "hw_mem_put"
+    /// Copies `n` bytes of a picture to the screen and its shadow where they differ from the shadow, or everywhere with
+    /// `always`; `swap` exchanges red and blue. Says whether anything was copied.
+    fn copy_changed(screen: u64, shadow: u64, from: u64, n: u64, swap: bool, always: bool) -> bool = "hw_copy_changed"
+    /// Copies `n` pixels that lie `step` bytes apart into one row; a step backwards is its two's complement.
+    fn gather32(to: u64, from: u64, step: u64, n: u64) = "hw_gather32"
     fn mem_copy(to: u64, from: u64, n: u64) = "hw_mem_copy"
     fn mem_fill(to: u64, value: u8, n: u64) = "hw_mem_fill"
     /// Zeroed memory a device may write to, or 0 when there is none. `align` is a power of two.
@@ -81,6 +86,22 @@ pub shareable extern service Hw {
     fn fill32(addr: u64, value: u32, n: u64) = "hw_fill32"
     /// Calls a firmware function with up to ten arguments.
     fn efi_call(function: u64, args: [u64]) -> u64 = "hw_efi_call"
+    // Intel VT-x, `blood/rt/vmx.S`. What can fail returns whether it worked.
+    fn vmxon(block: u64) -> bool = "hw_vmxon"
+    fn vmclear(vmcs: u64) -> bool = "hw_vmclear"
+    fn vmptrld(vmcs: u64) -> bool = "hw_vmptrld"
+    fn vmread(field: u64) -> u64 = "hw_vmread"
+    fn vmwrite(field: u64, value: u64) -> bool = "hw_vmwrite"
+    fn invept(pointer: u64) -> bool = "hw_invept"
+    /// Runs the guest whose registers are at `state` until it needs the kernel.
+    fn vm_enter(state: u64, resume: bool) -> bool = "hw_vm_enter"
+    // AMD-V, `blood/rt/svm.S`.
+    /// Runs the guest whose registers are at `state` until it needs the kernel; the VMCB says why.
+    fn svm_enter(state: u64, vmcb: u64) = "hw_svm_enter"
+    /// Loads the CPU's four breakpoint addresses from memory, or stores them there.
+    fn breakpoints(at: u64, load: bool) = "hw_breakpoints"
+    /// Calls the handler for non-maskable interrupts.
+    fn nmi() = "hw_nmi"
     /// Raises a breakpoint exception.
     fn trap() = "hw_trap"
     /// Address of a label in `blood/rt/entry.S`, by `SYM_*` number.
@@ -95,6 +116,7 @@ pub const SYM_AP_ENTER: u64 = 4
 pub const SYM_AP_REAL: u64 = 5
 pub const SYM_AP_PROTECTED: u64 = 7
 pub const SYM_AP_LONG: u64 = 9
+pub const SYM_VM_EXIT: u64 = 11
 
 /// Start of the first program carried in the kernel; its end is next, then the second program.
 pub const SYM_PROGRAMS: u64 = 16

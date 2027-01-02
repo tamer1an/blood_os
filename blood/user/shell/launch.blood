@@ -45,6 +45,10 @@ pub fn chat(rest: str, lang: common.i18n.Lang) needs { user.sys.Sys } {
 /// The network commands live in a program of their own, which the kernel carries: a damaged packet can end that
 /// program but not the shell. It explains its failures itself and then returns 1.
 pub fn network(command: str, rest: str, lang: common.i18n.Lang) needs { user.sys.Sys } {
+    if user.sys.linux_state() != user.sys.LINUX_OFF {
+        user.output.message(common.style.Style.Error, common.i18n.Msg.LinuxHasNet, lang)
+        return
+    }
     let result = launch("kernel:net", "${command} ${rest}".trim())
     if result < 0 {
         user.output.error(command, result, lang)

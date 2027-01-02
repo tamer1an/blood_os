@@ -22,6 +22,12 @@ pub const PRESENT: hw.AtomicBool = hw.AtomicBool { slot: 1107 }
 
 pub const INITIALIZED: hw.AtomicBool = hw.AtomicBool { slot: 1108 }
 
+/// Somebody is writing. Others wait a moment, so that lines of two CPUs do not mix; never for long, because an
+/// exception may have to report while the one it interrupted holds the port.
+pub const WRITING: hw.AtomicBool = hw.AtomicBool { slot: 162 }
+
+priv const TURN_SPINS: u32 = 50_000
+
 priv fn scr_echoes(test_: u8) -> bool needs { hw.Hw } {
     {
         hw.Hw.outb(SCR, test_)
@@ -80,6 +86,12 @@ pub fn write_str(text: str) needs { hw.Hw } {
         return
     }
     let bytes: [u8] = text
+    let waited: u32 = 0
+    while WRITING.swap(true) && waited < TURN_SPINS {
+        hw.Hw.pause()
+        waited += 1
+    }
+    defer WRITING.store(false)
     for byte in bytes {
         write_byte(byte)
         if byte == '\n' {

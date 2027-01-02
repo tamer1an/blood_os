@@ -26,7 +26,7 @@ It is an experimental 64-bit operating system: one UEFI file starts a computer w
 | Author | **Andrii Diakun**, author, architect and sole developer of Mind OS and MindLM ([ORCID](https://orcid.org/0009-0001-5573-1885)) | **Andrii Trybynenko** ([ORCID](https://orcid.org/0009-0008-6762-3671)) |
 | Work | Idea, architecture, all features, the inference engine, measurements on real machines | Translation to Blood, the layer that lets Blood run on bare hardware, security changes, tests in QEMU, name and look |
 | Repository | [AndriiDiakun/mind_os](https://github.com/AndriiDiakun/mind_os) | [tamer1an/blood_os](https://github.com/tamer1an/blood_os) |
-| To cite | [10.5281/zenodo.25729381](https://doi.org/10.5281/zenodo.25729381) (1.1.0), [10.5281/zenodo.25349303](https://doi.org/10.5281/zenodo.25349303) (all versions) | [10.5281/zenodo.25876508](https://doi.org/10.5281/zenodo.25876508) (0.2.1), [10.5281/zenodo.25876509](https://doi.org/10.5281/zenodo.25876509) (report), [CITATION.cff](CITATION.cff) |
+| To cite | [10.5281/zenodo.25729381](https://doi.org/10.5281/zenodo.25729381) (1.1.0), [10.5281/zenodo.25349303](https://doi.org/10.5281/zenodo.25349303) (all versions) | [10.5281/zenodo.25887076](https://doi.org/10.5281/zenodo.25887076) (0.3.0), [10.5281/zenodo.25876509](https://doi.org/10.5281/zenodo.25876509) (report), [CITATION.cff](CITATION.cff) |
 
 The port follows Mind OS 1.1.0. It was written in December 2026 with Claude Code, an AI programming assistant.
 
@@ -38,26 +38,30 @@ The port follows Mind OS 1.1.0. It was written in December 2026 with Claude Code
 - **Programs:** each in its own memory, with limited rights; a failing one is stopped and the system goes on.
 - **Terminal:** a shell, a text editor, a pager, copy and paste, English and Ukrainian.
 - **Network, first steps:** `net on`, `ping` and `get http://...` with a USB Ethernet adapter that follows the CDC standard. It is off until you turn it on, and there is no `https://` and no Wi-Fi.
+- **Linux inside, new:** `linux` starts a small Linux in a virtual machine, like WSL 2, with Node-RED and the browser Ladybird; Chromium and Rust are options. `login on` opens Blood OS only after signing in there. It needs Intel VT-x or AMD-V and has run only in QEMU.
+- **A home centre, new:** the image `home` adds Home Assistant, with Node-RED and Grocy in its sidebar and one sign-in for everything. It reaches devices in the network, but not Zigbee, Z-Wave or Bluetooth sticks.
 - **Local models:** MindLM reads GGUF files and answers without a network or a graphics card.
 
-The full list is in [FEATURES.md](FEATURES.md). It is not a replacement for Linux or Windows: there is no sound, no desktop and no browser.
+The full list is in [FEATURES.md](FEATURES.md). It is not a replacement for Linux or Windows: there is no sound and no desktop, and the only browser runs in the Linux inside.
 
 <p align="center">
   <img src="docs/screenshots/home.png" width="49%" alt="Recovery console: processor, memory, drives, USB and recent events, with buttons below">
   <img src="docs/screenshots/about.png" width="49%" alt="The about command: licence, both authors and links to both repositories">
+  <img src="docs/screenshots/home-assistant.png" width="60%" alt="Home Assistant in the Linux inside, with Grocy and Node-RED in its sidebar">
 </p>
 
 ## What it was tested on
 
-**QEMU with OVMF firmware, and two short starts on one real computer.**
+**QEMU with OVMF firmware, and short starts on two real computers.**
 
-On 1 January 2027 version 0.2.0 started from a USB stick on a desktop PC with MSI firmware. A 98-second video shows the screen, a USB keyboard, the mouse pointer, `help` and `reboot` working. Two things went wrong: typed letters came late or got lost, and the stick was not recognized as the boot drive, so no log could be saved. Version 0.2.1, started on the same PC that day, no longer lags. The stick then held the log of the UEFI stage but not `BOOT.LOG`, so the kernel most likely still does not recognize it. Files, programs, network and AI models have not been tried on real hardware.
+On 1 January 2027 version 0.2.0 started from a USB stick on a desktop PC with MSI firmware. A 98-second video shows the screen, a USB keyboard, the mouse pointer, `help` and `reboot` working. Two things went wrong: typed letters came late or got lost, and the stick was not recognized as the boot drive, so no log could be saved. Version 0.2.1, started on the same PC that day, no longer lags. The stick then held the log of the UEFI stage but not `BOOT.LOG`, so the kernel most likely still does not recognize it. On 2 January 2027 version 0.2.1 also started on a Steam Deck (AMD) in a dock: screen, USB keyboard and `hwtest` worked and the built-in SSD was found, but the same stick was not recognized there either. Version 0.5.0, which gives this model of stick more time, started on the same Steam Deck that day and recognized the stick as the boot drive; it has not been tried on the desktop PC yet. The Steam Deck's screen is built in sideways, so the picture lies on its side there; the command `rotate right` turns it, which has been tried in QEMU only. Files, programs, network and AI models have not been tried on real hardware.
 
 | Check | Where |
 |---|---|
 | Unit tests, with damaged file systems, partition tables, USB, HID and ACPI data | `blood/`, `make test` |
 | Start with three processors | `blood/tools/boot_test.py` |
 | Using the system through keyboard, mouse and screen: every kind of disk and USB controller, installing, editing, 30,000 bad system calls, a small model | `blood/tools/vm_test.py` |
+| Linux inside: starting, both browsers, signing in, the lock, a crash, Rust, Home Assistant and its way out, and Node-RED, Home Assistant and Grocy seen from another computer | `blood/tools/linux_test.py`, `linux/check/run` |
 
 The one speed that was compared: outside the system, as a Linux program, the engine reached 15.6 tokens per second with Qwen2.5-Coder 0.5B where the Rust version reached 18.0 (one machine, one run). Details are in [the report](docs/REPORT.md).
 
@@ -73,6 +77,8 @@ python run.py --build   # the kernel and the programs
 python run.py --run     # in a QEMU window
 python run.py --dist    # dist/bloodos_usb.img for Rufus or Etcher
 python run.py --dist --image full   # with the optional programs; also: mini, --with lua, --without demos
+python run.py --dist --image linux  # with Linux, about 1.2 GB; add --with chromium,rust
+python run.py --dist --image home   # with Linux and Home Assistant, about 2 GB
 ```
 
 Without the menu, on Linux:
@@ -84,7 +90,7 @@ blood/tools/dev make -C blood test     # unit tests
 blood/tools/dev make -C blood vm-test  # uses the system in QEMU; takes long
 ```
 
-The computer needs a 64-bit Intel or AMD processor and UEFI; Secure Boot has to be off, because the file is not signed. On a real computer, start it from a stick: it is then in safe test mode and writes only to that stick. It has been started on one real computer only, so unplug disks you need if you can. `hwtest` shows what was found and saves it to the stick as `HWTEST.TXT`; `safe off` in the recovery console ends the protection.
+The computer needs a 64-bit Intel or AMD processor and UEFI; Secure Boot has to be off, because the file is not signed. On a real computer, start it from a stick: it is then in safe test mode and writes only to that stick. It has been started on two real computers only, so unplug disks you need if you can. `hwtest` shows what was found and saves it to the stick as `HWTEST.TXT`; `safe off` in the recovery console ends the protection.
 
 `install <drive>` copies the system to an existing EFI partition as `\EFI\BloodOS\BOOTX64.EFI` and adds a boot entry; `uninstall <drive>` removes both. It lives next to Mind OS without touching it.
 
@@ -103,6 +109,8 @@ The model has to fit into memory and runs on one processor core. In the port, tw
 Translating the kernel file by file turned up 34 defects and weak points, among them ways for a program to stop the machine or to reach what it should not; Blood OS avoids each one, and [the audit](docs/SECURITY-AUDIT.md) lists them with what is still open.
 
 Blood checks indexes and arithmetic while the program runs and stops on a mistake. A stopped kernel is safer than a corrupted one, but it is still a stopped machine. This is an experiment: do not use it where that matters.
+
+`login on` locks the screen, not the data: the stick is not encrypted. Node-RED 5.0.12 itself depends on packages with known weaknesses (54 reports by `npm audit` in January 2027), so open it to your network with `linux start lan` only where you trust the other computers. That connection is not encrypted.
 
 ## Look
 

@@ -1,5 +1,6 @@
 """A QEMU machine with the Blood kernel that a test can type into, click in and take pictures of."""
 import json
+import os
 import shutil
 import socket
 import struct
@@ -10,12 +11,13 @@ from pathlib import Path
 
 OVMF = Path("/usr/share/OVMF")
 KEYS = {" ": "spc", "\n": "ret", "\t": "tab", ".": "dot", "/": "slash", "-": "minus", ",": "comma", ";": "semicolon",
-        "\\": "backslash", "=": "equal", "'": "apostrophe"}
+        "\\": "backslash", "=": "equal", "'": "apostrophe", "[": "bracket_left", "]": "bracket_right", "`": "grave_accent"}
 SHIFTED = {"_": "minus", ":": "semicolon", "?": "slash", "!": "1", ">": "dot", "<": "comma", "|": "backslash",
-           '"': "apostrophe", "+": "equal", "*": "8", "(": "9", ")": "0"}
+           '"': "apostrophe", "+": "equal", "*": "8", "(": "9", ")": "0", "&": "7", "$": "4", "{": "bracket_left", "}": "bracket_right", "~": "grave_accent", "@": "2", "#": "3", "%": "5"}
 
 # Without it QEMU works out every instruction itself, which takes about 60 times as long.
-KVM = Path("/dev/kvm").exists()
+# NO_KVM=1 asks for that: only then can QEMU play a processor of another maker with its virtualisation.
+KVM = Path("/dev/kvm").exists() and not os.environ.get("NO_KVM")
 
 
 class Machine:

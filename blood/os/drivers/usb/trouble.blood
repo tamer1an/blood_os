@@ -1,0 +1,86 @@
+namespace os.drivers.usb.trouble
+
+/// Devices that are plugged in but could not be set up. They are tried again with more time, and `hwtest` names them.
+pub struct Trouble {
+    pub key: os.drivers.usb.device.DeviceKey
+    pub location: os.drivers.usb.host.PortLocation
+    /// Vendor and product, as far as the device got to say them.
+    pub name: str
+    pub step: str
+    /// It happened while the device was set up, not when its storage was asked.
+    pub setup: bool
+    pub error: os.drivers.usb.error.UsbError
+}
+
+pub fn Trouble.line(this: Trouble) -> str {
+    "${this.name}, ${this.location.label()}: ${this.step} (${this.error})"
+}
+
+priv const CAPACITY: u64 = 16
+
+pub const LIST: hw.Lock<Vec<Trouble>> = hw.Lock<Vec<Trouble>> { slot: 3074, key: std.hot.box_key<Vec<Trouble>>() }
+
+pub fn note(move trouble: Trouble) needs { hw.Hw } {
+    LIST.with({ mut list =>
+        list.retain({ item => item.key != trouble.key })
+        if list.len() < CAPACITY {
+            list.push(trouble.clone())
+        }
+    })
+}
+
+pub fn clear(key: os.drivers.usb.device.DeviceKey) needs { hw.Hw } {
+    LIST.with({ mut list => list.retain({ item => item.key != key }) })
+}
+
+/// Something was pulled out: what was there or behind it is no trouble any more.
+pub fn forget(controller: (u8, u8, u8), place: os.drivers.usb.host.PortLocation) needs { hw.Hw } {
+    LIST.with({ mut list => list.retain({ item => item.key.bus != controller.0 || item.key.device != controller.1 || item.key.function != controller.2
+        || item.location.root_port != place.root_port || !place.path.is_prefix_of(item.location.path) }) })
+}
+
+/// What went wrong at exactly this place.
+pub fn at(key: os.drivers.usb.device.DeviceKey) -> Option<os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    LIST.with({ mut list => rs.position(list, { item => item.key == key }).map({ move index => list[index].error }) })
+}
+
+pub fn needs_time(key: os.drivers.usb.device.DeviceKey) -> bool needs { hw.Hw } {
+    LIST.with({ mut list => rs.any(list, { item => item.key == key && item.setup }) })
+}
+
+/// The places on one controller where something could not be set up.
+pub fn places(controller: (u8, u8, u8)) -> Vec<os.drivers.usb.host.PortLocation> needs { hw.Hw } {
+    LIST.with({ mut list => [item.location for item in list if item.key.bus == controller.0 && item.key.device == controller.1 && item.key.function == controller.2] })
+}
+
+pub fn lines() -> Vec<str> needs { hw.Hw } {
+    LIST.with({ mut list => [item.line() for item in list] })
+}
+
+/// The pauses a device needs while it is set up, in milliseconds: after its device descriptor, and after the head of
+/// its configuration.
+@derive(Copy, Eq)
+pub struct Pauses {
+    pub device: u64
+    pub config: u64
+}
+
+/// Linux has the same rule for the same device (`USB_QUIRK_DELAY_INIT`). `failed` is set when a device at this
+/// place stopped answering before; it then gets more time, whatever it is.
+pub fn pauses(vendor: u16, product: u16, failed: bool) -> Pauses {
+    if vendor == 0x090C && product == 0x1000 {
+        Pauses { device: 2_000, config: 200 }
+    } else if failed {
+        Pauses { device: 500, config: 200 }
+    } else {
+        Pauses { device: 0, config: 0 }
+    }
+}
+
+test "only devices that need it get a pause" {
+    assert pauses(0x1209, 1, false) == Pauses { device: 0, config: 0 }
+    assert pauses(0x1209, 1, true).device == 500
+    assert pauses(0x090C, 0x1000, false) == Pauses { device: 2_000, config: 200 }
+    // Another product of the same maker.
+    assert pauses(0x090C, 0x1132, false).device == 0
+}

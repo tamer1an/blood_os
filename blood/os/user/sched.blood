@@ -179,6 +179,7 @@ priv fn run() -> bool needs { hw.Hw } {
         }
     }
     let os.user.process.Step { event, lines } = process.step(mut files)
+    os.vm.vcpu.leave()
     publish(lines)
     let status: os.user.table.Status = .Ready
     let wake: Option<u64> = .None
@@ -244,12 +245,14 @@ priv fn exec(vfs: os.fs.vfs.VfsManager, context: os.fs.context.FsContext, path: 
 priv fn spawn(parent: os.user.table.Owner, path: str, args: str, context: os.fs.context.FsContext, caps: os.user.cap.CapSet, vfs: os.fs.vfs.VfsManager) -> Result<u64, u64> needs { hw.Hw } {
     // Checked before any disk is asked, so no file can take the place of this program.
     let network = path == os.user.config.NET_PROGRAM && caps.contains(os.user.cap.CAP_NET)
-    let space = if network {
-        os.user.space.build(os.user.space.Embedded.Net.bytes(), context.clone()).map_err({ move e => load_errno(e) })?
+    let machine = path == os.user.config.LINUX_PROGRAM && caps.contains(os.user.cap.CAP_VM)
+    let space = if network || machine {
+        let program = if network { os.user.space.Embedded.Net } else { os.user.space.Embedded.Linux }
+        os.user.space.build(program.bytes(), context.clone()).map_err({ move e => load_errno(e) })?
     } else {
         exec(vfs, context, path)?
     }
-    let process = os.user.process.Process { space, caps: if network { caps.for_network() } else { caps.for_child() }, args: args.clone() }
+    let process = os.user.process.Process { space, caps: if network { caps.for_network() } else if machine { caps.for_machine() } else { caps.for_child() }, args: args.clone() }
     let reserved = with_table({ mut t => t.reserve(parent) }) ?? .Err(os.user.abi.ECHILD)
     match reserved {
         .Ok(pid) => {

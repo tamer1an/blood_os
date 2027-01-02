@@ -1,6 +1,6 @@
 // Optional programs for the image. `make -C blood modules` copies this folder and the packages of the system
 // next to each other before it builds: a workspace cannot name members outside its folder.
 Workspace {
-    members: ["luarun", "view", "user", "rs", "common", "lm", "net"]
+    members: ["luarun", "view", "user", "rs", "common", "lm", "net", "vmm"]
     toolchain: "0.0.28"
 }

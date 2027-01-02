@@ -270,6 +270,7 @@ pub fn flush() needs { hw.Hw } {
 pub fn KbdState.drain_bytes(mut this: KbdState) needs { hw.Hw } {
     os.drivers.ps2.drain()
     while os.drivers.ps2.take_keyboard_byte() is .Some(scancode) {
+        os.vm.input.ps2(scancode)
         if this.decoder.decode(scancode) is .Some(key) {
             if this.queue.len() < QUEUE_LIMIT {
                 this.queue.push(key)

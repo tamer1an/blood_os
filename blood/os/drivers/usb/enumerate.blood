@@ -1,6 +1,7 @@
 namespace os.drivers.usb.enumerate
 
-priv fn stage<T>(address: u8, name: str, move result: Result<T, os.drivers.usb.error.UsbError>) -> Result<T, os.drivers.usb.error.UsbError> needs { hw.Hw } {
+priv fn stage<T>(mut step: str, address: u8, name: str, move result: Result<T, os.drivers.usb.error.UsbError>) -> Result<T, os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    step = name.clone()
     if result is .Err(error) {
         os.utils.bootlog.log("USB: enumeration addr ${address}: ${name} failed: ${error}\n")
     }
@@ -14,10 +15,19 @@ pub fn enumerate(
     root_port: u8,
 ) -> Result<os.drivers.usb.device.UsbDevice, os.drivers.usb.error.UsbError> needs { hw.Hw } {
     let assigned: Option<u8> = .None
-    let result = enumerate_assigned(mut host, speed, route, root_port, mut assigned)
-    if result.is_err() {
-        if assigned is .Some(address) {
-            host.drop_address(address)
+    let path: os.drivers.usb.device.RoutePath = rs.or_default(route.map({ move r => r.path }))
+    let (bus, device, function) = host.location()
+    let key = os.drivers.usb.device.DeviceKey { bus, device, function, root_port, path: path.encode() }
+    let step: str = rs.empty_str()
+    let name: str = "${speed.name()}-speed device"
+    let result = enumerate_assigned(mut host, speed, route, root_port, mut assigned, os.drivers.usb.trouble.needs_time(key), mut step, mut name)
+    match result {
+        .Ok(_) => os.drivers.usb.trouble.clear(key)
+        .Err(error) => {
+            if assigned is .Some(address) {
+                host.drop_address(address)
+            }
+            os.drivers.usb.trouble.note(os.drivers.usb.trouble.Trouble { key, location: os.drivers.usb.host.PortLocation { root_port, path }, name, step, setup: true, error })
         }
     }
     result
@@ -29,25 +39,28 @@ priv fn enumerate_assigned(
     route: Option<os.drivers.usb.device.HubRoute>,
     root_port: u8,
     mut assigned: Option<u8>,
+    failed: bool,
+    mut step: str,
+    mut name: str,
 ) -> Result<os.drivers.usb.device.UsbDevice, os.drivers.usb.error.UsbError> needs { hw.Hw } {
     let placement = os.drivers.usb.device.DevicePlacement { speed, route, root_port }
     let target = os.drivers.usb.device.UsbTarget.new(0, speed, speed.initial_packet_size(), route)
     let head: [u8; 8] = [0u8; 8]
     let sets_address = host.sends_set_address()
     if sets_address {
-        stage(target.address, "device descriptor (8)", host.control_read(target, os.drivers.usb.protocol.SetupPacket.get_descriptor(os.drivers.usb.protocol.DESCRIPTOR_DEVICE, 0, 8), mut head))?
+        stage(mut step, target.address, "device descriptor (8)", host.control_read(target, os.drivers.usb.protocol.SetupPacket.get_descriptor(os.drivers.usb.protocol.DESCRIPTOR_DEVICE, 0, 8), mut head))?
     }
-    let address = stage(target.address, "address assignment", host.allocate_address(placement))?
+    let address = stage(mut step, target.address, "address assignment", host.allocate_address(placement))?
     assigned = .Some(address)
     target.address = address
     if sets_address {
         let unaddressed = target
         unaddressed.address = 0
-        stage(0, "set address", host.control_write(unaddressed, os.drivers.usb.protocol.SetupPacket.set_address(address)))?
+        stage(mut step, 0, "set address", host.control_write(unaddressed, os.drivers.usb.protocol.SetupPacket.set_address(address)))?
         os.drivers.usb.delay_ms(os.drivers.usb.protocol.ENUMERATION_SETTLE_MS)
     } else {
         os.drivers.usb.delay_ms(os.drivers.usb.protocol.ENUMERATION_SETTLE_MS)
-        stage(target.address, "device descriptor (8)", host.control_read(target, os.drivers.usb.protocol.SetupPacket.get_descriptor(os.drivers.usb.protocol.DESCRIPTOR_DEVICE, 0, 8), mut head))?
+        stage(mut step, target.address, "device descriptor (8)", host.control_read(target, os.drivers.usb.protocol.SetupPacket.get_descriptor(os.drivers.usb.protocol.DESCRIPTOR_DEVICE, 0, 8), mut head))?
     }
     target.max_packet = speed.endpoint_zero_packet(head[7])
     if !sets_address {
@@ -55,17 +68,26 @@ priv fn enumerate_assigned(
         os.drivers.usb.delay_ms(os.drivers.usb.protocol.ENUMERATION_SETTLE_MS)
     }
     let raw: [u8; 18] = [0u8; 18]
-    stage(target.address, "device descriptor", host.control_read(target, os.drivers.usb.protocol.SetupPacket.get_descriptor(os.drivers.usb.protocol.DESCRIPTOR_DEVICE, 0, os.drivers.usb.protocol.DEVICE_DESCRIPTOR_SIZE.to_u16()), mut raw))?
+    stage(mut step, target.address, "device descriptor", host.control_read(target, os.drivers.usb.protocol.SetupPacket.get_descriptor(os.drivers.usb.protocol.DESCRIPTOR_DEVICE, 0, os.drivers.usb.protocol.DEVICE_DESCRIPTOR_SIZE.to_u16()), mut raw))?
     let descriptor: os.drivers.usb.descriptor.DeviceDescriptor = os.drivers.usb.descriptor.DeviceDescriptor.parse(raw).ok_or(os.drivers.usb.error.UsbError.NoDevice)?
+    name = "${rs.hex(descriptor.vendor_id.to_u64(), 4)}:${rs.hex(descriptor.product_id.to_u64(), 4)}"
+    let pauses = os.drivers.usb.trouble.pauses(descriptor.vendor_id, descriptor.product_id, failed)
+    if pauses.device > 0 {
+        os.utils.bootlog.log("USB: enumeration addr ${address}: ${name} gets a pause of ${pauses.device} ms\n")
+        os.drivers.usb.delay_ms(pauses.device)
+        // The pause is not the device's fault: what follows has the usual time again.
+        host.set_budget(os.drivers.usb.Budget.after(os.drivers.usb.HOST_SCAN_BUDGET_MS))
+    }
     let header: [u8; 9] = [0u8; 9]
-    stage(target.address, "config header", host.control_read(target, os.drivers.usb.protocol.SetupPacket.get_descriptor(os.drivers.usb.protocol.DESCRIPTOR_CONFIGURATION, 0, os.drivers.usb.protocol.CONFIG_DESCRIPTOR_HEADER_SIZE.to_u16()), mut header))?
+    stage(mut step, target.address, "config header", host.control_read(target, os.drivers.usb.protocol.SetupPacket.get_descriptor(os.drivers.usb.protocol.DESCRIPTOR_CONFIGURATION, 0, os.drivers.usb.protocol.CONFIG_DESCRIPTOR_HEADER_SIZE.to_u16()), mut header))?
     let config: os.drivers.usb.descriptor.ConfigDescriptor = os.drivers.usb.descriptor.ConfigDescriptor.parse(header).ok_or(os.drivers.usb.error.UsbError.NoDevice)?
     let limit = std.num.max(host.max_transfer(), os.drivers.usb.protocol.CONFIG_DESCRIPTOR_HEADER_SIZE)
     let full_length = std.num.min(config.total_length.to_u64(), limit)
     let full: Vec<u8> = Vec.filled(full_length, 0u8)
-    stage(target.address, "config descriptor", host.control_read(target, os.drivers.usb.protocol.SetupPacket.get_descriptor(os.drivers.usb.protocol.DESCRIPTOR_CONFIGURATION, 0, full_length.to_u16()), mut full))?
+    os.drivers.usb.delay_ms(pauses.config)
+    stage(mut step, target.address, "config descriptor", host.control_read(target, os.drivers.usb.protocol.SetupPacket.get_descriptor(os.drivers.usb.protocol.DESCRIPTOR_CONFIGURATION, 0, full_length.to_u16()), mut full))?
     let parsed: os.drivers.usb.descriptor.ConfigDescriptor = os.drivers.usb.descriptor.ConfigDescriptor.parse(full).ok_or(os.drivers.usb.error.UsbError.NoDevice)?
-    stage(target.address, "set configuration", host.control_write(target, os.drivers.usb.protocol.SetupPacket.set_configuration(parsed.config_value)))?
+    stage(mut step, target.address, "set configuration", host.control_write(target, os.drivers.usb.protocol.SetupPacket.set_configuration(parsed.config_value)))?
     let device = os.drivers.usb.device.UsbDevice {
         address,
         speed,
@@ -78,6 +100,7 @@ priv fn enumerate_assigned(
         route,
         root_port,
     }
+    os.drivers.usb.descriptor.keep_config(host.location(), address, full)
     host.register(device)
     assigned = .None
     .Ok(device)

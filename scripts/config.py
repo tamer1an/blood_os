@@ -26,6 +26,10 @@ class ProjectConfig:
         return self.root_dir / "target" / "blood"
 
     @property
+    def guest_dir(self) -> Path:
+        return self.root_dir / "target" / "linux"
+
+    @property
     def esp_dir(self) -> Path:
         return self.root_dir / "target" / self.esp_dir_name
 

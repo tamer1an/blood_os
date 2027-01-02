@@ -1,0 +1,75 @@
+/// How far the picture is turned, clockwise, for screens that are built in or stand on their side.
+namespace common.turn
+
+@derive(Copy, Eq, Show)
+pub enum Turn {
+    Upright
+    Right
+    Half
+    Left
+}
+
+pub fn Turn.quarters(this: Turn) -> u64 {
+    match this {
+        Turn.Upright => 0
+        Turn.Right => 1
+        Turn.Half => 2
+        Turn.Left => 3
+    }
+}
+
+/// Four quarters are a full turn.
+pub fn Turn.from_quarters(quarters: u64) -> Turn {
+    match quarters % 4 {
+        1 => Turn.Right
+        2 => Turn.Half
+        3 => Turn.Left
+        _ => Turn.Upright
+    }
+}
+
+pub fn Turn.degrees(this: Turn) -> str {
+    match this {
+        Turn.Upright => "0"
+        Turn.Right => "90"
+        Turn.Half => "180"
+        Turn.Left => "270"
+    }
+}
+
+/// Whether width and height change places.
+pub fn Turn.sideways(this: Turn) -> bool {
+    this == Turn.Right || this == Turn.Left
+}
+
+/// What an argument asks for: degrees count from the screen's own top, words from how the picture is now.
+pub fn Turn.parse(this: Turn, text: str) -> Option<Turn> {
+    let word = rs.str_to_lowercase(text.trim())
+    let further: u64 = match word {
+        "0" => return .Some(Turn.Upright)
+        "90" => return .Some(Turn.Right)
+        "180" => return .Some(Turn.Half)
+        "270" => return .Some(Turn.Left)
+        "right" => 1
+        "flip" => 2
+        "left" => 3
+        _ => return .None
+    }
+    .Some(Turn.from_quarters(this.quarters() + further))
+}
+
+/// The line kept on the boot drive. The size belongs to it: the same stick may start a computer with another screen.
+pub fn Turn.record(this: Turn, width: u64, height: u64) -> str {
+    "${this.degrees()} ${width}x${height}\n"
+}
+
+/// What such a line says about a screen of that size.
+pub fn from_record(text: str, width: u64, height: u64) -> Turn {
+    for quarters in 1u64..4 {
+        let turn = Turn.from_quarters(quarters)
+        if text.trim() == turn.record(width, height).trim() {
+            return turn
+        }
+    }
+    Turn.Upright
+}

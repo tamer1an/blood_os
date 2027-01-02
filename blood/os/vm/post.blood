@@ -1,0 +1,40 @@
+/// Messages between the shell's command `linux` and the program that runs the machine: one box for each direction.
+namespace os.vm.post
+
+pub const MESSAGE_MAX: u64 = 4096
+priv const WAITING_MAX: u64 = 64
+
+pub const BOXES: hw.Locks<Vec<Vec<u8>>> = hw.Locks<Vec<Vec<u8>>> { slot: 160, len: 2, key: std.hot.box_key<Vec<Vec<u8>>>() }
+
+/// False when nobody has emptied the box for too long.
+pub fn send(to: u64, move message: Vec<u8>) -> bool needs { hw.Hw } {
+    BOXES.at(to).with({ mut list =>
+        if list.len() >= WAITING_MAX {
+            false
+        } else {
+            list.push(message.clone())
+            true
+        }
+    })
+}
+
+pub fn take(from: u64) -> Option<Vec<u8>> needs { hw.Hw } {
+    BOXES.at(from).with({ mut list => if list.is_empty() { Option<Vec<u8>>.None } else { .Some(rs.remove(mut list, 0)) } })
+}
+
+pub fn clear() needs { hw.Hw } {
+    for i in 0..2 {
+        BOXES.at(i).set(Vec.new())
+    }
+}
+
+test "messages come in order and the box has an end" {
+    provide { hw.Hw } {
+        clear()
+        for i in 0..64u8 {
+            assert send(1, [i])
+        }
+        assert !send(1, [0u8]) && take(0).is_none()
+        assert take(1) == .Some([0u8]) && take(1) == .Some([1u8])
+    }
+}

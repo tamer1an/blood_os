@@ -348,6 +348,18 @@ _Float16 __truncsfhf2(float x) {
 
 /* ---- memory that Blood code reaches by address -------------------------------------------------- */
 
+/* What the CPU says about itself, and its time stamp counter. Any program may ask. */
+void sys_cpuid(uint32_t leaf, uint32_t sub, uint32_t *out, size_t n) {
+    uint32_t a = leaf, b, c = sub, d;
+    __asm__ volatile("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d));
+    if (n >= 4) out[0] = a, out[1] = b, out[2] = c, out[3] = d;
+}
+uint64_t sys_rdtsc(void) {
+    uint32_t low, high;
+    __asm__ volatile("rdtsc" : "=a"(low), "=d"(high));
+    return (uint64_t)high << 32 | low;
+}
+
 void mem_poke(uint64_t at, uint8_t v) { *(volatile uint8_t *)at = v; }
 
 /* ---- start ----------------------------------------------------------------------------------------- */

@@ -68,9 +68,12 @@ priv fn execute(line: str, mut lang: common.i18n.Lang, app: str, version: str) -
         .Net => user.shell.launch.network("net", rest, lang)
         .Ping => user.shell.launch.network("ping", rest, lang)
         .Get => user.shell.launch.network("get", rest, lang)
+        .Linux => user.shell.linux.linux(rest, lang)
+        .Login => user.shell.linux.login(rest, lang)
         .Savelog => user.shell.commands.savelog(lang)
         .Uptime => user.shell.commands.uptime(lang)
         .Lang => user.shell.commands.set_language(rest, mut lang)
+        .Rotate => user.shell.system.rotate(rest, lang)
         .Theme => user.shell.system.theme(rest, lang)
         .Info => user.shell.system.info(lang, app, version)
         .About => user.shell.system.about(lang, app, version)
@@ -87,6 +90,10 @@ pub fn run(welcome: bool, app: str, version: str) needs { user.sys.Sys } {
     let lang = user.sys.lang()
     if welcome {
         user.output.message(common.style.Style.Hint, common.i18n.Msg.ShellWelcome, lang)
+    }
+    if user.sys.locked() {
+        // Nothing opens before the sign-in, and that is in Linux.
+        user.shell.linux.start("", lang)
     }
     let buffer: Vec<u8> = Vec.filled(LINE_LIMIT, 0u8)
     loop {

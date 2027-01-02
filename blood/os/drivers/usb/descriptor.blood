@@ -53,8 +53,33 @@ pub struct InterfaceDescriptor {
     pub endpoints: Vec<EndpointDescriptor>
 }
 
+/// The first configuration of a device, as read while it was set up.
+pub struct Kept {
+    pub controller: (u8, u8, u8)
+    pub address: u8
+    pub raw: Vec<u8>
+}
+
+pub const CONFIGS: hw.Lock<Vec<Kept>> = hw.Lock<Vec<Kept>> { slot: 3075, key: std.hot.box_key<Vec<Kept>>() }
+
+/// Called for every device that was set up, so an address used again never brings back the device before.
+pub fn keep_config(controller: (u8, u8, u8), address: u8, move raw: Vec<u8>) needs { hw.Hw } {
+    CONFIGS.with({ mut kept =>
+        kept.retain({ item => item.controller != controller || item.address != address })
+        kept.push(Kept { controller, address, raw: raw.clone() })
+    })
+}
+
+/// Some devices stop answering when they are asked for it again and again, so nobody does.
 pub fn read_config(mut host: os.drivers.usb.host.UsbHost, target: os.drivers.usb.device.UsbTarget) -> Result<Vec<u8>, os.drivers.usb.error.UsbError> needs { hw.Hw } {
-    read_config_at(mut host, target, 0)
+    let controller = host.location()
+    let known: Option<Vec<u8>> = CONFIGS.with({ mut kept =>
+        rs.position(kept, { item => item.controller == controller && item.address == target.address }).map({ move index => kept[index].raw.clone() })
+    })
+    match known {
+        .Some(raw) => .Ok(raw)
+        .None => read_config_at(mut host, target, 0)
+    }
 }
 
 /// A device may offer several configurations; `index` counts them from 0.

@@ -1,0 +1,12 @@
+# busybox init: starts everything, and starts it again when it ends.
+::sysinit:/opt/bloodos/rc
+::respawn:/usr/local/bin/node /opt/bloodos/agent.js
+::respawn:/opt/bloodos/service nodered
+::respawn:/opt/bloodos/service homeassistant
+::respawn:/opt/bloodos/service grocy-php
+::respawn:/opt/bloodos/service grocy-web
+::respawn:/opt/bloodos/service seatd
+::respawn:/opt/bloodos/service network
+::respawn:/opt/bloodos/service screen
+::ctrlaltdel:/bin/true
+::shutdown:/opt/bloodos/stop

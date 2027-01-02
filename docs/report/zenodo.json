@@ -2,8 +2,8 @@
   "title": "Porting an operating system from Rust to Blood: bare-metal execution, defects found, and the limits of a port tested mostly in an emulator",
   "upload_type": "publication",
   "publication_type": "technicalnote",
-  "publication_date": "2027-01-01",
-  "version": "0.2.1",
+  "publication_date": "2027-01-02",
+  "version": "0.5.0",
   "language": "eng",
   "access_right": "open",
   "license": "cc-by-4.0",
@@ -13,7 +13,7 @@
       "orcid": "0009-0008-6762-3671"
     }
   ],
-  "description": "<p>Blood is a young compiled language that checks memory use at compile time, stops on arithmetic overflow, and has no unsafe, no mutable globals and no inline assembly in ordinary code. It also has no bare-metal target. This report describes how Mind OS, an experimental x86-64 operating system of about 92,000 lines of Rust, was translated to it completely: UEFI loader, kernel, file systems, storage and USB drivers, isolated user programs and a language-model engine. Blood's Windows backend produces code that fits UEFI, and a runtime layer of about 1,750 lines of C and assembly supplies the rest. Kernel state moved from about 140 global variables to typed locks in numbered slots, and hardware access became an effect that function signatures declare. The work turned up 34 defects and weak points, most of them in logic that neither language checks. The integer path of the engine reached 87% of the original's speed in one run on one computer. The port passes its unit tests, fuzzing and scenarios in QEMU. On real hardware it has been started twice, briefly, on one desktop PC: screen, USB keyboard and mouse worked, and two faults showed that no test in QEMU had found.</p><p>Blood OS is a port of Mind OS by Andrii Diakun, who is not an author of this report and does not endorse it. The port and drafts of the report were written with Claude Code, an AI programming assistant. Not peer-reviewed.</p>",
+  "description": "<p>Blood is a young compiled language that checks memory use at compile time, stops on arithmetic overflow, and has no unsafe, no mutable globals and no inline assembly in ordinary code. It also has no bare-metal target. This report describes how Mind OS, an experimental x86-64 operating system of about 92,000 lines of Rust, was translated to it completely: UEFI loader, kernel, file systems, storage and USB drivers, isolated user programs and a language-model engine. Blood's Windows backend produces code that fits UEFI, and a runtime layer of about 2,100 lines of C and assembly supplies the rest. Kernel state moved from about 140 global variables to typed locks in numbered slots, and hardware access became an effect that function signatures declare. The work turned up 34 defects and weak points, most of them in logic that neither language checks. The integer path of the engine reached 87% of the original's speed in one run on one computer. The port has since grown a small virtual machine monitor that runs Linux on Intel and AMD processors, with all its devices in an isolated program; this has been tested in QEMU only. The port passes its unit tests, fuzzing and scenarios in QEMU. On real hardware it has been started a few times, briefly, on a desktop PC and a handheld computer. That showed two faults that no test in QEMU had found; the fix for one is confirmed on one of the two machines.</p><p>Blood OS is a port of Mind OS by Andrii Diakun, who is not an author of this report and does not endorse it. The port and drafts of the report were written with Claude Code, an AI programming assistant. Not peer-reviewed.</p>",
   "keywords": [
     "operating system",
     "language migration",

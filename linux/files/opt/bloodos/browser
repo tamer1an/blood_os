@@ -1,0 +1,20 @@
+#!/bin/sh
+# The browser on the guest's screen: Chromium when that option is there, otherwise Ladybird. With the word "ladybird" in
+# /etc/bloodos-browser it is Ladybird in any case.
+# The agent says which page answers: Home Assistant's, or Node-RED's.
+until [ -s /run/front ]; do sleep 0.3; done
+url=http://localhost:$(cat /run/front)/
+read -r wanted 2>/dev/null < /etc/bloodos-browser || wanted=
+if [ -x /usr/bin/chromium ] && [ "$wanted" != ladybird ]; then
+  # Whoever was signed in here before signs in again, under any address; nor does a changed copy of a page stay.
+  rm -rf "$HOME/.config/chromium/Default/Local Storage" "$HOME/.config/chromium/Default/Service Worker"
+  exec chromium --ozone-platform=wayland --disable-gpu --no-first-run --no-default-browser-check --password-store=basic \
+    --disable-background-networking --hide-crash-restore-bubble --start-maximized "$url"
+elif [ -x /opt/ladybird/AppRun ]; then
+  # Stopping Linux ends the browser at once. Without its list of open tabs it does not ask about that; bookmarks,
+  # history and cookies stay.
+  profile=$HOME/.local/share/Ladybird/Profiles/default
+  rm -rf "$profile"/Sessions.db* "$profile/CrashReports"
+  exec env QT_QPA_PLATFORM=wayland /opt/ladybird/AppRun "$url"
+fi
+exec sleep infinity

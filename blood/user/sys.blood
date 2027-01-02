@@ -10,6 +10,15 @@ pub extern service Sys {
     fn into(n: u64, a: u64, mut bytes: [u8]) -> i64 = "sys_in"
     fn into_first(n: u64, mut bytes: [u8]) -> i64 = "sys_in_first"
     fn into_last(n: u64, a: u64, b: u64, mut bytes: [u8]) -> i64 = "sys_in_last"
+    /// A number, a word, a slice and a last word.
+    fn middle(n: u64, a: u64, bytes: [u8], b: u64) -> i64 = "sys_middle"
+    /// Two numbers in front of a slice.
+    fn part(n: u64, op: u64, a: u64, bytes: [u8]) -> i64 = "sys_part"
+    fn part_into(n: u64, op: u64, a: u64, mut buffer: [u8]) -> i64 = "sys_part_into"
+    /// As `into`, for a block of quadwords.
+    fn words(n: u64, a: u64, mut block: [u64]) -> i64 = "sys_words"
+    fn cpuid(leaf: u32, sub: u32, mut out: [u32]) = "sys_cpuid"
+    fn rdtsc() -> u64 = "sys_rdtsc"
     /// Writes one byte to an address the kernel gave out.
     fn poke(at: u64, value: u8) = "mem_poke"
     /// How much more the heap may grow, whatever the machine has.
@@ -64,6 +73,8 @@ priv const SYS_AVAIL: u64 = 43
 priv const SYS_THEME: u64 = 44
 priv const SYS_PAGER: u64 = 45
 priv const SYS_NET: u64 = 46
+priv const SYS_VM: u64 = 47
+priv const SYS_DISK: u64 = 48
 
 pub const CAP_SYS_BOOT: u64 = 1
 
@@ -186,6 +197,16 @@ pub fn clear_screen() needs { Sys } {
 
 pub fn ram_indicator(value: u64) -> i64 needs { Sys } {
     Sys.plain(SYS_TERM, 2, value, 0, 0)
+}
+
+/// How many quarters the picture is turned clockwise.
+pub fn screen_turn() -> i64 needs { Sys } {
+    Sys.plain(SYS_TERM, 3, 0, 0, 0)
+}
+
+/// 0 when it is kept for the next start, 1 when not.
+pub fn turn_screen(quarters: u64) -> i64 needs { Sys } {
+    Sys.plain(SYS_TERM, 4, quarters, 0, 0)
 }
 
 pub fn set_lang(language: u64) needs { Sys } {
@@ -382,4 +403,120 @@ pub fn read_line(mut buffer: [u8]) -> Option<str> needs { Sys } {
 
 pub fn trim_line(text: str) -> str {
     rs.str_trim_matches_by(text, { ch => ch == '\r' || ch == '\n' || ch == ' ' || ch == '\t' })
+}
+
+/// 0 when this CPU can run a virtual machine; 1: it has no VT-x, 2: the firmware switched it off, 3: it is too old.
+pub fn vm_support() -> i64 needs { Sys } {
+    Sys.plain(SYS_VM, 0, 0, 0, 0)
+}
+
+/// Steps of `Sys.rdtsc` in a second, or 0.
+pub fn vm_clock() -> u64 needs { Sys } {
+    Sys.plain(SYS_VM, 1, 0, 0, 0).to_u64()
+}
+
+/// Makes the virtual machine and returns where its memory is.
+pub fn vm_create(bytes: u64) -> i64 needs { Sys } {
+    Sys.plain(SYS_VM, 2, bytes, 0, 0)
+}
+
+pub fn vm_boot(cr3: u64, gdt: u64, gdt_limit: u64) -> i64 needs { Sys } {
+    Sys.plain(SYS_VM, 3, cr3, gdt, gdt_limit)
+}
+
+pub fn vm_run(mut block: [u64]) -> i64 needs { Sys } {
+    Sys.words(SYS_VM, 4, mut block)
+}
+
+/// Rests until the time stamp `deadline` (0: none), a hundredth of a second at most.
+pub fn vm_idle(deadline: u64) needs { Sys } {
+    let _ = Sys.plain(SYS_VM, 5, deadline, 0, 0)
+}
+
+pub fn vm_log(text: [u8]) needs { Sys } {
+    let _ = Sys.out(SYS_VM, 6, text)
+}
+
+pub fn vm_time() -> u64 needs { Sys } {
+    Sys.plain(SYS_VM, 7, 0, 0, 0).to_u64()
+}
+
+pub fn disk_open(path: str, writable: bool) -> i64 needs { Sys } {
+    Sys.middle(SYS_DISK, 0, rs.bytes_of(path), rs.bool_u64(writable))
+}
+
+/// Between an open image and memory at an address. Whole sectors, 128 KiB at most.
+pub fn disk_read(fd: u64, offset: u64, at: u64, len: u64) -> i64 needs { Sys } {
+    Sys.plain(SYS_DISK, fd << 8 | 1, offset, at, len)
+}
+
+pub fn disk_write(fd: u64, offset: u64, at: u64, len: u64) -> i64 needs { Sys } {
+    Sys.plain(SYS_DISK, fd << 8 | 2, offset, at, len)
+}
+
+pub fn disk_sync(fd: u64) -> i64 needs { Sys } {
+    Sys.plain(SYS_DISK, fd << 8 | 3, 0, 0, 0)
+}
+
+pub fn disk_size(fd: u64) -> i64 needs { Sys } {
+    Sys.plain(SYS_DISK, fd << 8 | 4, 0, 0, 0)
+}
+
+/// Width and height of the screen, 32 bits each.
+pub fn vm_screen_size() -> u64 needs { Sys } {
+    Sys.plain(SYS_VM, 8, 0, 0, 0).to_u64()
+}
+
+/// Tells the system where in its memory the guest draws.
+pub fn vm_picture(at: u64, size: u64, stride: u64) -> i64 needs { Sys } {
+    Sys.plain(SYS_VM, 8, at, size, stride)
+}
+
+pub fn vm_input(mut events: [u64]) -> u64 needs { Sys } {
+    let count = Sys.words(SYS_VM, 9, mut events)
+    if count < 0 { 0 } else { count.to_u64() }
+}
+
+pub const LINUX_OFF: u64 = 0
+pub const LINUX_STARTING: u64 = 1
+pub const LINUX_READY: u64 = 2
+
+pub fn linux_state() -> u64 needs { Sys } {
+    Sys.plain(SYS_VM, 10, std.u64.MAX, 0, 0).to_u64() & 0xFF
+}
+
+/// Whether the system waits for a sign-in.
+pub fn locked() -> bool needs { Sys } {
+    Sys.plain(SYS_VM, 10, std.u64.MAX, 0, 0) >> 9 & 1 != 0
+}
+
+pub fn set_linux_state(state: u64) needs { Sys } {
+    let _ = Sys.plain(SYS_VM, 10, state, 0, 0)
+}
+
+pub fn show_linux() needs { Sys } {
+    let _ = Sys.plain(SYS_VM, 11, 1, 0, 0)
+}
+
+pub const TO_MACHINE: u64 = 0
+pub const FROM_MACHINE: u64 = 1
+pub const MESSAGE_MAX: u64 = 4096
+
+pub fn vm_send(to: u64, message: [u8]) -> bool needs { Sys } {
+    Sys.part(SYS_VM, 12, to, message) >= 0
+}
+
+/// A message into `buffer`, which has room for the longest.
+pub fn vm_take(from: u64, mut buffer: [u8]) -> Option<u64> needs { Sys } {
+    let count = Sys.part_into(SYS_VM, 13, from, mut buffer)
+    rs.then_some(count >= 0, count.to_u64())
+}
+
+pub fn vm_signed_in() needs { Sys } {
+    let _ = Sys.plain(SYS_VM, 14, 0, 0, 0)
+}
+
+/// 0 switches the sign-in at the start off, 1 on, 2 only asks. Returns whether it is on.
+pub fn vm_login(what: u64) -> i64 needs { Sys } {
+    Sys.plain(SYS_VM, 15, what, 0, 0)
 }

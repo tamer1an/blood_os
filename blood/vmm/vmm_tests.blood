@@ -1,0 +1,293 @@
+/// The guest is hostile: besides the normal cases, every reader gets damaged and random input here.
+namespace vmm.tests
+
+priv fn next(mut seed: u64) -> u64 {
+    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    seed ^ seed >> 29
+}
+
+priv fn kernel_head() -> Vec<u8> {
+    let h: Vec<u8> = Vec.filled(0x300, 0u8)
+    h[0x1F1] = 3
+    h[0x1FE] = 0x55
+    h[0x1FF] = 0xAA
+    h[0x201] = 0x6A
+    rs.copy(mut h[0x202..0x206], rs.bytes_of("HdrS"))
+    rs.copy(mut h[0x206..0x208], rs.to_le_bytes_u16(0x020F))
+    h[0x236] = 1
+    rs.copy(mut h[0x260..0x264], rs.to_le_bytes_u32(0x10_0000))
+    h
+}
+
+test "a kernel file is recognised and damaged ones are not" {
+    let memory = 256 * vmm.map.MIB
+    assert vmm.boot.parse(kernel_head(), 0x10_0000, memory) == .Ok(vmm.boot.Kernel { offset: 2048, init_size: 0x10_0000, header_end: 0x26C })
+    let old = kernel_head()
+    old[0x206] = 5
+    assert vmm.boot.parse(old, 0x10_0000, memory) == .Err(.TooOld)
+    assert vmm.boot.parse(kernel_head(), 1000, memory) == .Err(.NotLinux)
+    assert vmm.boot.parse(kernel_head(), 0x10_0000, 16 * vmm.map.MIB) == .Err(.NoRoom)
+    assert vmm.boot.parse(kernel_head()[..0x200], 0x10_0000, memory) == .Err(.NotLinux)
+    let seed: u64 = 1
+    for _ in 0..2000 {
+        let h = kernel_head()
+        for _ in 0..4 {
+            h[0x1F0 + next(mut seed) % 0x80] = (next(mut seed) & 0xFF).to_u8()
+        }
+        if vmm.boot.parse(h, 0x10_0000, memory) is .Ok(k) {
+            assert k.offset < 0x10_0000 && k.header_end <= 0x290
+        }
+    }
+}
+
+test "the screen lies at the end of the memory" {
+    let .Some(s) = vmm.boot.place_screen(512 * vmm.map.MIB, 1280, 800) else {
+        assert false
+        return
+    }
+    assert s.at == 508 * vmm.map.MIB && s.stride == 5120 && s.bytes() == 4_096_000
+    assert vmm.boot.place_screen(64 * vmm.map.MIB, 1280, 800).is_none()
+    assert vmm.boot.place_screen(512 * vmm.map.MIB, 0, 800).is_none()
+}
+
+test "Linux finds its parameters and the interrupt table" {
+    provide { vmm.ram.Ram } {
+        vmm.ram.Ram.use_own()
+        let memory = 512 * vmm.map.MIB
+        let k = rs.unwrap_ok(vmm.boot.parse(kernel_head(), 0x10_0000, memory))
+        assert vmm.boot.prepare(kernel_head(), k, "console=ttyS0", memory, vmm.boot.place_screen(memory, 800, 600)).is_ok()
+        let p = vmm.map.BOOT_PARAMETERS
+        assert vmm.ram.Ram.r32(p + 0x202) == 0x5372_6448
+        assert vmm.ram.Ram.r8(p + 0x1E8) == 4
+        assert vmm.ram.Ram.r64(p + 0x2D0 + 40) == vmm.map.MIB && vmm.ram.Ram.r64(p + 0x2D0 + 48) == 509 * vmm.map.MIB
+        // Both checksums of the table come out as zero.
+        let at = vmm.map.MP_TABLE
+        for (start, len) in [(at, 16u64), (at + 16, vmm.ram.Ram.r16(at + 20).to_u64())] {
+            let sum: u8 = 0
+            for i in 0..len {
+                sum = sum.wrapping_add(vmm.ram.Ram.r8(start + i))
+            }
+            assert sum == 0
+        }
+        // The first instruction of the kernel is where the page tables say.
+        assert vmm.decode.walk(vmm.map.PAGE_TABLES, vmm.boot.entry()) == .Some(vmm.boot.entry())
+        assert vmm.decode.walk(vmm.map.PAGE_TABLES, 1u64 << 40).is_none()
+    }
+}
+
+test "interrupts come in order of rank and one at a time" {
+    let a = vmm.apic.Apic.new()
+    a.pulse(5)
+    assert a.next().is_none()
+    assert a.write(0x80F, 0x1FF)
+    a.select = 0x10 + 2 * 5
+    a.io_write(0x10, 0x35)
+    a.select = 0x10 + 2 * 6
+    a.io_write(0x10, 0x52)
+    a.pulse(5)
+    a.pulse(6)
+    a.pulse(24)
+    assert a.next() == .Some(0x52u8)
+    a.taken(0x52)
+    assert a.next().is_none()
+    assert a.write(0x80B, 0)
+    assert a.next() == .Some(0x35u8)
+    assert a.write(0x808, 0x30)
+    assert a.next().is_none()
+    assert a.write(0x808, 0)
+    // The timer, only in the mode that is offered.
+    assert a.write(0x6E0, 1000)
+    assert a.deadline == 0
+    assert a.write(0x832, 0x4_00EC)
+    assert a.write(0x6E0, 1000)
+    a.tick(999)
+    assert a.next() == .Some(0x35u8)
+    a.tick(1000)
+    assert a.next() == .Some(0xECu8) && a.deadline == 0
+    assert !a.write(0x1B, 0) && !a.write(0x900, 0) && a.read(0x900).is_none()
+}
+
+test "any write to the controllers is survived" {
+    let a = vmm.apic.Apic.new()
+    let seed: u64 = 7
+    for _ in 0..20000 {
+        let value = next(mut seed)
+        let _ = a.write(0x800 + (next(mut seed) & 0xFF).to_u32(), value)
+        a.io_write(next(mut seed) % 0x20, (value & 0xFFFF_FFFF).to_u32())
+        let _ = a.io_read(0x10)
+        let _ = a.read(0x800 + (next(mut seed) & 0xFF).to_u32())
+        a.pulse((value & 0x1F).to_u8())
+        if a.next() is .Some(v) {
+            assert v >= 16
+            a.taken(v)
+        }
+    }
+}
+
+test "the serial port sends, receives and interrupts" {
+    let u = vmm.uart.Uart.new()
+    u.write(3, 0x83)
+    u.write(0, 1)
+    u.write(3, 3)
+    u.write(0, 'h')
+    assert u.output == ['h'] && !u.interrupts()
+    u.write(1, 3)
+    assert u.interrupts() && u.read(2) & 0xF == 2 && !u.interrupts()
+    u.feed(rs.bytes_of("ok"))
+    assert u.interrupts() && u.read(2) & 0xF == 4 && u.read(5) & 1 == 1
+    assert u.read(0) == 'o' && u.read(0) == 'k' && !u.interrupts() && u.read(0) == 0
+}
+
+test "moves to and from devices are understood" {
+    let r: Vec<u64> = [0x1122_3344_5566_7788 + i for i in 0..16]
+    // mov %eax,(%rdx); mov 0x10(%rdi),%eax; movl $7,0x50(%rax); mov %r9d,disp32(%r12); mov %ah,(%rbx); movzwl (%rcx),%edx
+    let a = rs.unwrap(vmm.decode.decode([0x89, 0x02]))
+    assert a.length == 2 && a.write && a.size == 4 && a.value(r) == 0x5566_7788
+    a = rs.unwrap(vmm.decode.decode([0x8B, 0x47, 0x10, 0x90]))
+    assert a.length == 3 && !a.write
+    a.store(mut r, 0xFFFF_FFFF_8000_0001)
+    assert r[0] == 0x8000_0001
+    a = rs.unwrap(vmm.decode.decode([0xC7, 0x40, 0x50, 7, 0, 0, 0]))
+    assert a.length == 7 && a.value(r) == 7
+    a = rs.unwrap(vmm.decode.decode([0x45, 0x89, 0x8C, 0x24, 1, 2, 3, 4]))
+    assert a.length == 8 && a.register == 9
+    a = rs.unwrap(vmm.decode.decode([0x88, 0x23]))
+    assert a.register == 16 && a.size == 1
+    a = rs.unwrap(vmm.decode.decode([0x0F, 0xB7, 0x11]))
+    r[2] = std.u64.MAX
+    a.store(mut r, 0xABCD_1234)
+    assert a.size == 2 && r[2] == 0x1234
+    // Register to register, something else, and instructions cut short.
+    for bad in [[0x89u8, 0xC0, 0, 0], [0x01, 0x02, 0, 0], [0xF3, 0xA4, 0, 0]] {
+        assert vmm.decode.decode(bad).is_none()
+    }
+    assert vmm.decode.decode([0x8B, 0x47]).is_none() && vmm.decode.decode([]).is_none() && vmm.decode.decode([0xC7, 0x40, 0x50, 7, 0]).is_none()
+}
+
+test "random bytes never lead the decoder past its input" {
+    let seed: u64 = 3
+    for _ in 0..50000 {
+        let len = next(mut seed) % 16
+        let code = [(next(mut seed) & 0xFF).to_u8() for _ in 0..len]
+        if vmm.decode.decode(code) is .Some(a) {
+            assert a.length <= len && a.register < 20 && (a.register < 16 || a.size == 1)
+            let r: Vec<u64> = Vec.filled(16, std.u64.MAX)
+            let _ = a.value(r)
+            a.store(mut r, next(mut seed))
+        }
+    }
+}
+
+priv const DESCRIPTORS: u64 = 0x1000
+priv const AVAILABLE: u64 = 0x2000
+priv const USED: u64 = 0x3000
+
+priv fn device() -> vmm.virtio.Device needs { vmm.ram.Ram } {
+    vmm.ram.Ram.use_own()
+    let d = vmm.virtio.Device.new(vmm.virtio.BLOCK, 0, [1u8, 2, 3, 4, 5, 6, 7, 8])
+    d.write(0x70, 3)
+    d.write(0x24, 1)
+    d.write(0x20, 1)
+    d.write(0x70, 11)
+    d.write(0x38, 8)
+    d.write(0x80, DESCRIPTORS.to_u32())
+    d.write(0x90, AVAILABLE.to_u32())
+    d.write(0xA0, USED.to_u32())
+    d.write(0x44, 1)
+    d.write(0x70, 15)
+    d
+}
+
+priv fn descriptor(i: u64, at: u64, len: u32, flags: u16, link: u16) needs { vmm.ram.Ram } {
+    vmm.ram.Ram.w64(DESCRIPTORS + i * 16, at)
+    vmm.ram.Ram.w32(DESCRIPTORS + i * 16 + 8, len)
+    vmm.ram.Ram.w16(DESCRIPTORS + i * 16 + 12, flags)
+    vmm.ram.Ram.w16(DESCRIPTORS + i * 16 + 14, link)
+}
+
+test "a request goes through a queue and back" {
+    provide { vmm.ram.Ram } {
+        let d = device()
+        assert d.read(0, 4) == 0x7472_6976 && d.read(0x100, 8) == 0x0807_0605_0403_0201 && d.read(0x44, 4) == 1 && d.live()
+        assert d.take(0).is_none() && !d.broken
+        descriptor(2, 0x5000, 4, 1, 3)
+        descriptor(3, 0x6000, 8, 2, 0)
+        vmm.ram.Ram.w32(0x5000, 0x0403_0201)
+        vmm.ram.Ram.w16(AVAILABLE + 4, 2)
+        vmm.ram.Ram.w16(AVAILABLE + 2, 1)
+        let c = rs.unwrap(d.take(0))
+        assert c.head == 2 && c.parts.len() == 2 && vmm.virtio.gather(c.parts, 100) == [1u8, 2, 3, 4] && vmm.virtio.total(c.parts, true) == 8
+        assert vmm.virtio.scatter(c.parts, Vec.filled(10, 9u8)) == 8
+        d.answer(0, c.head, 8)
+        assert vmm.ram.Ram.r16(USED + 2) == 1 && vmm.ram.Ram.r32(USED + 4) == 2 && vmm.ram.Ram.r32(USED + 8) == 8 && d.interrupt == 1
+        assert d.take(0).is_none()
+        d.write(0x64, 1)
+        assert d.interrupt == 0
+    }
+}
+
+test "requests that break the rules stop the device and nothing else" {
+    provide { vmm.ram.Ram } {
+        // A ring of descriptors, one outside the memory, one past the table, and more requests than there is room for.
+        for case in 0..4 {
+            let d = device()
+            descriptor(0, 0x5000, 4, 1, 0)
+            if case == 1 { descriptor(0, 0xF_FFFF, 4, 0, 0) }
+            if case == 2 { descriptor(0, 0x5000, 4, 1, 8) }
+            vmm.ram.Ram.w16(AVAILABLE + 2, if case == 3 { 9 } else { 1 })
+            assert d.take(0).is_none() && d.broken && d.read(0x70, 4) & 0x40 != 0
+            d.write(0x70, 0)
+            assert !d.broken && !d.live()
+        }
+        let d = device()
+        d.queues[0].available = std.u64.MAX - 3
+        assert d.take(0).is_none() && d.broken
+    }
+}
+
+test "random queues and registers are survived" {
+    provide { vmm.ram.Ram } {
+        let seed: u64 = 11
+        for _ in 0..3000 {
+            let d = device()
+            for i in 0..8 {
+                descriptor(i, next(mut seed) % 0x12_0000, (next(mut seed) % 0x2_0000).to_u32(), (next(mut seed) % 4).to_u16(), (next(mut seed) % 9).to_u16())
+                vmm.ram.Ram.w16(AVAILABLE + 4 + i * 2, (next(mut seed) % 9).to_u16())
+            }
+            vmm.ram.Ram.w16(AVAILABLE + 2, (next(mut seed) % 10).to_u16())
+            for _ in 0..4 {
+                if next(mut seed) % 4 == 0 {
+                    d.write(next(mut seed) % 0x110, (next(mut seed) & 0xFFFF_FFFF).to_u32())
+                }
+                if d.take(0) is .Some(c) {
+                    assert c.parts.len() <= 8
+                    for p in c.parts {
+                        assert p.at + p.len.to_u64() <= 1u64 << 20
+                    }
+                    d.answer(0, c.head, 1)
+                }
+                let _ = d.read(next(mut seed) % 0x200, 8)
+            }
+        }
+    }
+}
+
+test "the guest sees no more of the CPU than it can use" {
+    let all_ = vmm.cpuid.Leaf { a: std.u32.MAX, b: std.u32.MAX, c: std.u32.MAX, d: std.u32.MAX }
+    let one = vmm.cpuid.answer(1, 0, all_, 0, 7, 3_000_000_000)
+    // No VT-x, no MWAIT, no performance counters, no PCID; OSXSAVE only once it is switched on.
+    assert one.c >> 5 & 1 == 0 && one.c >> 3 & 1 == 0 && one.c >> 15 & 1 == 0 && one.c >> 17 & 1 == 0 && one.c >> 27 & 1 == 0
+    assert vmm.cpuid.answer(1, 0, all_, 1 << 18, 7, 0).c >> 27 & 1 == 1
+    assert one.d >> 7 & 1 == 0 && one.d >> 14 & 1 == 0
+    // No AVX-512, no protection keys.
+    let seven = vmm.cpuid.answer(7, 0, all_, 0, 7, 0)
+    assert seven.b >> 16 & 1 == 0 && seven.c == 0 && seven.d == 0
+    let clock = vmm.cpuid.answer(0x15, 0, all_, 0, 7, 3_504_123_000)
+    assert clock.c.to_u64() * clock.b.to_u64() / clock.a.to_u64() == 3_504_123_000
+    assert vmm.cpuid.answer(0x12, 0, all_, 0, 7, 0) == vmm.cpuid.Leaf.default()
+}
+
+test "only CPUs that are not Intel's are told how fast their clock is" {
+    assert vmm.cpuid.clock_words(0x756E_6547, 2_800_000_000) == ""
+    assert vmm.cpuid.clock_words(0x6874_7541, 2_800_123_456) == " tsc=reliable tsc_early_khz=2800123"
+}

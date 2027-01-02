@@ -75,6 +75,22 @@ def build_modules(config: ProjectConfig) -> bool:
     return _make(config, "modules")
 
 
+def build_guest(config: ProjectConfig) -> bool:
+    """Linux for the module `linux`: its kernel, and its files as images. Docker keeps every step that did not change."""
+    docker = config.find_docker()
+    if not docker:
+        log_error("Docker is not installed. Linux is put together in containers.")
+        return False
+    source = config.root_dir / "linux"
+    for recipe, what in (("kernel.Dockerfile", "kernel"), ("Dockerfile", "files")):
+        log_step(f"Building Linux for the virtual machine: {what} (the first time takes minutes and needs the network)")
+        command = [str(docker), "build", "-f", str(source / recipe), "--output", str(config.guest_dir), str(source)]
+        if subprocess.run(command, check=False).returncode != 0:
+            log_error(f"The {what} of Linux could not be built.")
+            return False
+    return True
+
+
 def check_project(config: ProjectConfig) -> bool:
     log_step("Checking the code and running the unit tests")
     return _make(config, "test")

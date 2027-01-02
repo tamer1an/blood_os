@@ -1,0 +1,24 @@
+Linux inside Blood OS
+=====================
+
+The folder LINUX holds other people's software, unchanged unless noted. Blood OS runs it in a virtual machine; it is not part
+of Blood OS, and each piece keeps its own licence.
+
+LINUX/VMLINUZ        Linux 6.18.71, GNU GPL version 2 only. Unchanged source: https://cdn.kernel.org/pub/linux/kernel/v6.x/
+                     Its configuration is linux/kernel.config in the source of Blood OS.
+LINUX/BASE.SQF       Debian 13 packages (GPL, LGPL, MIT, BSD and others), Node.js (MIT and others), Node-RED (Apache 2.0) and
+                     the npm packages Node-RED needs.
+LINUX/LADYBIRD.SQF   Ladybird, 2-clause BSD, with the libraries its authors bundle, and Debian packages.
+LINUX/HOME.SQF       Home Assistant 2026.12.4, Apache 2.0, from its official image with Alpine Linux, Python and their packages;
+                     Grocy 4.7.1, MIT, from the app of the Home Assistant community (MIT) with PHP and nginx; hass_ingress
+                     1.4.0, Apache 2.0; node-red-contrib-home-assistant-websocket, MIT. Debugging tables (*.map) are left out.
+LINUX/CHROMIUM.SQF   Chromium from Debian, BSD and others.
+LINUX/RUST.SQF       Rust from Debian, MIT or Apache 2.0, and GCC, GPL version 3 with its runtime exception.
+LINUX/DATA.IMG       Empty at first; what you change in Linux.
+
+The licence texts are inside: in Linux, /usr/share/doc/<package>/copyright, /usr/share/common-licenses,
+/opt/nodered/node_modules/<package>, /opt/homeassistant, /opt/grocy, /opt/bloodos/home, and /opt/ladybird/usr/share/doc.
+
+Source code of every Debian package, in exactly these versions: https://snapshot.debian.org, archive debian and
+debian-security, 2026-12-31 00:00 UTC. Source code of the Alpine packages in HOME.SQF:
+https://gitlab.alpinelinux.org/alpine/aports, in the branch of the version named in their etc/alpine-release. The recipe that puts it all together, linux/Dockerfile, is in the source of Blood OS.

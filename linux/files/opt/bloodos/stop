@@ -1,0 +1,10 @@
+#!/bin/sh
+# Last program: what runs may finish its work, and everything reaches the disk. Blood OS waits 30 seconds for all of it.
+pkill -TERM -u hass,nodered,grocy
+for i in $(seq 100); do
+  pgrep -u hass,nodered >/dev/null || break
+  sleep 0.2
+done
+sync
+mount -o remount,ro / 2>/dev/null
+sync

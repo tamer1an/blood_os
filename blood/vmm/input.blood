@@ -1,0 +1,73 @@
+/// How the keyboard and the mouse describe themselves to the guest (VIRTIO 1.2, 5.8).
+namespace vmm.input
+
+priv const NAME: u8 = 1
+priv const SERIAL: u8 = 2
+priv const IDS: u8 = 3
+priv const EVENTS: u8 = 0x11
+priv const EV_KEY: u8 = 1
+priv const EV_REL: u8 = 2
+/// With it Linux repeats a held key by itself.
+priv const EV_REPEAT: u8 = 0x14
+
+pub const LAST_KEY: u64 = 127
+
+/// The answer to a question: the whole page of settings, of which the guest wrote the first two bytes.
+pub fn describe(mouse: bool, select: u8, sub: u8) -> Vec<u8> {
+    let answer: Vec<u8> = Vec.new()
+    match select {
+        NAME => answer.append_cloned(rs.bytes_of(if mouse { "Blood OS mouse" } else { "Blood OS keyboard" }))
+        SERIAL => answer.append_cloned(rs.bytes_of("1"))
+        // Virtual bus, no maker.
+        IDS => answer.append_cloned([6u8, 0, 0, 0, if mouse { 2 } else { 1 }, 0, 1, 0])
+        EVENTS => match sub {
+            EV_KEY => {
+                answer = if mouse { Vec.filled(35, 0u8) } else { Vec.filled(16, 0xFFu8) }
+                if mouse {
+                    // Left, right and middle button: 0x110 to 0x112.
+                    answer[34] = 7
+                } else {
+                    answer[0] = 0xFE
+                }
+            }
+            // X, Y and the wheel.
+            EV_REL if mouse => answer.append_cloned([3u8, 1])
+            EV_REPEAT if !mouse => answer.push(1)
+            _ => {}
+        }
+        _ => {}
+    }
+    let page: Vec<u8> = [select, sub, answer.len().to_u8(), 0, 0, 0, 0, 0]
+    page.append_cloned(answer)
+    while page.len() < 136 {
+        page.push(0)
+    }
+    page
+}
+
+/// Whether an event (type, code and value, see `os.vm.input`) comes from the mouse.
+pub fn of_mouse(event: u64) -> bool {
+    event >> 48 == 2 || event >> 32 & 0xFFFF > LAST_KEY
+}
+
+/// An event as the guest reads it, and the mark that ends a group.
+pub fn bytes(event: u64) -> [u8; 8] {
+    let out: [u8; 8] = [0u8; 8]
+    rs.copy(mut out[0..2], rs.to_le_bytes_u16((event >> 48).to_u16()))
+    rs.copy(mut out[2..4], rs.to_le_bytes_u16((event >> 32 & 0xFFFF).to_u16()))
+    rs.copy(mut out[4..8], rs.to_le_bytes_u32((event & 0xFFFF_FFFF).to_u32()))
+    out
+}
+
+test "both devices describe themselves" {
+    let k = describe(false, 0x11, 1)
+    assert k.len() == 136 && k[2] == 16 && k[8] == 0xFE && k[23] == 0xFF && k[24] == 0
+    let m = describe(true, 0x11, 1)
+    assert m[2] == 35 && m[8 + 34] == 7 && m[8 + 33] == 0
+    assert describe(true, 0x11, 2)[2] == 2 && describe(false, 0x11, 2)[2] == 0 && describe(false, 0x11, 0x14)[2] == 1
+    for select in 0..=255u8 {
+        assert describe(true, select, 7).len() == 136
+    }
+    assert bytes(1u64 << 48 | 30u64 << 32 | 1) == [1u8, 0, 30, 0, 1, 0, 0, 0]
+    assert of_mouse(1u64 << 48 | 0x110u64 << 32) && of_mouse(2u64 << 48) && !of_mouse(1u64 << 48 | 30u64 << 32)
+}

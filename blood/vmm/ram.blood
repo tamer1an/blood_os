@@ -1,0 +1,22 @@
+/// The guest's memory. All addresses are the guest's own and are checked at every access.
+namespace vmm.ram
+
+pub extern service Ram {
+    /// From now on the guest's memory is `bytes` at address `at` of this program.
+    fn use_at(at: u64, bytes: u64) = "ram_use"
+    fn use_own() = "ram_use_own"
+    fn fits(at: u64, n: u64) -> bool = "ram_fits"
+    fn here(at: u64) -> u64 = "ram_at"
+    fn r8(at: u64) -> u8 = "ram_r8"
+    fn r16(at: u64) -> u16 = "ram_r16"
+    fn r32(at: u64) -> u32 = "ram_r32"
+    fn r64(at: u64) -> u64 = "ram_r64"
+    fn w8(at: u64, value: u8) = "ram_w8"
+    fn w16(at: u64, value: u16) = "ram_w16"
+    fn w32(at: u64, value: u32) = "ram_w32"
+    fn w64(at: u64, value: u64) = "ram_w64"
+    /// False, and nothing copied, when not all of it lies in the memory.
+    fn get(at: u64, mut to: [u8]) -> bool = "ram_get"
+    fn put(at: u64, from: [u8]) -> bool = "ram_put"
+    fn fence() = "ram_fence"
+}

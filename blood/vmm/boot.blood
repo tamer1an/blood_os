@@ -1,0 +1,190 @@
+/// Loading Linux: the 64-bit boot protocol (Documentation/arch/x86/boot.rst) and the MP table (Intel's MultiProcessor
+/// Specification 1.4).
+namespace vmm.boot
+
+priv const HEADER: u64 = 0x1F1
+priv const MAGIC: u32 = 0x5372_6448
+priv const ENTRY_64: u64 = 0x200
+priv const PAGE: u64 = 4096
+
+@derive(Copy, Eq, Show)
+pub enum LoadError {
+    NotLinux
+    TooOld
+    NoRoom
+}
+
+/// What the first sectors of the kernel file say.
+@derive(Copy, Eq, Show)
+pub struct Kernel {
+    /// Where in the file the part starts that runs in protected and 64-bit mode.
+    pub offset: u64
+    /// Memory it needs while it unpacks itself.
+    pub init_size: u64
+    pub header_end: u64
+}
+
+/// Checks the beginning of a kernel file of `size` bytes.
+pub fn parse(head: [u8], size: u64, memory: u64) -> Result<Kernel, LoadError> {
+    if head.len() < 0x268 || std.bytes.load_u32_le(head, 0x202) != MAGIC || head[0x1FE] != 0x55 || head[0x1FF] != 0xAA {
+        return .Err(.NotLinux)
+    }
+    // Protocol 2.12 has the flag for the 64-bit entry.
+    if std.bytes.load_u16_le(head, 0x206) < 0x020C || std.bytes.load_u16_le(head, 0x236) & 1 == 0 {
+        return .Err(.TooOld)
+    }
+    let sectors = if head[HEADER] == 0 { 4u64 } else { head[HEADER].to_u64() }
+    let offset = (sectors + 1) * 512
+    let init_size = std.bytes.load_u32_le(head, 0x260).to_u64()
+    let header_end = 0x202 + head[0x201].to_u64()
+    if offset >= size || header_end > 0x290 || header_end > head.len() {
+        return .Err(.NotLinux)
+    }
+    let need = std.num.max(init_size, size - offset)
+    if vmm.map.KERNEL + need > memory {
+        return .Err(.NoRoom)
+    }
+    .Ok(Kernel { offset, init_size, header_end })
+}
+
+/// The guest's screen: 32 bits a pixel, blue first.
+@derive(Copy, Eq, Show)
+pub struct Screen {
+    pub at: u64
+    pub width: u32
+    pub height: u32
+    pub stride: u32
+}
+
+pub fn Screen.bytes(this: Screen) -> u64 {
+    this.stride.to_u64() * this.height.to_u64()
+}
+
+/// Puts the screen at the end of the memory, on a 2 MiB border, so that Linux can map it in large pieces.
+pub fn place_screen(memory: u64, width: u32, height: u32) -> Option<Screen> {
+    if width == 0 || height == 0 || width > 8192 || height > 8192 {
+        return .None
+    }
+    let s = Screen { at: 0, width, height, stride: width * 4 }
+    let room = (s.bytes() + 2 * vmm.map.MIB - 1) / (2 * vmm.map.MIB) * (2 * vmm.map.MIB)
+    if room + 128 * vmm.map.MIB > memory {
+        return .None
+    }
+    s.at = memory - room
+    .Some(s)
+}
+
+/// Writes everything Linux expects to find, next to the kernel itself. `head` is the start of the kernel file.
+pub fn prepare(head: [u8], kernel: Kernel, command: str, memory: u64, screen: Option<Screen>) -> Result<(), LoadError> needs { vmm.ram.Ram } {
+    let p = vmm.map.BOOT_PARAMETERS
+    let zero: [u8; 4096] = [0u8; 4096]
+    let text = rs.bytes_of(command)
+    if text.len() > 2000 || !vmm.ram.Ram.put(p, zero) || !vmm.ram.Ram.put(p + HEADER, head[HEADER..kernel.header_end]) || !vmm.ram.Ram.put(vmm.map.COMMAND_LINE, text) {
+        return .Err(.NoRoom)
+    }
+    vmm.ram.Ram.w8(vmm.map.COMMAND_LINE + text.len(), 0)
+    vmm.ram.Ram.w8(p + 0x210, 0xFF)
+    vmm.ram.Ram.w32(p + 0x228, vmm.map.COMMAND_LINE.to_u32())
+    let usable_end = if screen is .Some(s) { s.at } else { memory }
+    let ranges: [(u64, u64, u32); 4] = [(0u64, vmm.map.LOW_MEMORY_END, 1u32), (vmm.map.MP_TABLE, vmm.map.MIB, 2), (vmm.map.MIB, usable_end, 1), (usable_end, memory, 2)]
+    let count: u64 = 0
+    for (start, end, kind) in ranges {
+        if end > start {
+            let at = p + 0x2D0 + count * 20
+            vmm.ram.Ram.w64(at, start)
+            vmm.ram.Ram.w64(at + 8, end - start)
+            vmm.ram.Ram.w32(at + 16, kind)
+            count += 1
+        }
+    }
+    vmm.ram.Ram.w8(p + 0x1E8, count.to_u8())
+    if screen is .Some(s) {
+        // As the firmware's own graphics would be announced.
+        vmm.ram.Ram.w8(p + 0x0F, 0x70)
+        vmm.ram.Ram.w16(p + 0x12, s.width.to_u16())
+        vmm.ram.Ram.w16(p + 0x14, s.height.to_u16())
+        vmm.ram.Ram.w16(p + 0x16, 32)
+        vmm.ram.Ram.w32(p + 0x18, s.at.to_u32())
+        vmm.ram.Ram.w32(p + 0x1C, s.bytes().to_u32())
+        vmm.ram.Ram.w16(p + 0x24, s.stride.to_u16())
+        // Size and place of red, green, blue and the unused eight bits.
+        let colours: [u8; 8] = [8u8, 16, 8, 8, 8, 0, 8, 24]
+        let _ = vmm.ram.Ram.put(p + 0x26, colours)
+    }
+    tables()
+    mp_table()
+    .Ok(())
+}
+
+/// Segments and page tables for the first instructions: the first 4 GiB at their own addresses.
+priv fn tables() needs { vmm.ram.Ram } {
+    let gdt: [u64; 6] = [0u64, 0, 0x00AF_9B00_0000_FFFF, 0x00CF_9300_0000_FFFF, 0x0000_8B00_0000_FFFF, 0]
+    for i in 0..6 {
+        vmm.ram.Ram.w64(vmm.map.GDT + i * 8, gdt[i])
+    }
+    let top = vmm.map.PAGE_TABLES
+    let zero: [u8; 4096] = [0u8; 4096]
+    let _ = vmm.ram.Ram.put(top, zero)
+    let _ = vmm.ram.Ram.put(top + PAGE, zero)
+    vmm.ram.Ram.w64(top, top + PAGE | 3)
+    for g in 0..4 {
+        let directory = top + PAGE * (2 + g)
+        vmm.ram.Ram.w64(top + PAGE + g * 8, directory | 3)
+        for i in 0..512 {
+            vmm.ram.Ram.w64(directory + i * 8, (g * 512 + i) * 2 * vmm.map.MIB | 0x83)
+        }
+    }
+}
+
+pub const GDT_LIMIT: u64 = 47
+
+pub fn entry() -> u64 {
+    vmm.map.KERNEL + ENTRY_64
+}
+
+priv fn checksum(bytes: [u8]) -> u8 {
+    let sum: u8 = 0
+    for b in bytes {
+        sum = sum.wrapping_add(b)
+    }
+    0u8.wrapping_sub(sum)
+}
+
+/// One CPU, one IOAPIC with every line of the ISA bus on the pin of the same number, and the local lines.
+priv fn mp_table() needs { vmm.ram.Ram } {
+    let entries: Vec<u8> = Vec.new()
+    // Processor 0, usable, the one that boots.
+    entries.append_cloned([0u8, 0, 0x14, 3])
+    entries.push_u32_le(0x600)
+    entries.push_u32_le(0x201)
+    entries.push_u64_le(0)
+    entries.append_cloned([1u8, 0])
+    entries.append_cloned(rs.bytes_of("ISA   "))
+    entries.append_cloned([2u8, 1, 0x11, 1])
+    entries.push_u32_le(vmm.map.IOAPIC.to_u32())
+    for line in 0..16u8 {
+        entries.append_cloned([3u8, 0, 0, 0, 0, line, 1, line])
+    }
+    // The external interrupt and the non-maskable one at the CPU's own two inputs.
+    entries.append_cloned([4u8, 3, 0, 0, 0, 0, 0, 0])
+    entries.append_cloned([4u8, 1, 0, 0, 0, 0, 0xFF, 1])
+    let table: Vec<u8> = Vec.new()
+    table.append_cloned(rs.bytes_of("PCMP"))
+    table.push_u16_le((44 + entries.len()).to_u16())
+    table.append_cloned([4u8, 0])
+    table.append_cloned(rs.bytes_of("BLOODOS LINUX GUEST "))
+    table.push_u32_le(0)
+    table.push_u16_le(0)
+    table.push_u16_le(22)
+    table.push_u32_le(vmm.map.LAPIC.to_u32())
+    table.push_u32_le(0)
+    table.append_cloned(entries)
+    table[7] = checksum(table)
+    let pointer: Vec<u8> = Vec.new()
+    pointer.append_cloned(rs.bytes_of("_MP_"))
+    pointer.push_u32_le((vmm.map.MP_TABLE + 16).to_u32())
+    pointer.append_cloned([1u8, 4, 0, 0, 0, 0, 0, 0])
+    pointer[10] = checksum(pointer)
+    let _ = vmm.ram.Ram.put(vmm.map.MP_TABLE, pointer)
+    let _ = vmm.ram.Ram.put(vmm.map.MP_TABLE + 16, table)
+}

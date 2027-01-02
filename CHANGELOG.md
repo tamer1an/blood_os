@@ -3,6 +3,22 @@
 The newest version is on top. The history of Mind OS, which Blood OS is a port of, is in
 [docs/upstream/CHANGELOG.md](docs/upstream/CHANGELOG.md).
 
+## 0.5.0
+
+- The new image `--image home` has Home Assistant in the Linux inside, with Node-RED and Grocy in its sidebar. You sign in once, with the password Blood OS shows, and that also opens Blood OS after `login on`. Devices in your network work; Zigbee, Z-Wave and Bluetooth sticks do not, and there is no add-on store.
+- Linux inside also runs on AMD processors with AMD-V, which the firmware may call SVM Mode; `hwtest` shows whether a computer can. Tried only on an AMD processor that QEMU imitates, so a real one may still show mistakes.
+- Linux inside is harder to break: if Home Assistant does not start, Node-RED's sign-in appears after about four minutes; a new password (`linux password`) ends every session of the old one; turning Linux off gives its programs up to 20 seconds to save. All this was tried in QEMU only. There Linux crashed three times in all while starting, the cause is still not known, and now it starts again by itself, up to three times.
+- USB sticks that need time while they are set up get it. The stick that was not recognized on two real computers (`090c:1000`) is now the boot drive on one of them, a Steam Deck; the other, a desktop PC, has not been tried with this version yet. `hwtest` names USB devices that could not be set up, with the step that failed, and shows the processor's temperature.
+- `rotate right` turns the picture for screens that are built in sideways, like the Steam Deck's; `left`, `flip` and 0, 90, 180 or 270 work too. The boot stick keeps the choice, for a screen of that size only. Tried in QEMU so far. The Tab key now also finishes names of files, folders and programs.
+
+## 0.4.0
+
+- `linux` starts a real Linux inside Blood OS, in a virtual machine like WSL 2 on Windows, and shows its screen; Ctrl+Alt+B goes back. `linux <command>` runs a command there. It needs an Intel processor with VT-x and the image `--image linux`.
+- That Linux comes with Node.js, Node-RED and the browser Ladybird. `--with chromium` adds Chromium, and `--with rust` adds Rust and Cargo.
+- `login on`: from the next start Blood OS opens only after signing in to Node-RED. It is a lock on the screen and does not encrypt anything; F11 at the start still opens the recovery console.
+- Node-RED makes its own password at the first start and answers only inside Linux, until you ask for the network with `linux start lan`.
+- All of this was tried in QEMU only, not on a real computer. Once in about 180 starts there Linux crashed while starting; the cause is not known yet.
+
 ## 0.3.0
 
 - The image for a stick is made of modules: `--image mini` is the system alone, `core` what there was before, `full` everything, and `--with` and `--without` choose single ones.

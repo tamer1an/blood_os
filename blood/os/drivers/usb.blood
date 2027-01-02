@@ -230,6 +230,19 @@ pub fn keyboard_ready() -> bool needs { hw.Hw } {
     os.drivers.usb.hid.attached()
 }
 
+/// Vendor and product of every device.
+pub fn names() -> Vec<str> needs { hw.Hw } {
+    let out: Vec<str> = Vec.new()
+    HOSTS.with({ mut hosts =>
+        for host in hosts {
+            for device in host.devices() {
+                out.push("${rs.hex(device.vendor_id.to_u64(), 4)}:${rs.hex(device.product_id.to_u64(), 4)}")
+            }
+        }
+    })
+    out
+}
+
 pub struct DashboardStats {
     pub controllers: Vec<str>
     pub devices: u64

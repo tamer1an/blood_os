@@ -92,6 +92,66 @@ pub const SYS_PAGER: u64 = 45
 
 pub const SYS_NET: u64 = 46
 
+/// The virtual machine, for a program with `CAP_VM`.
+pub const SYS_VM: u64 = 47
+
+/// 0 when this CPU can run one, else why not; see `os.vm.vmx`.
+pub const VM_SUPPORT: u64 = 0
+
+/// Steps of the time stamp counter per second, or 0.
+pub const VM_CLOCK: u64 = 1
+
+pub const VM_CREATE: u64 = 2
+
+pub const VM_BOOT: u64 = 3
+
+pub const VM_RUN: u64 = 4
+
+pub const VM_IDLE: u64 = 5
+
+/// Text of the guest's console, for the machine's serial port.
+pub const VM_LOG: u64 = 6
+
+/// Date and time of the machine: year, month, day, hour, minute and second, from the 40th bit down, a byte for each but
+/// the year. 0 when the clock does not say.
+pub const VM_TIME: u64 = 7
+
+/// Size of the screen, or with an address where the guest draws: size and bytes in a row follow.
+pub const VM_DISPLAY: u64 = 8
+
+/// Keys and mouse for the guest, as quadwords: type, code and value.
+pub const VM_INPUT: u64 = 9
+
+/// What the guest does, see `os.vm.screen`; with all bits set only asks. In bit 8 whether it is in front, in bit 9 whether
+/// the system is locked.
+pub const VM_STATE: u64 = 10
+
+pub const VM_FRONT: u64 = 11
+
+/// A box, see `os.vm.post`, and a message.
+pub const VM_SEND: u64 = 12
+
+pub const VM_TAKE: u64 = 13
+
+pub const VM_SIGNED_IN: u64 = 14
+
+/// 0 off, 1 on, otherwise asks.
+pub const VM_LOGIN: u64 = 15
+
+/// Images for the virtual machine: the operation, and the descriptor eight bits above it.
+pub const SYS_DISK: u64 = 48
+
+pub const DISK_OPEN: u64 = 0
+
+pub const DISK_READ: u64 = 1
+
+pub const DISK_WRITE: u64 = 2
+
+pub const DISK_SYNC: u64 = 3
+
+/// Bytes of whole sectors.
+pub const DISK_SIZE: u64 = 4
+
 pub const NET_STATUS: u64 = 0
 
 pub const NET_SWITCH: u64 = 1

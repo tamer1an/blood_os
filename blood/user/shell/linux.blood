@@ -1,0 +1,71 @@
+// The commands `linux` and `login`. The machine itself is the program `kernel:linux`, which runs beside the shell.
+namespace user.shell.linux
+
+priv const PROGRAM: str = "kernel:linux"
+
+priv fn runs() -> bool needs { user.sys.Sys } {
+    user.sys.linux_state() != user.sys.LINUX_OFF
+}
+
+/// Starts Linux and does not wait for it. `mode` is empty or "lan".
+pub fn start(mode: str, lang: common.i18n.Lang) needs { user.sys.Sys } {
+    // What is left of an earlier one. Without any this returns at once.
+    let _ = user.sys.wait(0)
+    let pid = user.sys.spawn(PROGRAM, "machine ${mode}".trim())
+    if pid < 0 {
+        user.output.error("linux", pid, lang)
+    }
+}
+
+/// Lets Linux finish its work, if it runs.
+pub fn stop(lang: common.i18n.Lang) needs { user.sys.Sys } {
+    if runs() {
+        ask("stop", lang)
+    }
+}
+
+priv fn ask(words: str, lang: common.i18n.Lang) needs { user.sys.Sys } {
+    let result = user.shell.launch.launch(PROGRAM, words)
+    if result < 0 {
+        user.output.error("linux", result, lang)
+    } else if result > 1 {
+        user.output.status(common.i18n.Msg.UserExitPrefix, result, lang)
+    }
+}
+
+pub fn linux(rest: str, lang: common.i18n.Lang) needs { user.sys.Sys } {
+    let words = rest.trim()
+    let begin = words.is_empty() || words == "start" || words == "start lan"
+    if begin && runs() {
+        user.sys.show_linux()
+    } else if begin {
+        start(if words == "start lan" { "lan" } else { "" }, lang)
+    } else if runs() {
+        ask(words, lang)
+    } else {
+        user.output.message(common.style.Style.Hint, common.i18n.Msg.LinuxIsOff, lang)
+    }
+}
+
+pub fn login(rest: str, lang: common.i18n.Lang) needs { user.sys.Sys } {
+    let what: u64 = match rest.trim() {
+        "on" => 1
+        "off" => 0
+        "" | "status" => 2
+        _ => {
+            user.output.message(common.style.Style.Error, common.i18n.Msg.UsageLogin, lang)
+            return
+        }
+    }
+    if what == 1 && user.sys.linux_state() != user.sys.LINUX_READY {
+        // Whoever has not seen it work would lock themselves out.
+        user.output.message(common.style.Style.Error, common.i18n.Msg.LoginNoPassword, lang)
+        return
+    }
+    let result = user.sys.vm_login(what)
+    if result < 0 {
+        user.output.error("login", result, lang)
+        return
+    }
+    user.output.message(common.style.Style.Success, if result == 1 { common.i18n.Msg.LoginOn } else { common.i18n.Msg.LoginOff }, lang)
+}

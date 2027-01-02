@@ -9,6 +9,10 @@
 The optional `lua` program uses a design by **Khaled Ferjani** from
 [rezk2ll/blood-os](https://github.com/rezk2ll/blood-os) (MIT). See [NOTICE](NOTICE).
 
+Three features of version 0.5.0 were suggested by reading what other systems for the same kind of computer can do; no code was
+taken: AMD processors by [ReBIOS](https://github.com/ReBIOS-Project/ReBIOS), the processor's temperature by
+[seb8rx/bloodos](https://github.com/seb8rx/bloodos), names finished with Tab by rezk2ll/blood-os.
+
 The port, its tests and its documents were written with Claude Code, an AI programming assistant, on behalf of
 Andrii Trybynenko.
 

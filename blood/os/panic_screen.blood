@@ -40,7 +40,14 @@ priv fn show(title: str, lines: [str]) needs { hw.Hw } {
     let .Some(Some(fb)) = SCREEN.try_with({ mut s => rs.first(s) }) else {
         return
     }
-    let d = os.drivers.display.KernelDisplay.direct(fb)
+    // A turned picture needs the copy in memory. Both are plain memory that was set aside before the kernel ran.
+    let (turn, buffer) = (os.turn.wanted(), os.turn.BUFFER.load())
+    let d = if turn == .Upright || buffer == 0 { os.drivers.display.KernelDisplay.direct(fb) } else { os.drivers.display.KernelDisplay.new(fb, buffer, 0).turned(turn) }
+    draw(d, title, lines)
+    d.flush_all()
+}
+
+priv fn draw(d: os.drivers.display.KernelDisplay, title: str, lines: [str]) needs { hw.Hw } {
     d.fill_rect(0, 0, d.width(), d.height(), BG)
     let width = d.width() - 2 * MARGIN
     if width < 200 {
@@ -76,4 +83,32 @@ priv fn show(title: str, lines: [str]) needs { hw.Hw } {
 
 priv fn text(d: os.drivers.display.KernelDisplay, x: i32, y: i32, line: str, color: common.palette.Rgb) needs { hw.Hw } {
     let _ = os.font.FONTS.at(os.font.Face.Small.index()).try_with({ mut f => os.font.paint(d, f, x, y, line, d.fb.pixel_word(color)) })
+}
+
+test "the last message is turned like everything else" {
+    provide { hw.Hw } {
+        let (width, height) = (400u64, 640u64)
+        let bytes = width * height * 4
+        let screen = hw.Hw.dma_alloc(bytes, 64)
+        let buffer = hw.Hw.dma_alloc(bytes, 64)
+        let fb = os.drivers.display.FrameBufferConfig { base: screen, size: bytes, width, height, stride: width, format: .Bgr }
+        os.utils.bootlog.LOG.set(os.utils.bootlog.BootLog { ring: Vec.new() })
+        os.utils.buildinfo.TEXT.set("test")
+        os.font.FONTS.at(os.font.Face.Small.index()).set(os.font.Font.parse([]))
+        set_screen(fb)
+        os.turn.BUFFER.store(buffer)
+        for (quarters, x, y) in [(0u8, 65u64, 65u64), (1, 334, 65), (2, 334, 574), (3, 65, 574)] {
+            os.turn.WANTED.store(quarters)
+            hw.Hw.mem_fill(screen, 0, bytes)
+            show("T", ["line"])
+            // The upper left corner of the title bar.
+            assert hw.Hw.r32(screen + (y * width + x) * 4) == fb.pixel_word(HEADER)
+            assert hw.Hw.r32(screen) == fb.pixel_word(BG) && hw.Hw.r32(screen + bytes - 4) == fb.pixel_word(BG)
+        }
+        os.turn.WANTED.store(0)
+        os.turn.BUFFER.store(0)
+        SCREEN.set(Vec.new())
+        hw.Hw.dma_free(screen)
+        hw.Hw.dma_free(buffer)
+    }
 }

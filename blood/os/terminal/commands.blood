@@ -329,6 +329,24 @@ pub fn execute_command(
                 .None => error(os.utils.i18n.tr(common.i18n.Msg.BadTheme))
             }
         }
+        common.command.Command.Rotate => {
+            let prefix = os.utils.i18n.tr(common.i18n.Msg.TurnNowPrefix)
+            let now = os.turn.wanted()
+            let .Some(name) = rs.at(parts, 1) else {
+                return CommandOutput.Multiple([("${prefix}${now.degrees()}", os.terminal.theme.good()), (os.utils.i18n.tr(common.i18n.Msg.UsageRotate), os.terminal.theme.note())])
+            }
+            let .Some(turn) = now.parse(name) else {
+                return error(os.utils.i18n.tr(common.i18n.Msg.UsageRotate))
+            }
+            if !os.turn.possible() {
+                return error(os.utils.i18n.tr(common.i18n.Msg.ErrUnsupportedFeature))
+            }
+            let output: Vec<(str, common.palette.Rgb)> = [("${prefix}${turn.degrees()}", os.terminal.theme.good())]
+            if os.turn.choose(turn).is_err() {
+                output.push((os.utils.i18n.tr(common.i18n.Msg.TurnNotKept), os.terminal.theme.note()))
+            }
+            CommandOutput.Multiple(output)
+        }
         common.command.Command.Drives => styled(os.sysinfo.drives(vfs))
         common.command.Command.Drive => {
             if parts.len() < 2 || parts.len() > 3 {

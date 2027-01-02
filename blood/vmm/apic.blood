@@ -1,0 +1,214 @@
+/// The interrupt controllers the guest sees: the CPU's own in x2APIC mode, and one IOAPIC. One CPU, edges only.
+namespace vmm.apic
+
+/// A set of 256 vectors.
+@derive(Copy, Eq, Show, Default)
+pub struct Vectors {
+    pub a: u64
+    pub b: u64
+    pub c: u64
+    pub d: u64
+}
+
+pub fn Vectors.word(this: Vectors, i: u64) -> u64 {
+    match i {
+        0 => this.a
+        1 => this.b
+        2 => this.c
+        _ => this.d
+    }
+}
+
+priv fn Vectors.set_word(mut this: Vectors, i: u64, value: u64) {
+    match i {
+        0 => { this.a = value }
+        1 => { this.b = value }
+        2 => { this.c = value }
+        _ => { this.d = value }
+    }
+}
+
+pub fn Vectors.add(mut this: Vectors, v: u8) {
+    let i = (v / 64).to_u64()
+    this.set_word(i, this.word(i) | 1u64 << v % 64)
+}
+
+pub fn Vectors.remove(mut this: Vectors, v: u8) {
+    let i = (v / 64).to_u64()
+    this.set_word(i, this.word(i) & ~(1u64 << v % 64))
+}
+
+pub fn Vectors.highest(this: Vectors) -> Option<u8> {
+    for back in 0..4 {
+        let i = 3 - back
+        let w = this.word(i)
+        if w != 0 {
+            return .Some((i * 64 + 63 - w.leading_zeros()).to_u8())
+        }
+    }
+    .None
+}
+
+priv const MASKED: u32 = 1u32 << 16
+priv const MODE_DEADLINE: u32 = 2
+pub const PINS: u64 = 24
+/// The CPU's own controller is on, in x2APIC mode, and belongs to the CPU that boots.
+pub const BASE: u64 = vmm.map.LAPIC | 1 << 11 | 1 << 10 | 1 << 8
+
+pub struct Apic {
+    pub waiting: Vectors
+    pub serving: Vectors
+    pub priority: u32
+    pub spurious: u32
+    /// Timer, thermal, counters, line 0, line 1, error.
+    pub local: [u32; 6]
+    pub divide: u32
+    /// Time stamp of the next timer interrupt, or 0.
+    pub deadline: u64
+    pub pins: [u64; 24]
+    pub select: u32
+}
+
+pub fn Apic.new() -> Apic {
+    Apic {
+        waiting: Vectors.default(), serving: Vectors.default(), priority: 0, spurious: 0xFF,
+        local: [MASKED; 6], divide: 0, deadline: 0, pins: [MASKED.to_u64(); 24], select: 0,
+    }
+}
+
+priv fn Apic.request(mut this: Apic, vector: u32) {
+    // The first sixteen are not for interrupts.
+    if vector & 0xFF >= 16 {
+        this.waiting.add((vector & 0xFF).to_u8())
+    }
+}
+
+/// A device pulses its line.
+pub fn Apic.pulse(mut this: Apic, line: u8) {
+    if line.to_u64() < PINS {
+        let pin = this.pins[line.to_u64()]
+        if pin & MASKED.to_u64() == 0 {
+            this.request((pin & 0xFF).to_u32())
+        }
+    }
+}
+
+/// Raises the timer interrupt when its time has come.
+pub fn Apic.tick(mut this: Apic, now: u64) {
+    if this.deadline != 0 && now >= this.deadline {
+        this.deadline = 0
+        if this.local[0] & MASKED == 0 {
+            this.request(this.local[0])
+        }
+    }
+}
+
+/// The vector the CPU should take next. It has to outrank what is being served and the priority the guest set.
+pub fn Apic.next(this: Apic) -> Option<u8> {
+    if this.spurious >> 8 & 1 == 0 {
+        return .None
+    }
+    let v = this.waiting.highest()?
+    let floor = std.num.max((this.serving.highest() ?? 0) >> 4, (this.priority >> 4 & 15).to_u8())
+    rs.then_some(v >> 4 > floor, v)
+}
+
+/// The CPU took `vector`.
+pub fn Apic.taken(mut this: Apic, vector: u8) {
+    this.waiting.remove(vector)
+    this.serving.add(vector)
+}
+
+priv fn local_index(reg: u32) -> Option<u64> {
+    match reg {
+        n if n >= 0x832 && n <= 0x837 => .Some((reg - 0x832).to_u64())
+        _ => .None
+    }
+}
+
+/// A register of the CPU's controller, by its number as a model-specific register. `.None`: there is none.
+pub fn Apic.read(this: Apic, reg: u32) -> Option<u64> {
+    if local_index(reg) is .Some(i) {
+        return .Some(this.local[i].to_u64())
+    }
+    .Some(match reg {
+        0x802 => 0
+        0x803 => 0x0005_0014
+        0x808 | 0x80A => this.priority.to_u64()
+        0x80D => 1
+        0x80F => this.spurious.to_u64()
+        n if n >= 0x810 && n <= 0x817 => half(this.serving, reg - 0x810)
+        n if n >= 0x818 && n <= 0x81F => 0
+        n if n >= 0x820 && n <= 0x827 => half(this.waiting, reg - 0x820)
+        0x828 | 0x82F | 0x830 | 0x838 | 0x839 => 0
+        0x83E => this.divide.to_u64()
+        0x6E0 => this.deadline
+        0x1B => BASE
+        _ => return .None
+    })
+}
+
+priv fn half(v: Vectors, i: u32) -> u64 {
+    v.word((i / 2).to_u64()) >> i % 2 * 32 & 0xFFFF_FFFF
+}
+
+/// False for a register that is not there or cannot be written.
+pub fn Apic.write(mut this: Apic, reg: u32, value: u64) -> bool {
+    let low = (value & 0xFFFF_FFFF).to_u32()
+    if local_index(reg) is .Some(i) {
+        this.local[i] = low & 0x0007_F7FF
+        if i == 0 && low >> 17 & 3 != MODE_DEADLINE {
+            this.deadline = 0
+        }
+        return true
+    }
+    match reg {
+        0x808 => { this.priority = low & 0xFF }
+        0x80B => if this.serving.highest() is .Some(v) { this.serving.remove(v) }
+        0x80F => { this.spurious = low & 0x1FF }
+        0x828 | 0x82F | 0x838 => {}
+        0x830 => {
+            // Interrupts between CPUs: with one, only those to itself arrive.
+            let to = value >> 32
+            let short = low >> 18 & 3
+            if low >> 8 & 7 == 0 && (short == 1 || short == 2 || short == 0 && (to == 0 || to == 0xFFFF_FFFF)) {
+                this.request(low)
+            }
+        }
+        0x83E => { this.divide = low & 0xB }
+        0x83F => this.request(low)
+        0x6E0 => if this.local[0] >> 17 & 3 == MODE_DEADLINE { this.deadline = value }
+        0x1B => return value == BASE
+        _ => return false
+    }
+    true
+}
+
+/// The IOAPIC has two registers in memory: a number, and a window on the register of that number.
+pub fn Apic.io_read(this: Apic, offset: u64) -> u32 {
+    if offset == 0 {
+        return this.select
+    }
+    if offset != 0x10 {
+        return 0
+    }
+    match this.select {
+        0 => 1u32 << 24
+        1 => 0x0017_0011
+        n if n >= 0x10 && n < 0x40 => (this.pins[((n - 0x10) / 2).to_u64()] >> (n & 1) * 32 & 0xFFFF_FFFF).to_u32()
+        _ => 0
+    }
+}
+
+pub fn Apic.io_write(mut this: Apic, offset: u64, value: u32) {
+    if offset == 0 {
+        this.select = value & 0xFF
+        return
+    }
+    let n = this.select
+    if offset != 0x10 || n < 0x10 || n >= 0x10 + 2 * PINS.to_u32() {
+        return
+    }
+    let pin = ((n - 0x10) / 2).to_u64()
+    this.pins[pin] = if n & 1 == 0 { this.pins[pin] & ~0xFFFF_FFFF | (value & 0x0001_AFFF).to_u64() } else { this.pins[pin] & 0xFFFF_FFFF | value.to_u64() << 32 }
+}

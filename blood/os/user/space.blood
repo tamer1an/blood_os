@@ -11,6 +11,7 @@ pub enum Embedded {
     Init
     Shell
     Net
+    Linux
 }
 
 pub fn Embedded.bytes(this: Embedded) -> Vec<u8> needs { hw.Hw } {
@@ -22,6 +23,7 @@ pub fn Embedded.bytes(this: Embedded) -> Vec<u8> needs { hw.Hw } {
         .Init => 4
         .Shell => 5
         .Net => 6
+        .Linux => 7
     }
     let start = hw.Hw.symbol(hw.SYM_PROGRAMS + index * 2)
     hw.bytes(start, hw.Hw.symbol(hw.SYM_PROGRAMS + index * 2 + 1) - start)

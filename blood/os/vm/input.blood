@@ -1,0 +1,230 @@
+/// Keys and mouse for the guest, in the numbers Linux gives them (include/uapi/linux/input-event-codes.h), and the one
+/// combination that belongs to this system: Ctrl+Alt+B changes between both.
+namespace os.vm.input
+
+pub const KEY: u64 = 1
+pub const MOTION: u64 = 2
+pub const WHEEL: u64 = 8
+pub const BUTTONS: u64 = 0x110
+
+priv const QUEUE_LIMIT: u64 = 512
+priv const B: u64 = 48
+priv const CTRL: [u64; 2] = [29u64, 97]
+priv const ALT: [u64; 2] = [56u64, 100]
+
+/// Keys from 0x04 on in the order of the USB tables ("HID Usage Tables", page 0x07).
+priv const USB: [u8; 98] = [
+    30u8, 48, 46, 32, 18, 33, 34, 35, 23, 36, 37, 38, 50, 49, 24, 25, 16, 19, 31, 20, 22, 47, 17, 45, 21, 44,
+    2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 28, 1, 14, 15, 57, 12, 13, 26, 27, 43, 43, 39, 40, 41, 51, 52, 53, 58,
+    59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 87, 88, 99, 70, 119, 110, 102, 104, 111, 107, 109, 106, 105, 108, 103,
+    69, 98, 55, 74, 78, 96, 79, 80, 81, 75, 76, 77, 71, 72, 73, 82, 83, 86, 127,
+]
+/// Ctrl, Shift, Alt and the logo key on the left, then on the right: the bits of a keyboard report.
+priv const MODIFIERS: [u8; 8] = [29u8, 42, 56, 125, 97, 54, 100, 126]
+
+/// 256 keys, held or not.
+@derive(Copy, Eq, Show, Default)
+pub struct Held {
+    pub low: u64
+    pub high: u64
+}
+
+pub fn Held.has(this: Held, code: u64) -> bool {
+    (if code < 64 { this.low >> code.to_u32() } else if code < 128 { this.high >> (code - 64).to_u32() } else { 0 }) & 1 != 0
+}
+
+pub fn Held.set(mut this: Held, code: u64, down: bool) {
+    let bit = 1u64 << (code % 64).to_u32()
+    if code < 64 {
+        this.low = if down { this.low | bit } else { this.low & ~bit }
+    } else if code < 128 {
+        this.high = if down { this.high | bit } else { this.high & ~bit }
+    }
+}
+
+pub struct State {
+    /// What is pressed on the keyboards, and what the guest believes to be.
+    pub held: Held
+    pub told: Held
+    pub buttons: u8
+    /// PS/2: the byte 0xE0 came before.
+    pub extended: bool
+    pub queue: Vec<u64>
+}
+
+pub fn State.new() -> State {
+    State { held: Held.default(), told: Held.default(), buttons: 0, extended: false, queue: Vec.new() }
+}
+
+pub const STATE: hw.Lock<State> = hw.Lock<State> { slot: 154, key: std.hot.box_key<State>() }
+
+pub fn event(kind: u64, code: u64, value: i32) -> u64 {
+    kind << 48 | code << 32 | value.to_u32().to_u64()
+}
+
+priv fn State.push(mut this: State, kind: u64, code: u64, value: i32) {
+    if this.queue.len() < QUEUE_LIMIT {
+        this.queue.push(event(kind, code, value))
+    }
+}
+
+/// A key goes down or up. `front`: the guest is on the screen. Returns true when it is time to change sides.
+pub fn State.key(mut this: State, code: u64, down: bool, front: bool) -> bool {
+    let fresh = down && !this.held.has(code)
+    this.held.set(code, down)
+    if fresh && code == B && (this.held.has(CTRL[0]) || this.held.has(CTRL[1])) && (this.held.has(ALT[0]) || this.held.has(ALT[1])) {
+        return true
+    }
+    // Repeating a held key is the guest's own business.
+    if !down && this.told.has(code) || front && fresh {
+        this.told.set(code, down)
+        this.push(KEY, code, rs.bool_u8(down).to_i32())
+    }
+    false
+}
+
+/// Lets go of everything in the guest, when the keys go elsewhere from now on.
+pub fn State.let_go(mut this: State) {
+    for code in 0..128 {
+        if this.told.has(code) {
+            this.push(KEY, code, 0)
+        }
+    }
+    this.told = Held.default()
+    this.buttons_to(0)
+}
+
+priv fn State.buttons_to(mut this: State, buttons: u8) {
+    for i in 0..3u8 {
+        let bit = 1u8 << i
+        if (this.buttons ^ buttons) & bit != 0 {
+            this.push(KEY, BUTTONS + i.to_u64(), if buttons & bit != 0 { 1 } else { 0 })
+        }
+    }
+    this.buttons = buttons
+}
+
+pub fn State.pointer(mut this: State, dx: i32, dy: i32, wheel: i32, buttons: u8) {
+    for (axis, amount) in [(0u64, dx), (1, dy), (WHEEL, wheel)] {
+        if amount != 0 {
+            this.push(MOTION, axis, amount)
+        }
+    }
+    this.buttons_to(buttons)
+}
+
+/// The key a PS/2 keyboard means, and whether it went down. Most of set 1 is how Linux numbers keys.
+pub fn State.scancode(mut this: State, byte: u8) -> Option<(u64, bool)> {
+    if byte == 0xE0 {
+        this.extended = true
+        return .None
+    }
+    let (extended, down, code) = (this.extended, byte < 0x80, byte & 0x7F)
+    this.extended = false
+    if !extended {
+        return rs.then_some(code >= 1 && code <= 0x58, (code.to_u64(), down))
+    }
+    let key: u64 = match code {
+        0x1C => 96
+        0x1D => 97
+        0x35 => 98
+        0x37 => 99
+        0x38 => 100
+        0x47 | 0x48 | 0x49 => (code - 0x47).to_u64() + 102
+        0x4B => 105
+        0x4D => 106
+        0x4F | 0x50 | 0x51 | 0x52 | 0x53 => (code - 0x4F).to_u64() + 107
+        0x5B | 0x5C | 0x5D => (code - 0x5B).to_u64() + 125
+        _ => return .None
+    }
+    .Some((key, down))
+}
+
+priv fn press(code: u64, down: bool) needs { hw.Hw } {
+    if STATE.with({ mut s => s.key(code, down, os.vm.screen.front()) }) {
+        os.vm.screen.change_sides()
+    }
+}
+
+/// Every byte of a PS/2 keyboard.
+pub fn ps2(byte: u8) needs { hw.Hw } {
+    if STATE.with({ mut s => s.scancode(byte) }) is .Some((code, down)) {
+        press(code, down)
+    }
+}
+
+/// The key a USB keyboard means by a number in its reports.
+pub fn usb_key(usage: u8) -> Option<u64> {
+    rs.then_some(usage >= 4 && usage - 4 < 98, USB[(std.num.max(usage, 4) - 4).to_u64() % 98].to_u64())
+}
+
+/// Two reports of a USB keyboard that follow each other: eight bits of modifiers, then up to six keys.
+pub fn usb(before: u8, keys_before: [u8; 6], now: u8, keys: [u8; 6]) needs { hw.Hw } {
+    for i in 0..8u8 {
+        let bit = 1u8 << i
+        if (before ^ now) & bit != 0 {
+            press(MODIFIERS[i.to_u64()].to_u64(), now & bit != 0)
+        }
+    }
+    for usage in keys_before {
+        if !rs.has(keys, usage) && usb_key(usage) is .Some(code) {
+            press(code, false)
+        }
+    }
+    for usage in keys {
+        if !rs.has(keys_before, usage) && usb_key(usage) is .Some(code) {
+            press(code, true)
+        }
+    }
+}
+
+/// Up to `limit` events, oldest first.
+pub fn take(limit: u64) -> Vec<u64> needs { hw.Hw } {
+    STATE.with({ mut s =>
+        let out: Vec<u64> = Vec.new()
+        while out.len() < limit && !s.queue.is_empty() {
+            out.push(rs.remove(mut s.queue, 0))
+        }
+        out
+    })
+}
+
+test "keys reach the guest once, and only while it is in front" {
+    let s = State.new()
+    assert !s.key(30, true, false) && s.queue.is_empty()
+    assert !s.key(30, false, false) && s.queue.is_empty()
+    for _ in 0..3 {
+        assert !s.key(30, true, true)
+    }
+    assert !s.key(30, false, true)
+    assert s.queue == [event(KEY, 30, 1), event(KEY, 30, 0)]
+}
+
+test "Ctrl+Alt+B changes sides and leaves no key behind" {
+    let s = State.new()
+    assert !s.key(29, true, true) && !s.key(56, true, true)
+    assert s.key(48, true, true)
+    // Held down it does not flicker.
+    assert !s.key(48, true, true)
+    s.let_go()
+    assert s.queue == [event(KEY, 29, 1), event(KEY, 56, 1), event(KEY, 29, 0), event(KEY, 56, 0)]
+    assert !s.key(29, false, false) && s.queue.len() == 4
+}
+
+test "both kinds of keyboard give the same numbers" {
+    let s = State.new()
+    assert s.scancode(0x1E) == .Some((30u64, true)) && s.scancode(0x9E) == .Some((30u64, false))
+    assert s.scancode(0xE0).is_none() && s.scancode(0x48) == .Some((103u64, true))
+    assert s.scancode(0xE0).is_none() && s.scancode(0xD3) == .Some((111u64, false))
+    assert s.scancode(0xE0).is_none() && s.scancode(0x2A).is_none() && s.scancode(0xFA).is_none()
+    assert usb_key(0x04) == .Some(30u64) && usb_key(0x52) == .Some(103u64) && usb_key(0x65) == .Some(127u64)
+    assert usb_key(0).is_none() && usb_key(0x66).is_none() && usb_key(0xFF).is_none()
+}
+
+test "mouse buttons are told once" {
+    let s = State.new()
+    s.pointer(3, -2, 0, 1)
+    s.pointer(0, 0, 1, 1)
+    s.pointer(0, 0, 0, 0)
+    assert s.queue == [event(MOTION, 0, 3), event(MOTION, 1, -2), event(KEY, BUTTONS, 1), event(MOTION, WHEEL, 1), event(KEY, BUTTONS, 0)]
+}

@@ -105,6 +105,8 @@ priv struct Loop {
     minute: Option<u32>
     caret: bool
     theme: common.theme.ThemeKind
+    /// The guest was on the screen last time, and which page it was.
+    guest: Option<(u64, bool)>
 }
 
 /// Starts the drivers and the console. Never returns.
@@ -126,6 +128,16 @@ pub fn run(move boot: os.uefi.BootInfo) needs { hw.Hw } {
     stage.ratio = RATIO_STORAGE
     stage.step(4)
     let vfs = os.fs.vfs.VfsManager.init(boot.boot_volume, { => stage.step(4) })
+    os.turn.start(boot.fb, boot.backbuffer, vfs)
+    if os.turn.wanted() != .Upright {
+        display = display.turned(os.turn.wanted())
+        display.prepare_background()
+        w = display.width()
+        h = display.height()
+        ui = os.ui.Metrics.compute(w, h)
+        stage.display = display
+        stage.screen = os.boot_screen.BootScreen.new(ui, w, h, stage.verbose)
+    }
     let recovery = boot.recovery
     if vfs.take_recovery_marker() {
         log("BOOT: recovery requested by marker\n")
@@ -170,8 +182,13 @@ pub fn run(move boot: os.uefi.BootInfo) needs { hw.Hw } {
         minute: .None,
         caret: false,
         theme: os.terminal.theme.active_kind(),
+        guest: .None,
     }
     state.online = state.host.vfs.online_ids()
+    state.tell_guest_size()
+    if !recovery && os.vm.screen.lock_if_chosen(state.host.vfs) {
+        log("BOOT: locked until the sign-in\n")
+    }
     os.hwtest.note_screen(boot_size.0, boot_size.1)
     let (notice, safe) = os.safe.notice()
     if safe {
@@ -393,6 +410,10 @@ priv fn Loop.mouse(mut this: Loop) needs { hw.Hw } {
         this.mouse_reports = mouse.reports
         this.last_input = now
     }
+    if os.vm.screen.front() {
+        os.vm.input.STATE.with({ mut s => s.pointer(mouse.dx, mouse.dy, mouse.wheel, mouse.buttons) })
+        return
+    }
     this.pointer.apply(mouse.dx, mouse.dy, mouse.wheel)
     this.pointer.note(mouse.reports, mouse.saturated)
     this.pointer.set_buttons(mouse.buttons)
@@ -438,7 +459,9 @@ priv fn next_key() -> Option<os.drivers.keys.Key> needs { hw.Hw } {
 priv fn Loop.keys(mut this: Loop) needs { hw.Hw } {
     while next_key() is .Some(key) {
         this.last_input = os.utils.timer.uptime_ms()
-        this.key(key)
+        if !os.vm.screen.front() {
+            this.key(key)
+        }
         if !this.first_key {
             this.first_key = true
             log("BOOT: first key at ${this.last_input} ms\n")
@@ -537,8 +560,54 @@ priv fn Loop.late_log(mut this: Loop) needs { hw.Hw } {
     }
 }
 
+/// The screen while it belongs to Linux. False when it does not.
+priv fn Loop.paint_guest(mut this: Loop) -> bool needs { hw.Hw } {
+    if !os.vm.screen.front() {
+        if this.guest.is_some() {
+            this.guest = .None
+            this.cursor = os.pointer.Cursor.new()
+            this.drawn_at = .None
+            this.terminal.invalidate()
+        }
+        return false
+    }
+    let page: Option<(u64, bool)> = .Some((os.vm.screen.state(), os.vm.screen.locked()))
+    let fresh = this.guest != page
+    this.guest = page
+    if !os.vm.screen.paint(this.display, fresh) && fresh {
+        os.vm.screen.paint_waiting(this.display)
+    }
+    true
+}
+
+/// Linux asks for the size when it starts.
+priv fn Loop.tell_guest_size(this: Loop) needs { hw.Hw } {
+    os.vm.screen.SIZE.store(this.display.fb.width << 32 | this.display.fb.height)
+}
+
+/// Turns the picture when that was asked for. The editor and the pager keep their places, so it waits for them.
+priv fn Loop.turn(mut this: Loop) needs { hw.Hw } {
+    let turn = os.turn.wanted()
+    if turn == this.display.turn || this.display.is_direct() || this.terminal.text_editor_active() || this.terminal.pager_active() {
+        return
+    }
+    this.display = this.display.turned(turn)
+    let (w, h) = (this.display.width(), this.display.height())
+    this.display.prepare_background()
+    this.terminal.resize(os.ui.Metrics.compute(w, h), w, h)
+    this.pointer = os.pointer.Pointer.new(w, h)
+    this.cursor = os.pointer.Cursor.new()
+    this.drawn_at = .None
+    this.guest = .None
+    this.tell_guest_size()
+}
+
 /// Paints what changed. The pointer is taken off the screen first wherever it is in the way.
 priv fn Loop.paint(mut this: Loop) needs { hw.Hw } {
+    this.turn()
+    if this.paint_guest() {
+        return
+    }
     let theme = os.terminal.theme.active_kind()
     if theme != this.theme {
         this.theme = theme

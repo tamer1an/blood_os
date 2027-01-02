@@ -52,6 +52,10 @@ pub fn init() -> bool needs { hw.Hw } {
 }
 
 /// Points this CPU at the shared table.
+pub fn base() -> u64 needs { hw.Hw } {
+    TABLE.load()
+}
+
 pub fn load() -> bool needs { hw.Hw } {
     let table = TABLE.load()
     if table == 0 {

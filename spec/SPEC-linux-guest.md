@@ -34,11 +34,12 @@ Build order: vm-core -> vm-machine -> guest-system -> vm-screen -> guest-browser
 ## Commands
 
     Guest files:  python run.py --linux-guest          (needs Docker and the network; result in target/linux)
-    Image:        python run.py --dist --image linux   (or --add linux,chromium,rust)
+    Image:        python run.py --dist --image linux   (add --with chromium,rust)
     Test:         blood/tools/dev make -C blood test
     VM test:      blood/tools/dev python3 blood/tools/linux_test.py target/blood
+    From outside: linux/check/run                      (Puppeteer, and a picture to compare with)
 
-In Blood OS: `linux` (start, or go to its screen), `linux status`, `linux stop`, `linux password`, `login on|off|status`,
+In Blood OS: `linux` (start, or go to its screen), `linux <command>` (run it there, as with `wsl`), `linux status`, `linux stop`, `linux password`, `login on|off|status`,
 and Ctrl+Alt+B to go back to Blood OS.
 
 ## Project structure
@@ -58,8 +59,8 @@ and Ctrl+Alt+B to go back to Blood OS.
 
 ## Boundaries
 
-- Always: the guest is hostile. No address, length or index from it is used unchecked; the kernel never reads guest memory
-  on the guest's behalf.
+- Always: the guest is hostile. No address, length or index from it is used unchecked; the kernel copies the guest's
+  picture and interprets nothing the guest wrote.
 - Always: pinned versions and SHA-256 for everything downloaded.
 - Ask first: pushing, releases, changing CI.
 - Never: a default password; a port open to the network without being asked for; a claim about real hardware that only
@@ -78,7 +79,8 @@ and Ctrl+Alt+B to go back to Blood OS.
 ## Decisions with reasons
 
 - Node-RED runs directly in the guest, not in Docker or LXC. The virtual machine is already the wall around it; a second
-  one costs memory and start time and keeps out nobody new. The guest kernel has what containers need, so this can change.
+  one costs memory and start time and keeps out nobody new. The guest kernel has namespaces, control groups and overlayfs, but not the
+  virtual network a container engine expects, so that would be a next step.
 - `login` is a lock on the screen, not protection of data: whoever takes the stick can read it, and the recovery console
   (F11) stays reachable so that a broken guest locks nobody out.
 

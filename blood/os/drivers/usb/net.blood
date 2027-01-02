@@ -146,15 +146,18 @@ priv fn control_budget() -> os.drivers.usb.Budget needs { hw.Hw } {
 /// Asks one device whether it is a network adapter.
 priv fn examine(mut host: os.drivers.usb.host.UsbHost, index: u64, device: os.drivers.usb.device.UsbDevice) -> Result<Option<Adapter>, os.drivers.usb.error.UsbError> needs { hw.Hw } {
     let target = os.drivers.usb.device.UsbTarget.of(device)
-    let head: [u8; 18] = [0u8; 18]
-    host.control_read(target, os.drivers.usb.protocol.SetupPacket.get_descriptor(os.drivers.usb.protocol.DESCRIPTOR_DEVICE, 0, 18), mut head)?
-    let shared = false
-    for number in 0..std.num.min(head[17], CONFIGURATIONS_MAX) {
-        let raw = os.drivers.usb.descriptor.read_config_at(mut host, target, number)?
-        if number == 0 {
-            // A keyboard or a drive in the same device is in use already and would be cut off.
-            shared = rs.any(os.drivers.usb.descriptor.parse_interfaces(raw), { i => i.class == 0x03 || i.class == 0x08 })
-        }
+    let first = os.drivers.usb.descriptor.read_config(mut host, target)?
+    // A keyboard or a drive in the same device is in use already and would be cut off by another configuration, so
+    // the others are not even asked for.
+    let shared = rs.any(os.drivers.usb.descriptor.parse_interfaces(first), { i => i.class == 0x03 || i.class == 0x08 })
+    let count: u8 = 1
+    if !shared {
+        let head: [u8; 18] = [0u8; 18]
+        host.control_read(target, os.drivers.usb.protocol.SetupPacket.get_descriptor(os.drivers.usb.protocol.DESCRIPTOR_DEVICE, 0, 18), mut head)?
+        count = std.num.min(head[17], CONFIGURATIONS_MAX)
+    }
+    for number in 0..count {
+        let raw = if number == 0 { first.clone() } else { os.drivers.usb.descriptor.read_config_at(mut host, target, number)? }
         let .Some(function) = find_function(raw) else {
             continue
         }

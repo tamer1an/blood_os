@@ -1,7 +1,7 @@
 # What Blood OS can do today
 
 > Blood OS is a port of [Mind OS](https://github.com/AndriiDiakun/mind_os) by Andrii Diakun, and these features are its
-> design. The port has been tested in QEMU, and twice briefly on one real PC (see the README). This is a changed version of the original's list.
+> design. The port has been tested in QEMU, and briefly on two real computers (see the README). This is a changed version of the original's list.
 
 Blood OS starts straight from a USB stick or an internal disk — there is no other operating system
 underneath. It is an experimental system for looking inside a PC, working with its files and running
@@ -59,7 +59,8 @@ small programs. It is not a replacement for Windows, macOS or Linux yet.
 - The system uses all available processor cores.
 - A command line with help, unique command history and full-line editing: move with the arrow keys or
   Home/End, delete with Backspace/Delete and correct a typo in the middle of a line; each command is
-  separated by a blank line and its output scrolls the transcript up. Tab finishes a command or shows the ones that match.
+  separated by a blank line and its output scrolls the transcript up. Tab finishes a command, a
+  file or folder where the command takes one, or a program in `APPS`, or shows the ones that match.
 - Select text with the mouse and press `Ctrl+C` to copy it in the shell, recovery console and pager;
   `Ctrl+V` pastes a single-line command into the command line, so a command read from a file can be
   reused without retyping.
@@ -83,6 +84,24 @@ small programs. It is not a replacement for Windows, macOS or Linux yet.
 - The adapter has to follow the CDC Ethernet standard and be connected to an xHCI (USB 3) controller. Many
   adapters use a protocol of their own and are not recognised. Tested in QEMU only.
 - Nothing listens for connections, and nothing is answered while no network command runs.
+
+## Run Linux, Node-RED and a browser
+
+For this the stick needs the image `linux`, and the computer an Intel processor with VT-x or an AMD processor with AMD-V (SVM), a feature that often has to be
+switched on in the firmware. So far it has run in QEMU only.
+
+- `linux` starts Linux and shows its screen: Node-RED, where you connect boxes to make things happen, in the browser
+  Ladybird. Ctrl+Alt+B brings you back to Blood OS, and `linux` to Linux again.
+- At the first start Blood OS shows the password for Node-RED. Write it down; `linux password` makes a new one.
+- `linux ls -la` runs a command in Linux and shows what it says, and `linux stop` turns Linux off. Your files stay.
+- `login on` locks Blood OS from the next start until you sign in to Node-RED. It keeps curious people away from the
+  screen, but does not encrypt the stick, and holding F11 at the start opens the recovery console.
+- With a USB network adapter, `linux start lan` opens Node-RED to the other computers in your network.
+- The image `home` has Home Assistant as well, a home centre for lights, sensors and other devices in your network. Node-RED, and Grocy
+  for your stocks and shopping lists, are in its sidebar. You sign in once, with the user `admin` and the same password, and that also
+  opens Blood OS. It can't use Zigbee, Z-Wave or Bluetooth sticks, and has no add-on store.
+- If Home Assistant does not start, the sign-in of Node-RED appears after about four minutes, so nobody is locked out.
+- If you chose them for the stick, the browser Chromium is used instead of Ladybird, and `linux cargo` builds Rust programs.
 
 ## Run programs safely
 
@@ -116,8 +135,17 @@ small programs. It is not a replacement for Windows, macOS or Linux yet.
   which drive it started from, it writes to none.
 - Installing and changing boot entries are refused in this mode. `safe off` in the recovery console ends it until
   the next start.
-- `hwtest` lists the processor, screen, drives, controllers and network cards, and which keyboards and pointers have
+- `hwtest` lists the processor with its temperature (Intel; AMD families 17h and 19h), whether it can run Linux inside, screen, drives, controllers and network cards, and which keyboards and pointers have
   answered. The same report is saved to the stick as `HWTEST.TXT`, without serial numbers or network addresses.
+
+## Turn the picture
+
+- `rotate right`, `rotate left` and `rotate flip` turn the picture from how it is now; `rotate 0`, `90`, `180` and `270` count
+  clockwise from the screen's own top. `rotate` alone shows the present turn. It works in the recovery console too.
+- On a Steam Deck the picture lies on its side at first; `rotate right` is the one for it.
+- The choice is kept as `SCREEN.CFG` on the boot drive, together with the size of the screen: on a computer with another
+  screen the same stick starts upright. The first seconds of the start are still shown unturned.
+- The mouse follows the turned picture. A touch screen does not yet. Linux inside takes the new shape when it starts the next time.
 
 ## Choose what is on the stick
 

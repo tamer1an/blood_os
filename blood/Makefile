@@ -7,12 +7,12 @@ CFLAGS := -O2 -ffreestanding -fno-builtin -fno-stack-protector -mno-red-zone -mn
 KERNEL_SRC := $(shell find kernel os hw rs common lm -name '*.blood')
 USER_CC := clang-19 --target=x86_64-unknown-linux-elf
 USER_CFLAGS := -O2 -ffreestanding -fno-builtin -fno-stack-protector -fPIE -ffunction-sections -fdata-sections -Wall -Wextra -Werror
-USER_SRC := $(shell find user rs common lm net -name '*.blood')
+USER_SRC := $(shell find user rs common lm net vmm -name '*.blood')
 # The kernel carries these; `smoke` and `fault` are assembly.
-PROGRAMS := smoke fault hello session init shell net
+PROGRAMS := smoke fault hello session init shell net linux
 # These are read from the APPS directory of a disk.
 DISK_PROGRAMS := $(OUT)/user/hello.elf $(OUT)/user/session.elf $(OUT)/user/chat.elf
-CARRIED := $(PROGRAMS:%=$(OUT)/user/%.elf) $(OUT)/user/none
+CARRIED := $(PROGRAMS:%=$(OUT)/user/%.elf)
 
 .PHONY: build all test boot-test vm-test clean modules-fetch modules modules-test modules-source
 build: $(OUT)/BOOTX64.EFI
@@ -25,6 +25,7 @@ $(OUT)/%.obj: rt/%.c
 $(OUT)/%.obj: rt/%.S
 	@mkdir -p $(OUT)
 	$(CC) -c $< -o $@
+$(OUT)/vmx.obj $(OUT)/svm.obj: rt/vm.inc
 $(OUT)/kernel.lib: $(KERNEL_SRC) tools/clang
 	@mkdir -p $(OUT)
 	cd kernel && BLOOD_CC=$(CURDIR)/tools/clang blood build kernel --emit cdylib --target windows-x64 -o $@
@@ -64,9 +65,9 @@ $(OUT)/user/fast.o: $(OUT)/user/fast.a
 	llvm-objcopy-19 $(foreach name,$(FAST),--redefine-sym $(name)=fast_$(name:blood_%=%)) $@
 $(OUT)/user/chat.elf: $(OUT)/user/start.o $(OUT)/user/user.o $(OUT)/user/chat.o $(OUT)/user/fast.o $(OUT)/user/programs.a rt/user.ld
 	$(LINK_USER) --defsym=user_main=chat_main -o $@ $(filter %.o %.a,$^)
-$(OUT)/assets.obj: rt/assets.S stamp $(CARRIED) $(wildcard assets/fonts/*)
+$(OUT)/assets.obj: rt/assets.S stamp $(OUT)/user/none $(CARRIED) $(wildcard assets/fonts/*)
 	$(CC) -I$(OUT) -Iassets/fonts -c $< -o $@
-$(OUT)/BOOTX64.EFI: $(OUT)/host.obj $(OUT)/cpu.obj $(OUT)/entry.obj $(OUT)/assets.obj $(OUT)/kernel.lib
+$(OUT)/BOOTX64.EFI: $(OUT)/host.obj $(OUT)/cpu.obj $(OUT)/entry.obj $(OUT)/vmx.obj $(OUT)/svm.obj $(OUT)/assets.obj $(OUT)/kernel.lib
 	lld-link /nologo /subsystem:efi_application /entry:efi_main /nodefaultlib /opt:ref /out:$@ $^
 
 # The steps below share one folder.
@@ -77,7 +78,7 @@ MODULES := luarun view
 MODULES_SRC := $(OUT)/modules-src
 modules-source:
 	@rm -rf $(MODULES_SRC) && mkdir -p $(MODULES_SRC)
-	@cp -r $(ROOT)/modules/. user rs common lm net $(MODULES_SRC)/
+	@cp -r $(ROOT)/modules/. user rs common lm net vmm $(MODULES_SRC)/
 modules-fetch: modules-source
 	cd $(MODULES_SRC) && blood pkg fetch && cmp package.lock $(ROOT)/modules/package.lock
 	@cp $(ROOT)/modules/package.lock $(HOME)/modules.lock

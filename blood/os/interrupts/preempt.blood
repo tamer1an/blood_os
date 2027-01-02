@@ -16,6 +16,9 @@ pub fn on_tick(frame: u64, fpu: u64, from_user: bool) -> u64 needs { hw.Hw } {
         os.utils.timer.tick()
     }
     os.interrupts.apic.end_of_interrupt()
+    if os.interrupts.apic.SINGLE.at(index).swap(false) {
+        let _ = os.interrupts.apic.start_cpu()
+    }
     if !from_user {
         return os.interrupts.dispatch.RESUME
     }

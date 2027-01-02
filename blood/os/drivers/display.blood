@@ -115,20 +115,42 @@ priv const HILLS: [(i32, i32, u32, u32); 3] = [(776, 34, 2, 6_000), (858, 40, 3,
 
 /// The screen. Drawing goes to `target` - the copy in ordinary memory when there is one - and
 /// reaches the screen with a flush. `background` holds the finished background picture, or is 0.
+/// `fb` is the picture as it is drawn, always upright; `screen` is what the firmware set up. They differ
+/// when the picture is turned, and only the flush knows about that.
 @derive(Copy)
 pub struct KernelDisplay {
     pub fb: FrameBufferConfig
+    pub screen: FrameBufferConfig
+    pub turn: common.turn.Turn
     pub target: u64
     pub background: u64
 }
 
 pub fn KernelDisplay.new(fb: FrameBufferConfig, backbuffer: u64, background: u64) -> KernelDisplay {
-    KernelDisplay { fb, target: if backbuffer == 0 { fb.base } else { backbuffer }, background }
+    KernelDisplay { fb, screen: fb, turn: .Upright, target: if backbuffer == 0 { fb.base } else { backbuffer }, background }
 }
 
 /// Draws straight to the screen, for when nothing else can be trusted any more.
 pub fn KernelDisplay.direct(fb: FrameBufferConfig) -> KernelDisplay {
-    KernelDisplay { fb, target: fb.base, background: 0 }
+    KernelDisplay { fb, screen: fb, turn: .Upright, target: fb.base, background: 0 }
+}
+
+/// The same screen with the picture turned. Without a copy in memory nothing can be turned.
+pub fn KernelDisplay.turned(this: KernelDisplay, turn: common.turn.Turn) -> KernelDisplay {
+    if this.is_direct() {
+        return this
+    }
+    let fb = this.screen
+    if turn.sideways() {
+        // Rows without a gap: the turned picture then needs no more memory than the upright one.
+        fb = FrameBufferConfig { width: fb.height, height: fb.width, stride: fb.height, ..fb }
+    }
+    KernelDisplay { fb, turn, ..this }
+}
+
+/// Whether drawing goes straight to the screen.
+pub fn KernelDisplay.is_direct(this: KernelDisplay) -> bool {
+    this.target == this.screen.base
 }
 
 pub fn KernelDisplay.width(this: KernelDisplay) -> i32 {
@@ -301,15 +323,40 @@ pub fn KernelDisplay.sticker(this: KernelDisplay, x: i32, y: i32, w: i32, h: i32
 
 /// Shows a rectangle of the copy in memory.
 pub fn KernelDisplay.flush_rect(this: KernelDisplay, x: i32, y: i32, w: i32, h: i32) needs { hw.Hw } {
-    if this.target == this.fb.base {
+    if this.is_direct() {
         return
     }
     if this.clip(x, y, w, h) is .Some((x0, y0, cols, rows)) {
+        if this.turn != .Upright {
+            this.flush_turned(x0, y0, cols, rows)
+            return
+        }
         for row in y0..y0 + rows {
             let at = this.offset(x0, row)
             hw.Hw.mem_copy(this.fb.base + at, this.target + at, cols * PIXEL_BYTES)
         }
     }
+}
+
+/// Goes along the rows of the screen, because writing there is slow and reading memory is not.
+priv fn KernelDisplay.flush_turned(this: KernelDisplay, x0: u64, y0: u64, cols: u64, rows: u64) needs { hw.Hw } {
+    let (wide, high) = (this.screen.width, this.screen.height)
+    let line = this.fb.stride * PIXEL_BYTES
+    // First place on the screen, first pixel of the picture there, and the ways to the next pixel and the next row.
+    let (left, top, first, step, next, n, count) = match this.turn {
+        .Right => (wide - y0 - rows, x0, this.offset(x0, y0 + rows - 1), back(line), PIXEL_BYTES, rows, cols)
+        .Left => (y0, high - x0 - cols, this.offset(x0 + cols - 1, y0), line, back(PIXEL_BYTES), rows, cols)
+        _ => (wide - x0 - cols, high - y0 - rows, this.offset(x0 + cols - 1, y0 + rows - 1), back(PIXEL_BYTES), back(line), cols, rows)
+    }
+    let from = this.target + first
+    for row in 0..count {
+        hw.Hw.gather32(this.screen.base + ((top + row) * this.screen.stride + left) * PIXEL_BYTES, from, step, n)
+        from = from.wrapping_add(next)
+    }
+}
+
+priv fn back(bytes: u64) -> u64 {
+    0u64.wrapping_sub(bytes)
 }
 
 pub fn KernelDisplay.flush_all(this: KernelDisplay) needs { hw.Hw } {
@@ -450,5 +497,56 @@ test "a saved rectangle comes back" {
         d.fill_rect(12, 0, 4, 5, common.palette.rgb(0, 0, 0))
         assert hw.bytes(addr, 16 * 8 * 4) == before
         hw.Hw.dma_free(addr)
+    }
+}
+
+test "a turned picture stands where it should on the screen" {
+    provide { hw.Hw } {
+        // 6 by 4 pixels in rows of 8, and a guard behind each memory.
+        let (bytes, guard) = (128u64, 64u64)
+        let screen = hw.Hw.dma_alloc(bytes + guard, 64)
+        let buffer = hw.Hw.dma_alloc(bytes + guard, 64)
+        let plain = KernelDisplay.new(FrameBufferConfig { base: screen, size: bytes, width: 6, height: 4, stride: 8, format: .Bgr }, buffer, 0)
+        for quarters in 0u64..4 {
+            let turn = common.turn.Turn.from_quarters(quarters)
+            let d = plain.turned(turn)
+            let (w, h) = if turn.sideways() { (4i32, 6i32) } else { (6i32, 4i32) }
+            assert d.width() == w && d.height() == h
+            // Once in one piece, once pixel by pixel: every rectangle has to reach the same places.
+            for single in [false, true] {
+                hw.Hw.mem_fill(screen, 0, bytes + guard)
+                hw.Hw.mem_fill(buffer, 0, bytes + guard)
+                for y in 0..h {
+                    for x in 0..w {
+                        d.fill_rect(x, y, 1, 1, common.palette.rgb(0, y.to_u8() + 1, x.to_u8() + 1))
+                        if single {
+                            d.flush_rect(x, y, 1, 1)
+                        }
+                    }
+                }
+                if !single {
+                    d.flush_all()
+                }
+                for y in 0..h {
+                    for x in 0..w {
+                        let (sx, sy) = match turn {
+                            .Upright => (x, y)
+                            .Right => (5 - y, x)
+                            .Half => (5 - x, 3 - y)
+                            .Left => (y, 3 - x)
+                        }
+                        assert hw.Hw.r32(screen + (sy * 8 + sx).to_u64() * 4) == (y.to_u32() + 1) << 8 | x.to_u32() + 1
+                    }
+                }
+                for row in 0u64..4 {
+                    assert hw.Hw.r64(screen + row * 32 + 24) == 0
+                }
+                assert rs.all(hw.bytes(screen + bytes, guard), { b => b == 0 }) && rs.all(hw.bytes(buffer + bytes, guard), { b => b == 0 })
+            }
+        }
+        let direct = KernelDisplay.direct(plain.screen)
+        assert direct.turned(.Right).turn == .Upright && direct.turned(.Right).width() == 6
+        hw.Hw.dma_free(screen)
+        hw.Hw.dma_free(buffer)
     }
 }

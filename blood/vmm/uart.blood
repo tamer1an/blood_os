@@ -1,0 +1,111 @@
+/// A serial port of type 16550A, as far as Linux uses it.
+namespace vmm.uart
+
+priv const FIFO: u64 = 4096
+
+pub struct Uart {
+    pub enable: u8
+    pub line: u8
+    pub modem: u8
+    pub scratch: u8
+    pub divisor: u16
+    pub fifo: bool
+    /// Sending is done and nobody has been told yet.
+    pub sent: bool
+    pub input: Vec<u8>
+    pub output: Vec<u8>
+}
+
+pub fn Uart.new() -> Uart {
+    Uart { enable: 0, line: 3, modem: 0, scratch: 0, divisor: 1, fifo: false, sent: false, input: Vec.new(), output: Vec.new() }
+}
+
+/// What the interrupt register says: 1 for nothing, 4 for input, 2 for room to send.
+priv fn Uart.cause(this: Uart) -> u8 {
+    if this.enable & 1 != 0 && !this.input.is_empty() {
+        4
+    } else if this.enable & 2 != 0 && this.sent && this.room() {
+        2
+    } else {
+        1
+    }
+}
+
+/// Whether the port takes more. Somebody who never collects what was sent must not cost memory without end.
+pub fn Uart.room(this: Uart) -> bool {
+    this.output.len() < FIFO
+}
+
+pub fn Uart.interrupts(this: Uart) -> bool {
+    this.cause() != 1 && this.modem & 0x10 == 0
+}
+
+/// Bytes for the guest. What does not fit is lost, as on a line without flow control.
+pub fn Uart.feed(mut this: Uart, bytes: [u8]) {
+    for b in bytes {
+        if this.input.len() < FIFO {
+            this.input.push(b)
+        }
+    }
+}
+
+pub fn Uart.read(mut this: Uart, register: u16) -> u8 {
+    let latch = this.line & 0x80 != 0
+    match register {
+        0 => if latch {
+            (this.divisor & 0xFF).to_u8()
+        } else if this.input.is_empty() {
+            0
+        } else {
+            rs.remove(mut this.input, 0)
+        }
+        1 => if latch { (this.divisor >> 8).to_u8() } else { this.enable }
+        2 => {
+            let cause = this.cause()
+            if cause == 2 {
+                this.sent = false
+            }
+            cause | (if this.fifo { 0xC0 } else { 0 })
+        }
+        3 => this.line
+        4 => this.modem
+        5 => (if this.room() { 0x60 } else { 0 }) | rs.bool_u8(!this.input.is_empty())
+        // In the loop that tests the port, the outputs come back as inputs; otherwise somebody listens.
+        6 => if this.modem & 0x10 != 0 { (this.modem & 1) << 5 | (this.modem & 2) << 3 | (this.modem & 4) << 4 | (this.modem & 8) << 4 } else { 0xB0 }
+        7 => this.scratch
+        _ => 0xFF
+    }
+}
+
+pub fn Uart.write(mut this: Uart, register: u16, value: u8) {
+    let latch = this.line & 0x80 != 0
+    match register {
+        0 => if latch {
+            this.divisor = this.divisor & 0xFF00 | value.to_u16()
+        } else {
+            if this.modem & 0x10 != 0 {
+                this.feed([value])
+            } else if this.output.len() < 2 * FIFO {
+                this.output.push(value)
+            }
+            this.sent = true
+        }
+        1 => if latch {
+            this.divisor = this.divisor & 0xFF | value.to_u16() << 8
+        } else {
+            // Turning the sending interrupt on tells at once that there is room.
+            this.sent = this.sent || value & 2 != 0 && this.enable & 2 == 0
+            this.enable = value & 0xF
+        }
+        2 => {
+            this.fifo = value & 1 != 0
+            if value & 2 != 0 {
+                this.input.clear()
+            }
+        }
+        3 => { this.line = value }
+        4 => { this.modem = value & 0x1F }
+        7 => { this.scratch = value }
+        _ => {}
+    }
+}

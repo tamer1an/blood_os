@@ -1,0 +1,6 @@
+{
+  "name": "bloodos-home-nodes",
+  "private": true,
+  "description": "Node-RED's nodes for Home Assistant, as they come with Blood OS",
+  "dependencies": { "node-red-contrib-home-assistant-websocket": "0.89.1" }
+}

@@ -9,7 +9,12 @@ _start:
 
 /* (number, a, b, c, d) in the C calling convention. Blood declares it several times with different
  * types, and each declaration needs a name of its own. */
+.globl sys_words, sys_middle, sys_part, sys_part_into
 .globl sys_call, sys_plain, sys_path, sys_pair, sys_out, sys_in, sys_in_first, sys_in_last
+sys_words:
+sys_middle:
+sys_part:
+sys_part_into:
 sys_call:
 sys_plain:
 sys_path:

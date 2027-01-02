@@ -1,0 +1,9 @@
+Package {
+    name: "vmm"
+    version: "0.5.0"
+    deps: [Dep { name: "rs" }]
+    ffi: Ffi {
+        symbols: ["ram_*"]
+        linux: Link { c_sources: ["host/ram.c"] }
+    }
+}

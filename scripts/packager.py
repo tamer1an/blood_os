@@ -11,7 +11,7 @@ from pathlib import Path
 from scripts.config import APPS_DIR, ProjectConfig
 from scripts.logger import log_error, log_step, log_success, log_warning
 from scripts.mkfat_image import build_disk_image, release_files, room_for
-from scripts.modules import Selection
+from scripts.modules import GUEST_DATA, GUEST_DIR, Selection
 
 DRIVE_REMOVABLE = 2
 
@@ -237,7 +237,7 @@ def _deploy_files(root: Path, files: list[tuple[str, bytes]], wanted: set[str]) 
         log_error(f"The stick has no room for {missing // 1000000 + 1} MB. Nothing was copied.")
         return False
     for name, target, data in places:
-        ours = name.startswith(("EFI/BOOT/", f"{APPS_DIR}/", "LICENSES/"))
+        ours = name.startswith(("EFI/BOOT/", f"{APPS_DIR}/", "LICENSES/", f"{GUEST_DIR}/")) and name != f"{GUEST_DIR}/{GUEST_DATA}"
         if not ours and differs(target, data):
             log_warning(f"{target} is already there and different; it stays as it is.")
             continue

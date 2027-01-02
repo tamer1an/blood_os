@@ -1,0 +1,15 @@
+# Home Assistant in Blood OS. This file is yours: it is written once and never replaced.
+
+# Blood OS's part: recorder, sidebar and the usual integrations. It comes with the system and is renewed with it.
+homeassistant:
+  packages:
+    bloodos: !include /bloodos/package.yaml
+  # The password that Blood OS showed. Without these lines nobody can sign in.
+  auth_providers:
+    - type: command_line
+      name: Blood OS
+      command: /bloodos/check-password
+
+automation: !include automations.yaml
+script: !include scripts.yaml
+scene: !include scenes.yaml

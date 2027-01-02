@@ -1,5 +1,5 @@
 Package {
     name: "common"
-    version: "0.3.0"
+    version: "0.5.0"
     deps: [Dep { name: "rs" }, Dep { name: "lm" }]
 }

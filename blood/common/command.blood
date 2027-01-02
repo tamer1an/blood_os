@@ -41,6 +41,7 @@ pub enum Command {
     Reboot
     Shutdown
     Theme
+    Rotate
     Int3
     Edit
     Log
@@ -56,6 +57,8 @@ pub enum Command {
     Net
     Ping
     Get
+    Linux
+    Login
 }
 
 pub fn Command.parse(name: str) -> Option<Command> {
@@ -92,12 +95,12 @@ pub fn group_of(command: Command) -> HelpGroup {
     match command {
         Command.Ls | Command.Cd | Command.Pwd | Command.Cat | Command.Write | Command.Copy | Command.Move | Command.Rm | Command.Mkdir | Command.Rmdir | Command.Edit => HelpGroup.Files
         Command.Gguf | Command.Model | Command.Chat => HelpGroup.Models
-        Command.Help | Command.Exit | Command.Start | Command.Echo | Command.Run | Command.Lang | Command.Keys | Command.Theme | Command.Clear => HelpGroup.Shell
-        Command.Uptime | Command.Drives | Command.Drive | Command.Install | Command.Uninstall | Command.Mem | Command.Paging | Command.Cpu | Command.Info | Command.About | Command.Reboot | Command.Shutdown | Command.Int3 | Command.Log | Command.Bench | Command.Ram | Command.Usb | Command.Savelog | Command.Hwtest | Command.Safe | Command.Net | Command.Ping | Command.Get => HelpGroup.System
+        Command.Help | Command.Exit | Command.Start | Command.Echo | Command.Run | Command.Lang | Command.Keys | Command.Theme | Command.Rotate | Command.Clear => HelpGroup.Shell
+        Command.Uptime | Command.Drives | Command.Drive | Command.Install | Command.Uninstall | Command.Mem | Command.Paging | Command.Cpu | Command.Info | Command.About | Command.Reboot | Command.Shutdown | Command.Int3 | Command.Log | Command.Bench | Command.Ram | Command.Usb | Command.Savelog | Command.Hwtest | Command.Safe | Command.Net | Command.Ping | Command.Get | Command.Linux | Command.Login => HelpGroup.System
     }
 }
 
-priv const ALIASES: [(str, Command); 59] = [
+priv const ALIASES: [(str, Command); 62] = [
     ("help", Command.Help), ("exit", Command.Exit),
     ("quit", Command.Exit), ("start", Command.Start),
     ("ls", Command.Ls), ("dir", Command.Ls),
@@ -127,7 +130,8 @@ priv const ALIASES: [(str, Command); 59] = [
     ("usb", Command.Usb), ("savelog", Command.Savelog),
     ("hwtest", Command.Hwtest), ("safe", Command.Safe),
     ("net", Command.Net), ("ping", Command.Ping),
-    ("get", Command.Get),
+    ("get", Command.Get), ("linux", Command.Linux),
+    ("login", Command.Login), ("rotate", Command.Rotate),
 ]
 
 pub struct HelpEntry {
@@ -142,7 +146,7 @@ priv fn entry(usage: str, description: common.i18n.Msg, command: Command, kernel
     HelpEntry { usage: usage.clone(), description, command, kernel, shell }
 }
 
-pub const HELP: [HelpEntry; 46] = [
+pub const HELP: [HelpEntry; 49] = [
     entry("help", common.i18n.Msg.HelpHelp, Command.Help, true, true),
     entry("exit", common.i18n.Msg.HelpExit, Command.Exit, false, true),
     entry("start", common.i18n.Msg.HelpStart, Command.Start, true, false),
@@ -161,6 +165,7 @@ pub const HELP: [HelpEntry; 46] = [
     entry("uptime", common.i18n.Msg.HelpUptime, Command.Uptime, true, true),
     entry("lang [en|uk]", common.i18n.Msg.HelpLang, Command.Lang, true, true),
     entry("theme [toon|classic]", common.i18n.Msg.HelpTheme, Command.Theme, true, true),
+    entry("rotate [right|left|flip|0]", common.i18n.Msg.HelpRotate, Command.Rotate, true, true),
     entry("info", common.i18n.Msg.HelpInfo, Command.Info, true, true),
     entry("about", common.i18n.Msg.HelpAbout, Command.About, true, true),
     entry("keys [eng|uk]", common.i18n.Msg.HelpKeys, Command.Keys, true, true),
@@ -189,6 +194,8 @@ pub const HELP: [HelpEntry; 46] = [
     entry("net [on|off]", common.i18n.Msg.HelpNet, Command.Net, false, true),
     entry("ping <address>", common.i18n.Msg.HelpPing, Command.Ping, false, true),
     entry("get <address> [file]", common.i18n.Msg.HelpGet, Command.Get, false, true),
+    entry("linux [command]", common.i18n.Msg.HelpLinux, Command.Linux, false, true),
+    entry("login [on|off]", common.i18n.Msg.HelpLogin, Command.Login, false, true),
 ]
 
 pub fn help_entries(target: Target) -> Vec<HelpEntry> {
@@ -245,36 +252,113 @@ pub fn split_quoted(rest: str) -> (str, str) {
     }
 }
 
+/// What the Tab key could finish at the end of a line.
+@derive(Eq, Show)
+pub enum Wanted {
+    Nothing
+    /// The command itself, or the name of a program.
+    Command
+    /// A file. `typed` is the beginning of its name, `folder` what stands before that.
+    File { folder: str, typed: str, spaces: bool, programs: bool }
+}
 
-/// What the Tab key does to a line with the beginning of a command: what to add, or, when there is nothing to
-/// add, the commands it could be. A command that takes something gets its space.
-pub fn complete(line: str, target: Target) -> (str, Vec<str>) {
-    let none: Vec<str> = Vec.new()
-    if line.is_empty() || line.contains(" ") {
-        return ("", none)
+/// The usage of each command says where it takes a file, so there is no second list to keep.
+priv fn takes_file(word: str) -> bool {
+    rs.any(["<file>", "[file]", "<path>", "[path]", "<source>", "<dest>", "<model>"], { w => w == word })
+}
+
+pub fn wanted(line: str, target: Target) -> Wanted {
+    if line.is_empty() {
+        return .Nothing
     }
-    let names: Vec<str> = Vec.new()
-    let takes_more = false
+    if !line.contains(" ") {
+        return .Command
+    }
+    if line.contains("\"") {
+        return .Nothing
+    }
+    let (name, _) = split_command(line)
+    let words: Vec<str> = [w.clone() for w in line.split(" ") if !w.is_empty()]
+    // The word Tab was pressed in, counted from the command; after a space that is a new one.
+    let at = if line.ends_with(" ") { words.len() } else { words.len() - 1 }
+    for entry in help_entries(target) {
+        let parts: Vec<str> = [w.clone() for w in entry.usage.split(" ") if !w.is_empty()]
+        if !rs.str_eq_ignore_ascii_case(parts[0], name) || at == 0 || at >= parts.len() || !takes_file(parts[at]) {
+            continue
+        }
+        let word = if line.ends_with(" ") { "" } else { words[at].clone() }
+        let bytes: [u8] = word
+        let start = bytes.len()
+        while start > 0 && bytes[start - 1] != '/' && bytes[start - 1] != '\\' && bytes[start - 1] != ':' {
+            start -= 1
+        }
+        let programs = entry.command == Command.Run
+        return .File { folder: word[..start].clone(), typed: word[start..].clone(), spaces: parts.len() == 2 && !programs, programs }
+    }
+    .Nothing
+}
+
+/// The commands that begin with `typed`; one that takes something has its space as the second part.
+pub fn command_names(target: Target) -> Vec<(str, str)> {
+    let names: Vec<(str, str)> = Vec.new()
     for entry in help_entries(target) {
         let (name, rest) = split_command(entry.usage)
-        if name.len() >= line.len() && rs.str_eq_ignore_ascii_case(name[..line.len()], line) {
-            takes_more = !rest.is_empty()
-            names.push(name.clone())
+        names.push((name.clone(), if rest.is_empty() { "" } else { " " }))
+    }
+    names
+}
+
+priv const SHOWN: u64 = 40
+
+priv fn begins_with(name: str, typed: str) -> bool {
+    let a: [u8] = name
+    let b: [u8] = typed
+    if a.len() < b.len() {
+        return false
+    }
+    for i in 0..b.len() {
+        if rs.to_ascii_uppercase_u8(a[i]) != rs.to_ascii_uppercase_u8(b[i]) {
+            return false
         }
     }
-    if names.is_empty() {
+    true
+}
+
+/// What to add to `typed`, or, when there is nothing to add, the names it could be. Each name comes with what follows it
+/// once it is the only one left.
+pub fn finish(typed: str, names: [(str, str)]) -> (str, Vec<str>) {
+    let none: Vec<str> = Vec.new()
+    let fitting = [(n.0.clone(), n.1.clone()) for n in names if begins_with(n.0, typed)]
+    if fitting.is_empty() {
         return ("", none)
     }
-    names.sort()
-    let first = names[0].clone()
-    if names.len() == 1 {
-        return ("${first[line.len()..]}${if takes_more { " " } else { "" }}", none)
+    let first = fitting[0].0.clone()
+    if fitting.len() == 1 {
+        return ("${first[typed.len()..]}${fitting[0].1}", none)
     }
-    let agreed = first.len()
-    for name in names {
-        while !(name.len() >= agreed && name[..agreed] == first[..agreed]) {
-            agreed -= 1
+    let bytes: [u8] = first
+    let agreed = bytes.len()
+    for (name, _) in fitting {
+        let other: [u8] = name
+        let same: u64 = 0
+        while same < agreed && same < other.len() && other[same] == bytes[same] {
+            same += 1
         }
+        agreed = same
     }
-    if agreed > line.len() { (first[line.len()..agreed].clone(), none) } else { ("", names) }
+    // Never half a letter.
+    while agreed > 0 && agreed < bytes.len() && bytes[agreed] & 0xC0 == 0x80 {
+        agreed -= 1
+    }
+    if agreed > typed.len() {
+        return (first[typed.len()..agreed].clone(), none)
+    }
+    let shown = [name.clone() for (name, _) in fitting]
+    shown.sort()
+    shown.dedup()
+    if shown.len() > SHOWN {
+        shown.truncate(SHOWN)
+        shown.push("...")
+    }
+    ("", shown)
 }

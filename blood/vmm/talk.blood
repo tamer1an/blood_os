@@ -1,0 +1,108 @@
+/// The line between this system and the agent in the guest: a letter, two bytes of length, highest first, and that much
+/// text. The letters are listed in `linux/files/opt/bloodos/agent.js`.
+namespace vmm.talk
+
+pub const TEXT_MAX: u64 = 1024
+
+pub struct Reader {
+    pub waiting: Vec<u8>
+}
+
+pub fn Reader.new() -> Reader {
+    Reader { waiting: Vec.new() }
+}
+
+pub fn Reader.feed(mut this: Reader, move bytes: Vec<u8>) {
+    this.waiting.append_move(bytes)
+}
+
+/// The next whole message. One that is longer than agreed throws away everything there is: the two no longer
+/// understand each other.
+pub fn Reader.next(mut this: Reader) -> Option<(u8, Vec<u8>)> {
+    if this.waiting.len() < 3 {
+        return .None
+    }
+    let len = std.bytes.load_u16_be(this.waiting, 1).to_u64()
+    if len > TEXT_MAX {
+        this.waiting.clear()
+        return .None
+    }
+    if this.waiting.len() < 3 + len {
+        return .None
+    }
+    let kind = this.waiting[0]
+    let text: Vec<u8> = [b for b in this.waiting[3..3 + len]]
+    this.waiting = [b for b in this.waiting[3 + len..]]
+    .Some((kind, text))
+}
+
+pub fn message(kind: u8, text: [u8]) -> Vec<u8> {
+    let n = std.num.min(text.len(), TEXT_MAX)
+    let out: Vec<u8> = [kind]
+    out.push_u16_be(n.to_u16())
+    for b in text[..n] {
+        out.push(b)
+    }
+    out
+}
+
+/// What programs send to colour a terminal or move its cursor is left out, along with every other control character.
+pub fn readable(text: [u8]) -> str {
+    let out: Vec<u8> = Vec.new()
+    let at: u64 = 0
+    while at < text.len() {
+        let c = text[at]
+        at += 1
+        if c == 27 {
+            if at < text.len() && text[at] == '[' {
+                at += 1
+                while at < text.len() && !(text[at] >= 64 && text[at] < 127) {
+                    at += 1
+                }
+            }
+            at += 1
+        } else if c == 9 {
+            out.append_cloned([32u8, 32])
+        } else if c == 10 || c >= 32 && c != 127 {
+            out.push(c)
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// How much of `text` can be shown already: everything up to the last line end, or all of it when that is long.
+pub fn whole_lines(text: [u8]) -> u64 {
+    let end = text.len()
+    while end > 0 && text[end - 1] != 10 {
+        end -= 1
+    }
+    if end == 0 && text.len() > 2 * TEXT_MAX { text.len() } else { end }
+}
+
+test "messages survive being cut anywhere" {
+    let all_ = message('O', rs.bytes_of("hello"))
+    all_.append_move(message('E', rs.bytes_of("0")))
+    for cut in 0..all_.len() {
+        let r = Reader.new()
+        r.feed([b for b in all_[..cut]])
+        let seen: Vec<u8> = Vec.new()
+        for round in 0..2 {
+            while r.next() is .Some((kind, text)) {
+                seen.push(kind)
+                seen.append_cloned(text)
+            }
+            if round == 0 {
+                r.feed([b for b in all_[cut..]])
+            }
+        }
+        assert seen == rs.bytes_of("OhelloE0")
+    }
+    let r = Reader.new()
+    r.feed([1u8, 0xFF, 0xFF, 0, 0])
+    assert r.next().is_none() && r.waiting.is_empty()
+}
+
+test "the guest cannot paint on the terminal" {
+    assert readable(b"a\x1b[31;1mb\x1b[0m\tc\x07\r\n\x1b") == "ab  c\n"
+    assert readable(b"\x1b[") == "" && readable([]) == ""
+}

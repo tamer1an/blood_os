@@ -1,6 +1,6 @@
 import argparse
 import sys
-from scripts.builder import build_modules, build_project, check_project, clean_project
+from scripts.builder import build_guest, build_modules, build_project, check_project, clean_project
 from scripts.config import get_default_config
 from scripts.menu import run_interactive_menu, show_diagnostics
 from scripts.mkfat_image import check_selection
@@ -19,6 +19,7 @@ def main() -> None:
     action.add_argument("--dist", action="store_true", help="Package USB distribution into dist/ (folder + Rufus-ready image)")
     action.add_argument("--usb", nargs="?", const="", default=None, metavar="LETTER",
                         help="Build and copy BOOTX64.EFI onto a FAT32 USB stick (auto-detect, or pass a drive letter)")
+    action.add_argument("--linux-guest", action="store_true", help="Build only Linux for the module linux, into target/linux")
     action.add_argument("--modules", action="store_true", help="List the modules and the named images")
     parser.add_argument("--image", choices=IMAGES, help="With --dist or --usb: which named image (default: core)")
     parser.add_argument("--with", dest="add", metavar="NAMES", help="With --dist or --usb: modules to add, as in lua,view")
@@ -45,7 +46,8 @@ def main() -> None:
         parser.error(str(exc))
 
     def build_all() -> bool:
-        return build_project(config) and (not selection.built_apart or build_modules(config))
+        return build_project(config) and (not selection.built_apart or build_modules(config)) \
+            and (not selection.has_guest or build_guest(config))
 
     if args.modules:
         for module in MODULES:
@@ -58,6 +60,8 @@ def main() -> None:
         clean_project(config)
     elif args.check:
         sys.exit(0 if check_project(config) else 1)
+    elif args.linux_guest:
+        sys.exit(0 if build_guest(config) else 1)
     elif args.build:
         sys.exit(0 if build_project(config) else 1)
     elif args.dist:

@@ -4,13 +4,13 @@
 
 **Author:** Andrii Trybynenko, independent, ORCID [0009-0008-6762-3671](https://orcid.org/0009-0008-6762-3671)
 
-**Date and version:** 1 January 2027, second version, for Blood OS 0.2.1 (commit `5a252eb`). The first version, of December 2026, described 0.1.0. Technical report, not peer-reviewed. Licence: CC BY 4.0.
+**Date and version:** 2 January 2027, third version, for Blood OS 0.5.0. The first version, of December 2026, described 0.1.0, the second 0.2.1. New here: Linux in a virtual machine (section 6), a second real computer, and new test results (section 7). Technical report, not peer-reviewed. Licence: CC BY 4.0.
 
 **Original work:** Blood OS is a port of Mind OS 1.1.0 by Andrii Diakun (ORCID 0009-0001-5573-1885) [1]. The architecture, the features and the MindLM inference engine are that author's work. Neither the port nor this report is endorsed by Andrii Diakun.
 
 ## Abstract
 
-Blood is a young compiled language that checks memory use at compile time, stops on arithmetic overflow, and has no `unsafe`, no mutable globals and no inline assembly in ordinary code. It also has no bare-metal target. This report describes how Mind OS, an experimental x86-64 operating system of about 92,000 lines of Rust, was translated to it completely: UEFI loader, kernel, file systems, storage and USB drivers, isolated user programs and a language-model engine. Blood's Windows backend produces code that fits UEFI, and a runtime layer of about 1,750 lines of C and assembly supplies the rest. Kernel state moved from about 140 global variables to typed locks in numbered slots, and hardware access became an effect that function signatures declare. The work turned up 34 defects and weak points, most of them in logic that neither language checks. The integer path of the engine reached 87% of the original's speed in one run on one computer. The port passes its unit tests, fuzzing and scenarios in QEMU. On real hardware it has been started twice, briefly, on one desktop PC: screen, USB keyboard and mouse worked, and two faults showed that no test in QEMU had found.
+Blood is a young compiled language that checks memory use at compile time, stops on arithmetic overflow, and has no `unsafe`, no mutable globals and no inline assembly in ordinary code. It also has no bare-metal target. This report describes how Mind OS, an experimental x86-64 operating system of about 92,000 lines of Rust, was translated to it completely: UEFI loader, kernel, file systems, storage and USB drivers, isolated user programs and a language-model engine. Blood's Windows backend produces code that fits UEFI, and a runtime layer of about 2,100 lines of C and assembly supplies the rest. Kernel state moved from about 140 global variables to typed locks in numbered slots, and hardware access became an effect that function signatures declare. The work turned up 34 defects and weak points, most of them in logic that neither language checks. The integer path of the engine reached 87% of the original's speed in one run on one computer. The port has since grown a small virtual machine monitor that runs Linux on Intel and AMD processors, with all its devices in an isolated program; this has been tested in QEMU only. The port passes its unit tests, fuzzing and scenarios in QEMU. On real hardware it has been started a few times, briefly, on a desktop PC and a handheld computer. That showed two faults that no test in QEMU had found; the fix for one is confirmed on one of the two machines.
 
 ## 1. Introduction
 
@@ -21,7 +21,8 @@ The report contributes:
 1. a way to run Blood 0.0.28 without an operating system, without changing its compiler (section 3);
 2. a mapping from Rust's kernel idioms to a language without globals, `unsafe` or trait objects (section 4);
 3. a list of defects found while translating, sorted by whether the language could have prevented them (section 5);
-4. the results of testing, with what they do not show, and what the first start on a real computer added (sections 6 and 7).
+4. a virtual machine monitor split between a small kernel part and an isolated program (section 6);
+5. the results of testing, with what they do not show, and what the first starts on real computers added (sections 7 and 8).
 
 It does not present new operating-system or inference algorithms. Those of Mind OS are described in the original report [2].
 
@@ -79,18 +80,33 @@ The main observation is negative and useful: almost none of these defects are vi
 
 Checked arithmetic cuts both ways. A mistake cannot continue with a wrong value, but in a kernel the stop is itself a denial of service. Fuzzing was therefore needed to make sure that data from outside cannot cause one.
 
-## 6. Evaluation
+## 6. Linux in a virtual machine
 
-The tests in this table ran on 1 January 2027, on a clean copy of the commit named above, on one computer (Intel Core i7-7800X, Linux under WSL2). QEMU ran without hardware virtualisation, so its speeds say nothing about real machines.
+Node-RED, a web browser or Home Assistant would each need hundreds of system calls of Linux. Instead of imitating them, version 0.4.0 runs a real Linux in a virtual machine, as WSL 2 does on Windows. This part is new and has no counterpart in Mind OS.
+
+The kernel does only what needs its rights: it switches the processor's virtualisation on, keeps one virtual processor and the page tables of its memory, and copies the guest's picture to the screen. Interrupt controllers, clock, serial ports and the virtio devices for disks, network, keyboard and mouse are emulated by a program in Ring 3, which is the only one with the right to do so. What reads the guest's data is code without effects, so unit tests can feed it random input. A mistake there ends Linux and not the system.
+
+Version 0.5.0 adds a second engine for AMD processors. Two points may be of use to others who write one:
+
+- The guest has to run with AMD's extension switched on, so the instructions of the extension itself must be intercepted. Left free, `VMLOAD` and `VMSAVE` would reach any address of the real memory.
+- AMD's extension has no timer that ends the guest's turn, as Intel's has. With the kernel's clock of 100 ticks a second alone, a busy guest woke up late. Setting the processor's own timer once to the guest's next deadline helped: 100 naps of one millisecond took about 0.8 instead of 1.5 seconds on an emulated processor.
+
+There is an unsolved fault. In QEMU, itself running in a virtual machine, the guest's kernel crashed three times in all while starting, at first once in about 180 starts. In the case examined most closely the processor acted as if it had read zeroes at an address where memory, read a moment later, held the right bytes. The cause may lie in this work or in the layers below. The guest is started again by itself, at most three times.
+
+## 7. Evaluation
+
+The tests in this table ran on 2 January 2027 on one computer (Intel Core i7-7800X, Linux under WSL2). QEMU is a virtual machine, so its speeds say little about real ones.
 
 | What | Result |
 |---|---|
-| Size | 92,000 lines of Rust with tests before; 77,000 lines of Blood with tests and 1,750 of C and assembly after. The port has parts the original does not, among them a small network stack |
-| Kernel image with carried programs | 4,354,560 bytes |
-| Unit tests | all 732 pass |
-| Tests of tools, images, documents and source rules | all 119 pass |
+| Size | 92,000 lines of Rust with tests before; 84,000 lines of Blood with tests and 2,100 of C and assembly after. The port has parts the original does not, among them a small network stack and the virtual machine monitor |
+| Kernel image with carried programs | 4,759,552 bytes |
+| Unit tests | all 777 pass |
+| Tests of tools, images, documents and source rules | all 155 pass |
 | Start with three processors | passes |
-| Scenarios in QEMU | all 24 pass |
+| Scenarios in QEMU | all 32 pass |
+| Linux inside, Intel, with nested virtualisation | start, sign-in and lock, restart after a crash, turned screen, Home Assistant, and a processor without virtualisation: all pass |
+| Linux inside, AMD, processor emulated in software | start and commands pass; Home Assistant not tried |
 | Hostile system calls | 30,000 with random arguments, no stop of the kernel |
 | Damaged data | FAT32, exFAT, NTFS, partition tables, USB, HID, ACPI and AML, no stop |
 
@@ -106,31 +122,35 @@ The engine was compared with the original outside the system, as a Linux program
 
 Each speed is a single run. Ten prompts are too few to rank the two for accuracy; they show that the port does not stand out as worse.
 
-### The first starts on a real computer
+### The first starts on real computers
 
 On 1 January 2027 version 0.2.0 was started from a USB stick on a desktop PC with MSI firmware. The screen, a USB keyboard, the mouse pointer and the commands `help` and `reboot` worked. Two things went wrong, although every scenario in QEMU passed at that time:
 
 1. **Typing was slow, and letters got lost.** In QEMU the same symptom appears when a USB hub stops answering and the kernel waits for it again and again. Version 0.2.1 asks such a hub briefly and ever less often. Started on the same PC the same day, it no longer lagged. Whether a hub was the cause there is not proven.
-2. **The stick was not recognized as the boot drive.** The firmware could read it, but the kernel wrote no log to it. Version 0.2.1 tries a slow stick again for about 12 seconds, which helps in QEMU. On that PC the stick then held the log of the UEFI stage but still not the kernel's, so the kernel most likely still does not recognize it. The cause is open.
+2. **The stick was not recognized as the boot drive.** The firmware could read it, but the kernel wrote no log to it. Version 0.2.1 tries a slow stick again for about 12 seconds, which helps in QEMU. On that PC the stick then held the log of the UEFI stage but still not the kernel's, so the kernel most likely still does not recognize it.
 
-A virtual device usually answers at once, so a test in QEMU says little about devices that are slow or fall silent. Two scenarios now imitate such devices. Files, programs, the network and language models have not been tried on real hardware.
+On 2 January 2027 version 0.2.1 was started from the same stick on a Steam Deck (AMD) in a dock. The screen (800x1280, shown upright, so turned by 90 degrees), a USB keyboard and `hwtest` worked, and the built-in NVMe drive was found. The stick was again not recognized. It is a Silicon Motion model, `090c:1000`, for which Linux has a rule: two seconds of pause after its device descriptor and 0.2 seconds inside reading its configuration. Version 0.5.0 has the same rule and reads the configuration only once. An imitation of such a stick fails in QEMU before this change, with the same message as on the Steam Deck, and works after it. The same day a test build of 0.5.0, still without the AMD engine, started from that stick on the same Steam Deck: `hwtest` lists it as the boot drive and names no failure. On the desktop PC the fix has not been tried. Later that day the author used the system on the Steam Deck again and saw no fault. No log of that start was kept, so it is mentioned here and not counted as a result.
 
-## 7. Limitations
+A virtual device usually answers at once, so a test in QEMU says little about devices that are slow or fall silent. Several scenarios now imitate such devices. There is no recorded test of programs, the network, language models or Linux inside on real hardware.
 
-- **Almost no real hardware.** One PC, two short starts, and most likely the boot stick is still not recognized there. Firmware, controllers and timing of real machines differ from QEMU. Drivers that pass here may fail there. Touchpads on I2C have unit tests only, because QEMU has none.
+## 8. Limitations
+
+- **Almost no real hardware.** Two computers, a few short starts, and the boot stick was not recognized on either at first; the fix in 0.5.0 is confirmed on one of them. Firmware, controllers and timing of real machines differ from QEMU. Drivers that pass here may fail there. Touchpads on I2C have unit tests only, because QEMU has none.
+- Every recorded result of the AMD engine comes from QEMU's imitation of an AMD processor. That tests its logic, not its behaviour with real caches and timing.
+- Linux inside sometimes crashed while starting, and the cause is not known (section 6).
 - Replies inside the USB storage and controller drivers were reviewed and not fuzzed.
 - Running out of kernel memory halts the machine.
 - The speed comparison is one run on one computer, outside the system.
 - Apart from comments by the original's author on five entries of the list, there was no independent review of the port or of the list of defects.
 - The author of the port is not the author of the original. Descriptions of the original's intent may be wrong and are the responsibility of this report.
 
-## 8. Conclusion
+## 9. Conclusion
 
 A kernel can be moved to a language that has no notion of one, with a small layer beneath it and without touching the compiler. The language made hardware access and shared state visible in signatures, and turned silent overflow into a stop. It did not find the defects that mattered most. Those came to light because every file had to be read again and the whole system was used by tests, and two more faults showed within minutes on a real computer. For projects that consider such a move, the tests may be worth more than the translation.
 
 ## Availability
 
-Code of the port: <https://github.com/tamer1an/blood_os>, GPL-3.0-only, with instructions in `docs/REPRODUCE.md`. The version described here is archived on Zenodo. The original: <https://github.com/AndriiDiakun/mind_os>, GPL-3.0-only.
+Code of the port: <https://github.com/tamer1an/blood_os>, GPL-3.0-only, with instructions in `docs/REPRODUCE.md`. The version described here is archived on Zenodo; all versions: [doi:10.5281/zenodo.25840299](https://doi.org/10.5281/zenodo.25840299). The original: <https://github.com/AndriiDiakun/mind_os>, GPL-3.0-only.
 
 ## Acknowledgements
 

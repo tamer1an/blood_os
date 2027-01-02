@@ -104,6 +104,7 @@ pub fn Storage.alive(this: Storage) -> bool needs { hw.Hw } {
 pub fn Storage.mark_dead(this: Storage) needs { hw.Hw } {
     if !this.dead.swap(true) {
         os.utils.bootlog.log("USB: msc addr ${this.target.address}: reset recovery failed, drive disabled for this session\n")
+        os.drivers.usb.trouble.note(os.drivers.usb.trouble.Trouble { key: this.key, location: this.location, name: this.model.clone(), step: "storage reset", setup: false, error: .NoDevice })
     }
 }
 
@@ -387,6 +388,10 @@ pub fn probe(mut hosts: [os.drivers.usb.host.UsbHost], budget: os.drivers.usb.Bu
             }
             progress()
         }
+        // What could not even be set up may only have needed more time.
+        for place in os.drivers.usb.trouble.places(hosts[host_index].location()) {
+            os.drivers.usb.hotplug.enqueue(host_index, place)
+        }
     }
 }
 
@@ -485,7 +490,13 @@ pub fn attach_location(
     })
     match device {
         .Some(device) => attach_with(mut hosts, host_index, device, budget, Recovery.Probe)
-        .None => AttachOutcome.Ignored
+        .None => {
+            let (bus, function_of, function) = hosts[host_index].location()
+            match os.drivers.usb.trouble.at(os.drivers.usb.device.DeviceKey { bus, device: function_of, function, root_port: location.root_port, path: location.path.encode() }) {
+                .Some(error) => AttachOutcome.Failed(error)
+                .None => AttachOutcome.Ignored
+            }
+        }
     }
 }
 
@@ -495,6 +506,31 @@ priv fn attach_with(
     device: os.drivers.usb.device.UsbDevice,
     budget: os.drivers.usb.Budget,
     recovery: Recovery,
+) -> AttachOutcome needs { hw.Hw } {
+    let step: str = "configuration"
+    let outcome = attach_steps(mut hosts, host_index, device, budget, recovery, mut step)
+    let key = os.drivers.usb.device.DeviceKey.new(hosts[host_index].location(), device)
+    match outcome {
+        AttachOutcome.Failed(error) => os.drivers.usb.trouble.note(os.drivers.usb.trouble.Trouble {
+            key,
+            location: os.drivers.usb.host.PortLocation { root_port: device.root_port, path: device.path() },
+            name: "${rs.hex(device.vendor_id.to_u64(), 4)}:${rs.hex(device.product_id.to_u64(), 4)}",
+            step: "storage ${step}",
+            setup: false,
+            error,
+        })
+        _ => os.drivers.usb.trouble.clear(key)
+    }
+    outcome
+}
+
+priv fn attach_steps(
+    mut hosts: [os.drivers.usb.host.UsbHost],
+    host_index: u64,
+    device: os.drivers.usb.device.UsbDevice,
+    budget: os.drivers.usb.Budget,
+    recovery: Recovery,
+    mut step: str,
 ) -> AttachOutcome needs { hw.Hw } {
     let key = os.drivers.usb.device.DeviceKey.new(hosts[host_index].location(), device)
     let previous: Option<(u64, Option<u8>, bool)> = {
@@ -517,6 +553,7 @@ priv fn attach_with(
     }
     let location = os.drivers.usb.host.PortLocation { root_port: device.root_port, path: device.path() }
     let trace = os.drivers.usb.trace.AttachTrace.new("msc", os.drivers.usb.events.EventKind.Storage, host_index.to_u8(), location, device.address)
+    step = "endpoints"
     let .Some(in_endpoint) = rs.find(interface.endpoints, { endpoint => bulk_endpoint(endpoint, true) }) else {
         trace.fail_("endpoints", os.drivers.usb.error.UsbError.Unsupported)
         log_skip(device.address, "no bulk IN endpoint")
@@ -561,6 +598,7 @@ priv fn attach_with(
         dead: hw.AtomicBool.new(false),
         no_flush: hw.AtomicBool.new(false),
     }
+    step = "inquiry"
     match inquiry(mut hosts[host_index], storage, budget, recovery) {
         .Ok(model) => { storage.model = model }
         .Err(error) => {
@@ -571,6 +609,7 @@ priv fn attach_with(
         }
     }
     trace.stage("inquiry")
+    step = "capacity"
     match capacity(mut hosts[host_index], storage, budget, recovery) {
         .Ok(sectors) => { storage.sectors = sectors }
         .Err(error) => {

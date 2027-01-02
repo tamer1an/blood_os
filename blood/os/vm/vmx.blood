@@ -1,0 +1,244 @@
+/// What Intel VT-x is called and how this kernel sets it up. Numbers are from Intel's manual, volume 3, chapters 25 to 28
+/// and appendices A and B.
+namespace os.vm.vmx
+
+pub const PIN_CONTROLS: u64 = 0x4000
+pub const CPU_CONTROLS: u64 = 0x4002
+pub const EXCEPTIONS: u64 = 0x4004
+pub const EXIT_CONTROLS: u64 = 0x400C
+pub const EXIT_STORE_COUNT: u64 = 0x400E
+pub const EXIT_LOAD_COUNT: u64 = 0x4010
+pub const ENTRY_CONTROLS: u64 = 0x4012
+pub const ENTRY_LOAD_COUNT: u64 = 0x4014
+pub const ENTRY_EVENT: u64 = 0x4016
+pub const ENTRY_EVENT_ERROR: u64 = 0x4018
+pub const ENTRY_EVENT_LENGTH: u64 = 0x401A
+pub const CPU_CONTROLS_2: u64 = 0x401E
+pub const VPID: u64 = 0x0000
+pub const MSR_BITMAP: u64 = 0x2004
+pub const EXIT_STORE: u64 = 0x2006
+pub const EXIT_LOAD: u64 = 0x2008
+pub const ENTRY_LOAD: u64 = 0x200A
+pub const TSC_OFFSET: u64 = 0x2010
+pub const EPT_POINTER: u64 = 0x201A
+pub const GUEST_PHYSICAL: u64 = 0x2400
+pub const LINK_POINTER: u64 = 0x2800
+pub const GUEST_DEBUGCTL: u64 = 0x2802
+pub const GUEST_PAT: u64 = 0x2804
+pub const GUEST_EFER: u64 = 0x2806
+pub const HOST_PAT: u64 = 0x2C00
+pub const HOST_EFER: u64 = 0x2C02
+pub const INSTRUCTION_ERROR: u64 = 0x4400
+pub const EXIT_REASON: u64 = 0x4402
+pub const EXIT_EVENT: u64 = 0x4404
+pub const EXIT_EVENT_ERROR: u64 = 0x4406
+pub const VECTORING: u64 = 0x4408
+pub const VECTORING_ERROR: u64 = 0x440A
+pub const INSTRUCTION_LENGTH: u64 = 0x440C
+pub const BLOCKING: u64 = 0x4824
+pub const ACTIVITY: u64 = 0x4826
+pub const PREEMPTION_TIMER: u64 = 0x482E
+pub const CR0_MASK: u64 = 0x6000
+pub const CR4_MASK: u64 = 0x6002
+pub const CR0_SHADOW: u64 = 0x6004
+pub const CR4_SHADOW: u64 = 0x6006
+pub const QUALIFICATION: u64 = 0x6400
+pub const GUEST_CR0: u64 = 0x6800
+pub const GUEST_CR3: u64 = 0x6802
+pub const GUEST_CR4: u64 = 0x6804
+pub const GUEST_GDT_BASE: u64 = 0x6816
+pub const GUEST_IDT_BASE: u64 = 0x6818
+pub const GUEST_DR7: u64 = 0x681A
+pub const GUEST_RSP: u64 = 0x681C
+pub const GUEST_RIP: u64 = 0x681E
+pub const GUEST_RFLAGS: u64 = 0x6820
+pub const GUEST_PENDING_DEBUG: u64 = 0x6822
+pub const HOST_CR0: u64 = 0x6C00
+pub const HOST_CR3: u64 = 0x6C02
+pub const HOST_CR4: u64 = 0x6C04
+pub const HOST_FS_BASE: u64 = 0x6C06
+pub const HOST_GS_BASE: u64 = 0x6C08
+pub const HOST_TR_BASE: u64 = 0x6C0A
+pub const HOST_GDT_BASE: u64 = 0x6C0C
+pub const HOST_IDT_BASE: u64 = 0x6C0E
+pub const HOST_RIP: u64 = 0x6C16
+
+/// Selector, limit, access rights and base of ES, CS, SS, DS, FS, GS, LDTR and TR lie two apart, in this order.
+pub const GUEST_SELECTORS: u64 = 0x0800
+pub const GUEST_LIMITS: u64 = 0x4800
+pub const GUEST_RIGHTS: u64 = 0x4814
+pub const GUEST_BASES: u64 = 0x6806
+pub const GUEST_GDT_LIMIT: u64 = 0x4810
+pub const GUEST_IDT_LIMIT: u64 = 0x4812
+/// ES, CS, SS, DS, FS, GS and TR.
+pub const HOST_SELECTORS: u64 = 0x0C00
+
+pub const PIN_INTERRUPTS: u32 = 1u32 << 0
+pub const PIN_NMI: u32 = 1u32 << 3
+pub const PIN_TIMER: u32 = 1u32 << 6
+
+pub const CPU_INTERRUPT_WINDOW: u32 = 1u32 << 2
+pub const CPU_HLT: u32 = 1u32 << 7
+pub const CPU_MWAIT: u32 = 1u32 << 10
+pub const CPU_RDPMC: u32 = 1u32 << 11
+pub const CPU_CR8_LOAD: u32 = 1u32 << 19
+pub const CPU_CR8_STORE: u32 = 1u32 << 20
+pub const CPU_DEBUG_REGISTERS: u32 = 1u32 << 23
+pub const CPU_PORTS: u32 = 1u32 << 24
+pub const CPU_MSR_BITMAP: u32 = 1u32 << 28
+pub const CPU_MONITOR: u32 = 1u32 << 29
+pub const CPU_SECONDARY: u32 = 1u32 << 31
+
+pub const CPU2_EPT: u32 = 1u32 << 1
+pub const CPU2_RDTSCP: u32 = 1u32 << 3
+pub const CPU2_VPID: u32 = 1u32 << 5
+pub const CPU2_INVPCID: u32 = 1u32 << 12
+
+pub const EXIT_LONG_HOST: u32 = 1u32 << 9
+pub const EXIT_SAVE_PAT: u32 = 1u32 << 18
+pub const EXIT_LOAD_PAT: u32 = 1u32 << 19
+pub const EXIT_SAVE_EFER: u32 = 1u32 << 20
+pub const EXIT_LOAD_EFER: u32 = 1u32 << 21
+
+pub const ENTRY_LONG_GUEST: u32 = 1u32 << 9
+pub const ENTRY_LOAD_PAT: u32 = 1u32 << 14
+pub const ENTRY_LOAD_EFER: u32 = 1u32 << 15
+
+pub const REASON_EXCEPTION: u64 = 0
+pub const REASON_INTERRUPT: u64 = 1
+pub const REASON_WINDOW: u64 = 7
+pub const REASON_CPUID: u64 = 10
+pub const REASON_PORT: u64 = 30
+pub const REASON_CONTROL_REGISTER: u64 = 28
+pub const REASON_DEBUG_REGISTER: u64 = 29
+pub const REASON_RDMSR: u64 = 31
+pub const REASON_WRMSR: u64 = 32
+pub const REASON_EPT_VIOLATION: u64 = 48
+pub const REASON_TIMER: u64 = 52
+pub const REASON_XSETBV: u64 = 55
+
+/// An event to deliver is valid, and comes with an error code.
+pub const EVENT_VALID: u32 = 1u32 << 31
+pub const EVENT_ERROR: u32 = 1u32 << 11
+
+pub const MSR_PAT: u32 = 0x277
+pub const MSR_EFER: u32 = 0xC000_0080
+pub const MSR_GS_BASE: u32 = 0xC000_0101
+priv const MSR_FEATURE_CONTROL: u32 = 0x3A
+priv const MSR_BASIC: u32 = 0x480
+priv const MSR_MISC: u32 = 0x485
+pub const MSR_CR0_FIXED0: u32 = 0x486
+pub const MSR_CR4_FIXED0: u32 = 0x488
+priv const MSR_CPU2: u32 = 0x48B
+priv const MSR_EPT: u32 = 0x48C
+/// Pin, CPU, exit and entry controls follow each other, here and in the newer set.
+priv const MSR_CONTROLS: u32 = 0x481
+priv const MSR_TRUE_CONTROLS: u32 = 0x48D
+
+priv const LOCKED: u64 = 1
+priv const ENABLED: u64 = 4
+
+/// Four levels, write-back memory, 2 MiB pages, INVEPT for one guest.
+priv const EPT_NEEDED: u64 = 1 << 6 | 1 << 14 | 1 << 16 | 1 << 20 | 1 << 25
+
+/// Registers an interrupt-free switch swaps by itself: what SYSCALL and SWAPGS use, and the number RDTSCP returns.
+pub const SWAPPED: [u32; 6] = [0xC000_0081u32, 0xC000_0082, 0xC000_0083, 0xC000_0084, 0xC000_0102, 0xC000_0103]
+
+/// Why there can be no virtual machine, in the numbers programs see.
+pub const READY: u64 = 0
+pub const NO_VTX: u64 = 1
+pub const OFF_IN_FIRMWARE: u64 = 2
+pub const TOO_OLD: u64 = 3
+
+@derive(Copy, Eq, Show)
+pub struct Controls {
+    pub pin: u32
+    pub cpu: u32
+    pub cpu2: u32
+    pub exit: u32
+    pub entry: u32
+}
+
+/// Joins what is wanted with what the CPU insists on. `.None` when it cannot do something that is wanted.
+pub fn allowed(capability: u64, wanted: u32) -> Option<u32> {
+    let must = (capability & 0xFFFF_FFFF).to_u32()
+    let may = (capability >> 32).to_u32()
+    rs.then_some(wanted & ~may == 0, (wanted | must) & may)
+}
+
+/// `.None` when this CPU lacks something the guest cannot do without.
+pub fn controls() -> Option<Controls> needs { hw.Hw } {
+    let first = if hw.Hw.rdmsr(MSR_BASIC) >> 55 & 1 != 0 { MSR_TRUE_CONTROLS } else { MSR_CONTROLS }
+    let pin_wanted = PIN_INTERRUPTS | PIN_NMI
+    let pin_msr = hw.Hw.rdmsr(first)
+    let pin = allowed(pin_msr, pin_wanted | PIN_TIMER) ?? allowed(pin_msr, pin_wanted)?
+    let cpu = allowed(hw.Hw.rdmsr(first + 1), CPU_HLT | CPU_MWAIT | CPU_RDPMC | CPU_CR8_LOAD | CPU_CR8_STORE | CPU_DEBUG_REGISTERS | CPU_PORTS
+        | CPU_MSR_BITMAP | CPU_MONITOR | CPU_SECONDARY)?
+    let second = hw.Hw.rdmsr(MSR_CPU2)
+    let cpu2 = CPU2_EPT | CPU2_VPID | CPU2_RDTSCP
+    cpu2 = allowed(second, cpu2 | CPU2_INVPCID) ?? allowed(second, cpu2)?
+    if hw.Hw.rdmsr(MSR_EPT) & EPT_NEEDED != EPT_NEEDED {
+        return .None
+    }
+    .Some(Controls {
+        pin, cpu, cpu2,
+        exit: allowed(hw.Hw.rdmsr(first + 2), EXIT_LONG_HOST | EXIT_SAVE_PAT | EXIT_LOAD_PAT | EXIT_SAVE_EFER | EXIT_LOAD_EFER)?,
+        entry: allowed(hw.Hw.rdmsr(first + 3), ENTRY_LONG_GUEST | ENTRY_LOAD_PAT | ENTRY_LOAD_EFER)?,
+    })
+}
+
+/// Shift from clock cycles to ticks of the preemption timer.
+pub fn timer_shift() -> u32 needs { hw.Hw } {
+    (hw.Hw.rdmsr(MSR_MISC) & 31).to_u32()
+}
+
+/// Whether this CPU can run a virtual machine.
+pub fn support() -> u64 needs { hw.Hw } {
+    if hw.cpuid(1, 0).ecx >> 5 & 1 == 0 {
+        return NO_VTX
+    }
+    let control = hw.Hw.rdmsr(MSR_FEATURE_CONTROL)
+    if control & LOCKED != 0 && control & ENABLED == 0 {
+        return OFF_IN_FIRMWARE
+    }
+    if controls().is_none() { TOO_OLD } else { READY }
+}
+
+/// Turns VT-x on for the CPU this runs on. It stays on until the machine restarts.
+pub fn enable() -> bool needs { hw.Hw } {
+    let on = ON.at(os.cpu_.current())
+    if on.load() {
+        return true
+    }
+    let control = hw.Hw.rdmsr(MSR_FEATURE_CONTROL)
+    if control & LOCKED == 0 {
+        hw.Hw.wrmsr(MSR_FEATURE_CONTROL, control | LOCKED | ENABLED)
+    } else if control & ENABLED == 0 {
+        return false
+    }
+    let .Some(region_) = os.memory.allocate_zeroed_frame() else {
+        return false
+    }
+    hw.Hw.w32(region_, revision())
+    hw.Hw.write_cr0(hw.Hw.read_cr0() | hw.Hw.rdmsr(MSR_CR0_FIXED0))
+    hw.Hw.write_cr4(hw.Hw.read_cr4() | hw.Hw.rdmsr(MSR_CR4_FIXED0))
+    if !hw.Hw.vmxon(region_) {
+        os.memory.free_frame(region_)
+        return false
+    }
+    on.store(true)
+    os.utils.bootlog.log("VM: VT-x on for cpu ${os.cpu_.current()}\n")
+    true
+}
+
+/// The number every VMCS starts with.
+pub fn revision() -> u32 needs { hw.Hw } {
+    (hw.Hw.rdmsr(MSR_BASIC) & 0x7FFF_FFFF).to_u32()
+}
+
+pub const ON: hw.AtomicsBool = hw.AtomicsBool { slot: 88, len: 32 }
+
+test "controls keep what the CPU insists on and refuse what it lacks" {
+    assert allowed(0x0000_00FF_0000_0011, 0x22) == .Some(0x33u32)
+    assert allowed(0x0000_000F_0000_0001, 0x10).is_none()
+}

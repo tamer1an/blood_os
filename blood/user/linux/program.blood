@@ -1,0 +1,399 @@
+// The program behind the command `linux`. Called with "machine" it loads Linux from the folder LINUX and runs it until it
+// ends; called with anything else it hands that to the one that runs, and shows the answer.
+namespace user.linux.program
+
+/// What Linux gets, the most that is there. The first is only for Home Assistant, which has more to run.
+priv const MEMORY_MIB: [u64; 6] = [3072u64, 2048, 1536, 1024, 768, 512]
+priv const TRANSFER: u64 = 128 * 1024
+priv const STOP_MS: u64 = 30_000
+
+priv const SYSTEM: str = "/LINUX/BASE.SQF"
+priv const DATA: str = "/LINUX/DATA.IMG"
+/// Options, each an image of its own on top of the system.
+priv const LAYERS: [str; 4] = [HOME, "/LINUX/LADYBIRD.SQF", "/LINUX/CHROMIUM.SQF", "/LINUX/RUST.SQF"]
+priv const HOME: str = "/LINUX/HOME.SQF"
+
+priv enum Problem {
+    Say(common.i18n.Msg)
+    File(str)
+}
+
+/// Reads a part of a file into the guest's memory.
+priv fn load(fd: u64, from: u64, to: u64, size: u64) -> bool needs { user.sys.Sys, vmm.ram.Ram } {
+    let whole = (size + 511) / 512 * 512
+    if !vmm.ram.Ram.fits(to, whole) {
+        return false
+    }
+    let done: u64 = 0
+    while done < whole {
+        let len = std.num.min(TRANSFER, whole - done)
+        if user.sys.disk_read(fd, from + done, vmm.ram.Ram.here(to + done), len) != len.to_i64() {
+            return false
+        }
+        done += len
+    }
+    true
+}
+
+priv fn memory(home: bool) -> Option<u64> needs { user.sys.Sys, vmm.ram.Ram } {
+    for mib in MEMORY_MIB[if home { 0 } else { 1 }..] {
+        let at = user.sys.vm_create(mib * vmm.map.MIB)
+        if at > 0 {
+            vmm.ram.Ram.use_at(at.to_u64(), mib * vmm.map.MIB)
+            return .Some(mib * vmm.map.MIB)
+        }
+    }
+    .None
+}
+
+priv fn open_disk(mut machine: user.linux.machine.Machine, path: str, writable: bool) -> bool needs { user.sys.Sys } {
+    let fd = user.sys.disk_open(path, writable)
+    if fd < 0 {
+        return false
+    }
+    machine.add_disk(fd.to_u64(), user.sys.disk_size(fd.to_u64()).to_u64(), writable)
+    true
+}
+
+priv fn prepare(open: bool, lang: common.i18n.Lang) -> Result<user.linux.machine.Machine, Problem> needs { user.sys.Sys, vmm.ram.Ram } {
+    match user.sys.vm_support() {
+        0 => {}
+        1 => return .Err(.Say(.LinuxNoVtx))
+        2 => return .Err(.Say(.LinuxVtxOff))
+        _ => return .Err(.Say(.LinuxVtxOld))
+    }
+    let file = "/LINUX/VMLINUZ"
+    let kernel = user.sys.disk_open(file, false)
+    if kernel < 0 {
+        return .Err(.Say(.LinuxNoFiles))
+    }
+    let fd = kernel.to_u64()
+    let machine = user.linux.machine.Machine.new(user.sys.vm_clock())
+    if !open_disk(mut machine, SYSTEM, false) || !open_disk(mut machine, DATA, true) {
+        return .Err(.Say(.LinuxNoFiles))
+    }
+    let home = false
+    for layer in LAYERS {
+        home = open_disk(mut machine, layer, false) && layer == HOME || home
+    }
+    machine.add_input()
+    let adapter: [u8; 12] = [0u8; 12]
+    let _ = user.sys.net_status(mut adapter)
+    if open && adapter[0] & 3 == 1 {
+        // "linux start lan" asks for the network in so many words; otherwise it stays off until "net on".
+        let _ = user.sys.net_switch(true)
+        let _ = user.sys.net_status(mut adapter)
+    }
+    if adapter[0] & 3 == 3 {
+        machine.add_network(net.wire.load_mac(adapter, 2))
+    } else if adapter[0] & 1 == 1 || open {
+        user.output.message(common.style.Style.Hint, common.i18n.Msg.LinuxNoNet, lang)
+    }
+    let .Some(bytes) = memory(home) else {
+        return .Err(.Say(.LinuxNoMemory))
+    }
+    // An earlier machine may have ended just now, and with it the state.
+    user.sys.set_linux_state(user.sys.LINUX_STARTING)
+    let size = user.sys.disk_size(fd).to_u64()
+    let head: Vec<u8> = Vec.filled(4096, 0u8)
+    if size < 4096 || !load(fd, 0, vmm.map.KERNEL, 4096) || !vmm.ram.Ram.get(vmm.map.KERNEL, mut head) {
+        return .Err(.File(file))
+    }
+    let .Ok(k) = vmm.boot.parse(head, size, bytes) else {
+        return .Err(.File(file))
+    }
+    // Whole sectors are read, and the end of a file need not fill its last one.
+    if !load(fd, k.offset, vmm.map.KERNEL, (size - k.offset) / 512 * 512) {
+        return .Err(.File(file))
+    }
+    let _ = user.sys.close(fd)
+    let real = user.sys.vm_screen_size()
+    let screen = vmm.boot.place_screen(bytes, (real >> 32).to_u32(), (real & 0xFFFF_FFFF).to_u32())
+    if screen is .Some(s) && user.sys.vm_picture(s.at, s.width.to_u64() << 32 | s.height.to_u64(), s.stride.to_u64()) < 0 {
+        screen = .None
+    }
+    let command = "console=ttyS0 quiet loglevel=4 reboot=t oops=panic panic=-1 root=/dev/vda rootfstype=squashfs ro init=/opt/bloodos/init${clock_words(machine.clock)}${machine.device_words()}"
+    if vmm.boot.prepare(head, k, command, bytes, screen).is_err() {
+        return .Err(.Say(.LinuxNoMemory))
+    }
+    let started = user.sys.vm_boot(vmm.map.PAGE_TABLES, vmm.map.GDT, vmm.boot.GDT_LIMIT)
+    if started < 0 {
+        return .Err(.File("the virtual CPU (${started})"))
+    }
+    machine.block[6] = vmm.map.BOOT_PARAMETERS
+    machine.block[16] = vmm.boot.entry()
+    machine.block[17] = 2
+    .Ok(machine)
+}
+
+priv fn clock_words(clock: u64) -> str needs { user.sys.Sys } {
+    let raw: [u32; 4] = [0u32; 4]
+    user.sys.Sys.cpuid(0, 0, mut raw)
+    vmm.cpuid.clock_words(raw[1], clock)
+}
+
+/// What the machine still has to tell the command, while that has not read the last answer.
+priv struct Host {
+    machine: user.linux.machine.Machine
+    reader: vmm.talk.Reader
+    answers: Vec<Vec<u8>>
+    address: str
+    lang: common.i18n.Lang
+    open: bool
+    /// The first password was shown, so the terminal has to stay where it can be read.
+    keep: bool
+    /// The agent in the guest has spoken.
+    awake: bool
+}
+
+priv fn Host.tell(mut this: Host, kind: u8, text: str) {
+    this.machine.talk.feed(vmm.talk.message(kind, rs.bytes_of(text)))
+    this.machine.serial_line()
+}
+
+/// A message of the agent in the guest. Everything it says is only text.
+priv fn Host.heard(mut this: Host, kind: u8, text: Vec<u8>) needs { user.sys.Sys } {
+    let lang = this.lang
+    match kind {
+        'H' => {
+            this.awake = true
+            this.tell('O', if this.open { "lan" } else { "" })
+        }
+        'N' => {
+            user.sys.set_linux_state(user.sys.LINUX_READY)
+            user.output.message(common.style.Style.Success, common.i18n.Msg.LinuxReady, lang)
+            if !this.keep {
+                user.sys.show_linux()
+            }
+        }
+        'W' => {
+            this.keep = true
+            show_password(vmm.talk.readable(text), lang)
+        }
+        'L' => user.sys.vm_signed_in()
+        'A' => {
+            if this.open && !text.is_empty() {
+                user.output.line(common.style.Style.Hint, "${common.i18n.text(common.i18n.Msg.LinuxAddress, lang)}: http://${vmm.talk.readable(text)}")
+            }
+        }
+        'O' | 'E' | 'P' => this.answers.push(vmm.talk.message(kind, text))
+        _ => {}
+    }
+}
+
+priv fn show_password(text: str, lang: common.i18n.Lang) needs { user.sys.Sys } {
+    user.output.line(common.style.Style.Accent, "${common.i18n.text(common.i18n.Msg.LinuxPassword, lang)} ${text}")
+    user.output.message(common.style.Style.Hint, common.i18n.Msg.LinuxPasswordHint, lang)
+}
+
+/// Carries words between the guest, the command and the terminal. Returns true when the user wants the end now.
+priv fn Host.exchange(mut this: Host, mut buffer: Vec<u8>) -> bool needs { user.sys.Sys } {
+    if !this.machine.console.output.is_empty() {
+        let out = std.mem.take(mut this.machine.console.output)
+        user.sys.vm_log(out)
+    }
+    while !this.answers.is_empty() && user.sys.vm_send(user.sys.FROM_MACHINE, this.answers[0]) {
+        let _ = rs.remove(mut this.answers, 0)
+    }
+    // While nobody reads the answers the guest has to wait, too.
+    if !this.machine.talk.output.is_empty() && this.answers.len() < 16 {
+        let fresh = std.mem.take(mut this.machine.talk.output)
+        this.reader.feed(fresh)
+        while this.reader.next() is .Some((kind, text)) {
+            this.heard(kind, text)
+        }
+        this.machine.serial_line()
+    }
+    while user.sys.vm_take(user.sys.TO_MACHINE, mut buffer) is .Some(count) {
+        if count == 0 {
+            continue
+        }
+        if buffer[0] == 'X' {
+            return true
+        }
+        this.machine.talk.feed(vmm.talk.message(buffer[0], buffer[1..count]))
+        this.machine.serial_line()
+    }
+    false
+}
+
+/// How often in a row Linux may end before it was ready. A rare crash while starting must not leave the screen locked, and
+/// files that never start must not try for ever.
+priv const EARLY_ENDS: u64 = 3
+/// A Linux that has not said a word after this long stands still; usually it takes ten seconds.
+priv const SILENCE_MS: u64 = 120_000
+
+/// Runs Linux, and again when it restarts or its kernel crashed.
+priv fn run_machine(open: bool, lang: common.i18n.Lang) -> u64 needs { user.sys.Sys, vmm.ram.Ram } {
+    let early: u64 = 0
+    loop {
+        let (code, again, ready) = run_once(open, lang)
+        early = if ready { 0 } else { early + 1 }
+        if !again {
+            return code
+        }
+        if early == EARLY_ENDS {
+            user.output.message(common.style.Style.Hint, common.i18n.Msg.LinuxStopped, lang)
+            return 1
+        }
+    }
+}
+
+/// Returns the exit code, whether Linux wants to start anew, and whether it was ready.
+priv fn run_once(open: bool, lang: common.i18n.Lang) -> (u64, bool, bool) needs { user.sys.Sys, vmm.ram.Ram } {
+    let buffer: Vec<u8> = Vec.filled(user.sys.MESSAGE_MAX, 0u8)
+    while user.sys.vm_take(user.sys.TO_MACHINE, mut buffer).is_some() {}
+    user.sys.set_linux_state(user.sys.LINUX_STARTING)
+    let host = match prepare(open, lang) {
+        .Ok(machine) => Host { machine, reader: vmm.talk.Reader.new(), answers: Vec.new(), address: "", lang, open, keep: false, awake: false }
+        .Err(problem) => {
+            user.sys.set_linux_state(user.sys.LINUX_OFF)
+            match problem {
+                .Say(what) => user.output.message(common.style.Style.Error, what, lang)
+                .File(name) => user.output.line(common.style.Style.Error, "${common.i18n.text(common.i18n.Msg.LinuxBadFile, lang)}: ${name}")
+            }
+            return (1, false, false)
+        }
+    }
+    user.output.message(common.style.Style.Hint, common.i18n.Msg.LinuxStarting, lang)
+    let end = user.linux.machine.End.Stopped
+    let begun = user.sys.uptime_ms()
+    let turn: u64 = 0
+    loop {
+        if host.machine.step() is .Some(why) {
+            end = why
+            break
+        }
+        turn += 1
+        if host.machine.resting || turn % 64 == 0 {
+            if host.exchange(mut buffer) {
+                break
+            }
+            if !host.awake && user.sys.uptime_ms() - begun > SILENCE_MS {
+                end = user.linux.machine.End.Restart
+                break
+            }
+        }
+    }
+    let _ = host.exchange(mut buffer)
+    let ready = user.sys.linux_state() == user.sys.LINUX_READY
+    // The next one opens the same images.
+    host.machine.close_disks()
+    match end {
+        .Failed(reason, at) => {
+            user.output.line(common.style.Style.Error, "${common.i18n.text(common.i18n.Msg.LinuxFailed, lang)}: ${reason}, 0x${rs.hex(at, 0)}")
+            (1, false, ready)
+        }
+        .Restart => (0, true, ready)
+        _ => {
+            user.output.message(common.style.Style.Hint, common.i18n.Msg.LinuxStopped, lang)
+            (0, false, ready)
+        }
+    }
+}
+
+/// Waits until Linux is off, and after half a minute does not wait any longer.
+priv fn stop(lang: common.i18n.Lang) needs { user.sys.Sys } {
+    let _ = user.sys.vm_send(user.sys.TO_MACHINE, b"S")
+    user.output.message(common.style.Style.Hint, common.i18n.Msg.LinuxStopping, lang)
+    let begun = user.sys.uptime_ms()
+    let forced = false
+    while user.sys.linux_state() != user.sys.LINUX_OFF {
+        if !forced && (user.sys.uptime_ms() - begun > STOP_MS || user.sys.cancel() != 0) {
+            forced = true
+            let _ = user.sys.vm_send(user.sys.TO_MACHINE, b"X")
+        }
+        user.sys.yield_now()
+    }
+}
+
+/// Runs a command in Linux, or asks for a new password, and shows what comes back.
+priv fn ask(kind: u8, text: str, lang: common.i18n.Lang) -> u64 needs { user.sys.Sys } {
+    let buffer: Vec<u8> = Vec.filled(user.sys.MESSAGE_MAX, 0u8)
+    while user.sys.vm_take(user.sys.FROM_MACHINE, mut buffer).is_some() {}
+    let request: Vec<u8> = [kind]
+    request.append_cloned(rs.bytes_of(text))
+    if user.sys.linux_state() != user.sys.LINUX_READY || !user.sys.vm_send(user.sys.TO_MACHINE, request) {
+        user.output.message(common.style.Style.Hint, common.i18n.Msg.LinuxStarting, lang)
+        return 1
+    }
+    user.sys.set_style(common.style.Style.Text)
+    // A character can be cut in two between messages.
+    let reader = vmm.talk.Reader.new()
+    let pending: Vec<u8> = Vec.new()
+    loop {
+        if user.sys.linux_state() == user.sys.LINUX_OFF {
+            return 1
+        }
+        if user.sys.cancel() != 0 {
+            let _ = user.sys.vm_send(user.sys.TO_MACHINE, b"K")
+        }
+        let .Some(count) = user.sys.vm_take(user.sys.FROM_MACHINE, mut buffer) else {
+            user.sys.yield_now()
+            continue
+        }
+        reader.feed([b for b in buffer[..count]])
+        while reader.next() is .Some((answer, part)) {
+            match answer {
+                'O' => {
+                    pending.append_move(part)
+                    let end = vmm.talk.whole_lines(pending)
+                    if end > 0 {
+                        let _ = user.output.whole(vmm.talk.readable(pending[..end]))
+                        pending = [b for b in pending[end..]]
+                    }
+                }
+                'P' => {
+                    show_password(vmm.talk.readable(part), lang)
+                    return 0
+                }
+                'E' => {
+                    if !pending.is_empty() {
+                        user.sys.println(vmm.talk.readable(pending))
+                    }
+                    let code = vmm.talk.readable(part)
+                    if code == "0" {
+                        return 0
+                    }
+                    user.output.line(common.style.Style.Muted, "[${code}]")
+                    return 1
+                }
+                _ => {}
+            }
+        }
+    }
+    0
+}
+
+priv fn run() -> u64 needs { user.sys.Sys, vmm.ram.Ram } {
+    let lang = user.sys.lang()
+    let buffer: Vec<u8> = Vec.filled(1024, 0u8)
+    let count = user.sys.args(mut buffer)
+    let words: str = (user.sys.text_in(buffer, count) ?? "").trim()
+    if words == "machine" || words == "machine lan" {
+        return run_machine(words.ends_with("lan"), lang)
+    }
+    user.sys.set_busy(true)
+    defer user.sys.set_busy(false)
+    match words {
+        "status" => {
+            user.output.message(common.style.Style.Text, if user.sys.linux_state() == user.sys.LINUX_READY { .LinuxIsOn } else { .LinuxStarting }, lang)
+            0
+        }
+        "stop" => {
+            stop(lang)
+            0
+        }
+        "password" => ask('P', "", lang)
+        _ => ask('R', words, lang)
+    }
+}
+
+@export("linux_main")
+pub fn linux_main() -> u64 {
+    let code: u64 = 0
+    provide { user.sys.Sys, vmm.ram.Ram } {
+        code = run()
+    }
+    code
+}

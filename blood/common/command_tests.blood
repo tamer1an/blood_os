@@ -36,7 +36,7 @@ test "recovery owns start and not ring3" {
 test "shared system commands exist in both targets" {
     let v3 = [
         Command.Help, Command.Uptime, Command.Lang, Command.Info, Command.About,
-        Command.Keys, Command.Theme, Command.Reboot, Command.Shutdown, Command.Clear,
+        Command.Keys, Command.Theme, Command.Rotate, Command.Reboot, Command.Shutdown, Command.Clear,
         Command.Drives, Command.Drive, Command.Mem, Command.Cpu,
     ]
     for command in v3 {
@@ -45,6 +45,33 @@ test "shared system commands exist in both targets" {
     }
 }
 
+
+priv fn complete(line: str, target: Target) -> (str, Vec<str>) {
+    if wanted(line, target) == .Command { finish(line, command_names(target)) } else { ("", []) }
+}
+
+test "tab knows where a command takes a file" {
+    assert wanted("cat ", .Shell) == .File { folder: "", typed: "", spaces: true, programs: false }
+    assert wanted("CAT docs/re", .Shell) == .File { folder: "docs/", typed: "re", spaces: true, programs: false }
+    assert wanted("cp a.txt D:\\b", .Shell) == .File { folder: "D:\\", typed: "b", spaces: false, programs: false }
+    assert wanted("run sn", .Shell) == .File { folder: "", typed: "sn", spaces: false, programs: true }
+    for line in ["echo re", "cat a b", "cp a b c", "lang e", "nothing x", "cat \"my", "mem x"] {
+        assert wanted(line, .Shell) == .Nothing
+    }
+    assert wanted("cp a", .Kernel) == .Nothing
+}
+
+test "tab finishes the name of a file" {
+    let names = [("README.TXT", ""), ("Readings", "/"), ("\u{43A}\u{456}\u{442}", ""), ("\u{43A}\u{438}\u{442}", "")]
+    assert finish("readi", names) == ("ngs/", [])
+    assert finish("READM", names) == ("E.TXT", [])
+    assert finish("re", names) == ("", ["README.TXT", "Readings"])
+    // Both Cyrillic names agree in half of their second letter.
+    assert finish("", names[2..]) == ("\u{43A}", [])
+    assert finish("x", names) == ("", [])
+    let many = [("f${i}", "") for i in 0..100]
+    assert finish("f", many).1.len() == 41
+}
 
 test "tab finishes a command" {
     assert complete("reb", Target.Shell) == ("oot ", [])

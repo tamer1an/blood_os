@@ -1,0 +1,77 @@
+/// What the guest learns about its CPU: the real one, less everything this machine does not hand on. Intel's manual,
+/// volume 2, CPUID.
+namespace vmm.cpuid
+
+@derive(Copy, Eq, Show, Default)
+pub struct Leaf {
+    pub a: u32
+    pub b: u32
+    pub c: u32
+    pub d: u32
+}
+
+priv const MAX_LEAF: u32 = 0x16
+priv const MAX_EXTENDED: u32 = 0x8000_0008
+pub const HYPERVISOR: u32 = 0x4000_0000
+
+/// SSE3, PCLMUL, SSSE3, FMA, CMPXCHG16B, SSE4.1, SSE4.2, MOVBE, POPCNT, AES, XSAVE, AVX, F16C, RDRAND.
+priv const LEAF1_C: u32 = 0x76D8_3203 & ~(1u32 << 27)
+/// x2APIC, the deadline timer, and "this is a virtual machine".
+priv const LEAF1_C_ADDED: u32 = 1u32 << 21 | 1u32 << 24 | 1u32 << 31
+/// FPU, DE, PSE, TSC, MSR, PAE, CX8, APIC, SEP, PGE, CMOV, PAT, CLFLUSH, MMX, FXSR, SSE, SSE2.
+priv const LEAF1_D: u32 = 0x0789_AB7D
+/// FSGSBASE, BMI1, AVX2, SMEP, BMI2, ERMS, INVPCID, RDSEED, ADX, SMAP, CLFLUSHOPT, SHA.
+priv const LEAF7_B: u32 = 0x209C_07A9
+priv const OSXSAVE: u64 = 1 << 18
+
+/// Linux believes leaf 0x15 only from Intel. On other CPUs it has to be told how fast the time stamp runs, as there is no
+/// old clock chip here to measure it with. `vendor` is EBX of leaf 0.
+pub fn clock_words(vendor: u32, clock: u64) -> str {
+    // "Genu"
+    if vendor == 0x756E_6547 { "" } else { " tsc=reliable tsc_early_khz=${clock / 1000}" }
+}
+
+/// `real` is the CPU's own answer to the same question; `clock` its time stamp steps per second.
+pub fn answer(leaf: u32, sub: u32, real: Leaf, cr4: u64, xcr0: u32, clock: u64) -> Leaf {
+    let none = Leaf.default()
+    match leaf {
+        0 => Leaf { a: MAX_LEAF, b: real.b, c: real.c, d: real.d }
+        1 => {
+            let c = real.c & LEAF1_C | LEAF1_C_ADDED
+            if cr4 & OSXSAVE != 0 && c >> 26 & 1 != 0 {
+                c |= 1u32 << 27
+            }
+            Leaf { a: real.a, b: real.b & 0xFF00 | 1u32 << 16, c, d: real.d & LEAF1_D }
+        }
+        2 => real
+        // Caches, shared by nobody.
+        4 => if real.a & 31 == 0 { none } else { Leaf { a: real.a & 0x3FFF, b: real.b, c: real.c, d: real.d } }
+        7 => if sub == 0 { Leaf { a: 0, b: real.b & LEAF7_B, c: 0, d: 0 } } else { none }
+        0xB => match sub {
+            0 => Leaf { a: 0, b: 1, c: 0x100, d: 0 }
+            1 => Leaf { a: 0, b: 1, c: 0x201, d: 0 }
+            _ => Leaf { a: 0, b: 0, c: sub & 0xFF, d: 0 }
+        }
+        0xD => match sub {
+            0 => Leaf { a: real.a & 7, b: if xcr0 & 4 != 0 { 832 } else { 576 }, c: 832, d: 0 }
+            // XSAVEOPT; the compact forms are not handed on.
+            1 => Leaf { a: real.a & 1, b: 0, c: 0, d: 0 }
+            2 => Leaf { a: real.a, b: real.b, c: 0, d: 0 }
+            _ => none
+        }
+        // A crystal of 1 MHz, so that the quotient gives the clock in kHz exactly.
+        0x15 => Leaf { a: 1000, b: (clock / 1000 & 0xFFFF_FFFF).to_u32(), c: 1_000_000, d: 0 }
+        0x16 => {
+            let mhz = (clock / 1_000_000 & 0xFFFF).to_u32()
+            Leaf { a: mhz, b: mhz, c: 100, d: 0 }
+        }
+        HYPERVISOR => Leaf { a: HYPERVISOR + 1, b: 0x4B4D_564B, c: 0x564B_4D56, d: 0x4D }
+        0x8000_0000 => Leaf { a: MAX_EXTENDED, b: 0, c: 0, d: 0 }
+        // LAHF, LZCNT, PREFETCHW; SYSCALL, NX, 1 GiB pages, RDTSCP, 64-bit mode.
+        0x8000_0001 => Leaf { a: real.a, b: 0, c: real.c & 0x121, d: real.d & 0x2C10_0800 }
+        0x8000_0002 | 0x8000_0003 | 0x8000_0004 | 0x8000_0006 => real
+        0x8000_0007 => Leaf { a: 0, b: 0, c: 0, d: 1u32 << 8 }
+        0x8000_0008 => Leaf { a: real.a & 0xFFFF, b: 0, c: 0, d: 0 }
+        _ => none
+    }
+}

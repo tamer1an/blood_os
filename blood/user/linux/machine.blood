@@ -1,0 +1,528 @@
+// The virtual machine: runs the CPU and plays every device it sees. All of it is an ordinary program; a mistake in here
+// ends the guest, not the system.
+namespace user.linux.machine
+
+priv const RIP: u64 = 16
+priv const RFLAGS: u64 = 17
+priv const EVENT: u64 = 18
+priv const EVENT_ERROR: u64 = 19
+priv const DEADLINE: u64 = 20
+priv const REASON: u64 = 21
+priv const QUALIFICATION: u64 = 22
+priv const LENGTH: u64 = 23
+priv const PHYSICAL: u64 = 24
+priv const CR3: u64 = 26
+priv const CR4: u64 = 27
+
+priv const RAX: u64 = 0
+priv const RCX: u64 = 1
+priv const RDX: u64 = 2
+priv const RBX: u64 = 3
+
+/// Exceptions as VT-x wants them: not allowed (with an error code) and not an instruction.
+priv const PROTECTION: u64 = 0x8000_0B0D
+priv const UNDEFINED: u64 = 0x8000_0306
+
+priv const SECTOR: u64 = 512
+priv const TRANSFER: u64 = 128 * 1024
+/// Behind it come the frames of the network; the header is the standard's.
+priv const NET_HEADER: u64 = 12
+priv const EVENTS_MAX: u64 = 256
+
+@derive(Copy, Eq)
+pub enum Backend {
+    /// An open image, its size in sectors, and whether the guest may write.
+    Disk(u64, u64, bool)
+    Network
+    Keyboard
+    Mouse
+}
+
+pub struct Slot {
+    pub device: vmm.virtio.Device
+    pub backend: Backend
+}
+
+/// Why the guest has stopped.
+@derive(Copy, Eq)
+pub enum End {
+    /// It switched itself off.
+    Off
+    Restart
+    /// The user wanted it.
+    Stopped
+    /// Something this machine does not know: the reason, and where.
+    Failed(u64, u64)
+}
+
+pub struct Machine {
+    pub block: [u64; 32]
+    pub apic: vmm.apic.Apic
+    /// The console, and the line on which guest and system talk.
+    pub console: vmm.uart.Uart
+    pub talk: vmm.uart.Uart
+    pub slots: Vec<Slot>
+    pub resting: bool
+    pub clock: u64
+    pub extended: u32
+    pub masks: [u8; 2]
+    pub time_index: u8
+    pub time: u64
+    pub frame: Vec<u8>
+    pub next_poll: u64
+    /// Keys and mouse that wait for room in the guest.
+    pub events: Vec<u64>
+}
+
+pub fn Machine.new(clock: u64) -> Machine {
+    Machine {
+        block: [0u64; 32], apic: vmm.apic.Apic.new(), console: vmm.uart.Uart.new(), talk: vmm.uart.Uart.new(), slots: Vec.new(), resting: false,
+        clock, extended: 1, masks: [0xFFu8; 2], time_index: 0, time: 0, frame: Vec.filled(1514, 0u8), next_poll: 0, events: Vec.new(),
+    }
+}
+
+pub fn Machine.add_disk(mut this: Machine, fd: u64, bytes: u64, writable: bool) {
+    let config: Vec<u8> = Vec.filled(64, 0u8)
+    rs.copy(mut config[..8], rs.to_le_bytes_u64(bytes / SECTOR))
+    // No more than 126 pieces in one request.
+    rs.copy(mut config[12..16], rs.to_le_bytes_u32(126))
+    rs.copy(mut config[20..24], rs.to_le_bytes_u32(512))
+    let features = 1u64 << 2 | 1u64 << 6 | (if writable { 1u64 << 9 } else { 1u64 << 5 })
+    this.slots.push(Slot { device: vmm.virtio.Device.new(vmm.virtio.BLOCK, features, config), backend: .Disk(fd, bytes / SECTOR, writable) })
+}
+
+pub fn Machine.add_network(mut this: Machine, mac: u64) {
+    let config: Vec<u8> = Vec.new()
+    config.push_u16_be((mac >> 32).to_u16())
+    config.push_u32_be((mac & 0xFFFF_FFFF).to_u32())
+    this.slots.push(Slot { device: vmm.virtio.Device.new(vmm.virtio.NETWORK, 1u64 << 5, config), backend: .Network })
+}
+
+pub fn Machine.close_disks(this: Machine) needs { user.sys.Sys } {
+    for slot in this.slots {
+        if slot.backend is .Disk(fd, _, _) {
+            let _ = user.sys.close(fd)
+        }
+    }
+}
+
+pub fn Machine.add_input(mut this: Machine) {
+    this.slots.push(Slot { device: vmm.virtio.Device.input(false), backend: .Keyboard })
+    this.slots.push(Slot { device: vmm.virtio.Device.input(true), backend: .Mouse })
+}
+
+/// What Linux has to be told about the devices, for its command line.
+pub fn Machine.device_words(this: Machine) -> str {
+    let text = ""
+    for i in 0..this.slots.len() {
+        text = "${text} virtio_mmio.device=4K@0x${rs.hex(vmm.map.DEVICES + i * vmm.map.DEVICE_BYTES, 0)}:${vmm.map.FIRST_LINE.to_u64() + i}"
+    }
+    text
+}
+
+/// One stretch: gives the guest what is waiting for it, lets it run, and does what it asked for.
+pub fn Machine.step(mut this: Machine) -> Option<End> needs { user.sys.Sys, vmm.ram.Ram } {
+    let now = user.sys.Sys.rdtsc()
+    this.apic.tick(now)
+    if now >= this.next_poll {
+        // Frames that came in wait in the kernel; a thousand looks in a second are enough.
+        this.next_poll = now.saturating_add(this.clock / 1000)
+        this.receive()
+        this.collect_input()
+    }
+    this.serve()
+    let vector = this.apic.next()
+    if this.resting && vector.is_none() {
+        user.sys.vm_idle(this.apic.deadline)
+        return .None
+    }
+    this.resting = false
+    let offered = this.block[EVENT] == 0 && vector.is_some()
+    if vector is .Some(v) && offered {
+        this.block[EVENT] = 0x8000_0000 | v.to_u64()
+    }
+    this.block[DEADLINE] = this.apic.deadline
+    if user.sys.vm_run(mut this.block) < 0 {
+        return .Some(.Failed(std.u64.MAX, this.block[RIP]))
+    }
+    if vector is .Some(v) && offered {
+        if this.block[EVENT] == 0 {
+            this.apic.taken(v)
+        }
+        // Not taken: a more important one may have come until the next time.
+        this.block[EVENT] = 0
+    }
+    this.handle()
+}
+
+priv fn Machine.skip(mut this: Machine) {
+    this.block[RIP] = this.block[RIP].wrapping_add(this.block[LENGTH])
+}
+
+priv fn Machine.raise(mut this: Machine, event: u64) {
+    this.block[EVENT] = event
+    this.block[EVENT_ERROR] = 0
+}
+
+priv fn Machine.handle(mut this: Machine) -> Option<End> needs { user.sys.Sys, vmm.ram.Ram } {
+    match this.block[REASON] {
+        0x1000 => user.sys.yield_now()
+        0x1001 => {}
+        // Three faults on top of each other: how Linux restarts a machine without other means.
+        2 => return .Some(.Restart)
+        10 => this.cpuid()
+        12 => {
+            this.skip()
+            if this.block[RFLAGS] >> 9 & 1 == 0 {
+                return .Some(.Off)
+            }
+            this.resting = true
+        }
+        // INVD and WBINVD: the caches are the real machine's business.
+        13 | 54 => this.skip()
+        15 => this.raise(PROTECTION)
+        // VMCALL: nobody here.
+        18 => {
+            this.block[RAX] = -1000i64.to_u64()
+            this.skip()
+        }
+        30 => this.port()
+        31 => this.read_register()
+        32 => this.write_register()
+        48 => if !this.touch() {
+            return .Some(.Failed(48, this.block[PHYSICAL]))
+        }
+        n if n >= 19 && n <= 27 || n == 36 || n == 39 || n == 50 || n == 53 => this.raise(UNDEFINED)
+        n => return .Some(.Failed(n, this.block[RIP]))
+    }
+    .None
+}
+
+priv fn Machine.cpuid(mut this: Machine) needs { user.sys.Sys } {
+    let (leaf, sub) = ((this.block[RAX] & 0xFFFF_FFFF).to_u32(), (this.block[RCX] & 0xFFFF_FFFF).to_u32())
+    let raw: [u32; 4] = [0u32; 4]
+    user.sys.Sys.cpuid(leaf, sub, mut raw)
+    let a = vmm.cpuid.answer(leaf, sub, vmm.cpuid.Leaf { a: raw[0], b: raw[1], c: raw[2], d: raw[3] }, this.block[CR4], 7, this.clock)
+    this.block[RAX] = a.a.to_u64()
+    this.block[RBX] = a.b.to_u64()
+    this.block[RCX] = a.c.to_u64()
+    this.block[RDX] = a.d.to_u64()
+    this.skip()
+}
+
+priv fn Machine.read_register(mut this: Machine) {
+    let reg = (this.block[RCX] & 0xFFFF_FFFF).to_u32()
+    let value: Option<u64> = match reg {
+        // Platform, microcode, features of the CPU: nothing special.
+        0x17 | 0x8B | 0x140 | 0x1D9 => .Some(0u64)
+        // Locked, without VT-x.
+        0x3A => .Some(1u64)
+        0x1A0 => .Some(1u64)
+        _ => this.apic.read(reg)
+    }
+    let .Some(v) = value else {
+        this.raise(PROTECTION)
+        return
+    }
+    this.block[RAX] = v & 0xFFFF_FFFF
+    this.block[RDX] = v >> 32
+    this.skip()
+}
+
+priv fn Machine.write_register(mut this: Machine) {
+    let reg = (this.block[RCX] & 0xFFFF_FFFF).to_u32()
+    let value = this.block[RAX] & 0xFFFF_FFFF | this.block[RDX] << 32
+    if reg == 0x8B || reg == 0x1A0 || reg == 0x140 || reg == 0x1D9 || this.apic.write(reg, value) {
+        this.skip()
+    } else {
+        this.raise(PROTECTION)
+    }
+}
+
+priv fn Machine.port(mut this: Machine) needs { user.sys.Sys } {
+    let q = this.block[QUALIFICATION]
+    let (size, input, text) = ((q & 7) + 1, q >> 3 & 1 != 0, q >> 4 & 1 != 0)
+    let port = (q >> 16 & 0xFFFF).to_u16()
+    let mask = vmm.decode.mask(size)
+    if text {
+        // No device here moves whole strings.
+        this.skip()
+        return
+    }
+    if input {
+        let value = this.port_read(port)
+        this.block[RAX] = if size == 4 { value } else { this.block[RAX] & ~mask | value & mask }
+    } else {
+        this.port_write(port, (this.block[RAX] & 0xFF).to_u8())
+    }
+    this.skip()
+}
+
+priv fn in_range(port: u16, first: u16) -> bool {
+    port >= first && port < first + 8
+}
+
+priv fn Machine.port_read(mut this: Machine, port: u16) -> u64 needs { user.sys.Sys } {
+    if in_range(port, vmm.map.COM1) {
+        return this.console.read(port - vmm.map.COM1).to_u64()
+    }
+    if in_range(port, vmm.map.COM2) {
+        return this.talk.read(port - vmm.map.COM2).to_u64()
+    }
+    match port {
+        // The old interrupt controllers only keep their masks, which is how Linux looks for them.
+        0x21 => this.masks[0].to_u64()
+        0xA1 => this.masks[1].to_u64()
+        0x71 => this.time_byte().to_u64()
+        0x20 | 0xA0 | 0x61 | 0x70 => 0
+        _ => 0xFFFF_FFFF
+    }
+}
+
+/// The clock chip: 24 hours, never in the middle of a change. Linux takes its numbers for decimal digits, four bits each,
+/// whatever the chip says about that.
+priv fn Machine.time_byte(this: Machine) -> u8 {
+    let t = this.time
+    let year = t >> 40
+    let number = match this.time_index {
+        0 => t & 0xFF
+        2 => t >> 8 & 0xFF
+        4 => t >> 16 & 0xFF
+        7 => t >> 24 & 0xFF
+        8 => t >> 32 & 0xFF
+        9 => year % 100
+        0x32 => year / 100 % 100
+        0x0A => return 0x26
+        0x0B => return 0x02
+        0x0D => return 0x80
+        _ => return 0
+    }
+    (number / 10 % 10 << 4 | number % 10).to_u8()
+}
+
+priv fn Machine.port_write(mut this: Machine, port: u16, value: u8) needs { user.sys.Sys } {
+    if in_range(port, vmm.map.COM1) {
+        this.console.write(port - vmm.map.COM1, value)
+        this.serial_line()
+    } else if in_range(port, vmm.map.COM2) {
+        this.talk.write(port - vmm.map.COM2, value)
+        this.serial_line()
+    } else if port == 0x21 {
+        this.masks[0] = value
+    } else if port == 0xA1 {
+        this.masks[1] = value
+    } else if port == 0x70 {
+        this.time_index = value & 0x7F
+        if this.time_index == 0 || this.time == 0 {
+            this.time = user.sys.vm_time()
+        }
+    }
+}
+
+/// Pulses the lines of the serial ports that have something to say.
+pub fn Machine.serial_line(mut this: Machine) {
+    if this.console.interrupts() {
+        this.apic.pulse(4)
+    }
+    if this.talk.interrupts() {
+        this.apic.pulse(3)
+    }
+}
+
+/// The guest touched an address without memory: a device, or nothing.
+priv fn Machine.touch(mut this: Machine) -> bool needs { vmm.ram.Ram } {
+    let .Some(access) = vmm.decode.decode(vmm.decode.fetch(this.block[CR3], this.block[RIP])) else {
+        return false
+    }
+    let at = this.block[PHYSICAL]
+    if access.write {
+        let value = access.value(this.block[..16])
+        this.memory_write(at, value)
+    } else {
+        let value = this.memory_read(at, access.size)
+        access.store(mut this.block[..16], value)
+    }
+    this.block[RIP] = this.block[RIP].wrapping_add(access.length)
+    true
+}
+
+priv fn Machine.slot_at(this: Machine, at: u64) -> Option<u64> {
+    if at < vmm.map.DEVICES {
+        return .None
+    }
+    let i = (at - vmm.map.DEVICES) / vmm.map.DEVICE_BYTES
+    rs.then_some(i < this.slots.len(), i)
+}
+
+priv fn Machine.memory_read(this: Machine, at: u64, size: u64) -> u64 {
+    if this.slot_at(at) is .Some(i) {
+        return this.slots[i].device.read(at % vmm.map.DEVICE_BYTES, size)
+    }
+    if at & ~0xFFF == vmm.map.IOAPIC {
+        return this.apic.io_read(at & 0xFFF).to_u64()
+    }
+    std.u64.MAX
+}
+
+priv fn Machine.memory_write(mut this: Machine, at: u64, value: u64) {
+    let low = (value & 0xFFFF_FFFF).to_u32()
+    if this.slot_at(at) is .Some(i) {
+        this.slots[i].device.write(at % vmm.map.DEVICE_BYTES, low)
+    } else if at & ~0xFFF == vmm.map.IOAPIC {
+        this.apic.io_write(at & 0xFFF, low)
+    }
+}
+
+/// Works off the queues the guest has rung.
+priv fn Machine.serve(mut this: Machine) needs { user.sys.Sys, vmm.ram.Ram } {
+    for i in 0..this.slots.len() {
+        let rung = this.slots[i].device.rung
+        if rung == 0 {
+            continue
+        }
+        this.slots[i].device.rung = 0
+        let before = this.slots[i].device.interrupt
+        match this.slots[i].backend {
+            .Disk(fd, sectors, writable) => {
+                while this.slots[i].device.take(0) is .Some(chain) {
+                    let written = disk_request(chain.parts, fd, sectors, writable)
+                    this.slots[i].device.answer(0, chain.head, written)
+                }
+            }
+            .Network => if rung & 2 != 0 {
+                while this.slots[i].device.take(1) is .Some(chain) {
+                    let bytes = vmm.virtio.gather(chain.parts, NET_HEADER + 1514)
+                    if bytes.len() >= NET_HEADER + 14 {
+                        let _ = user.sys.net_send(bytes[NET_HEADER..])
+                    }
+                    this.slots[i].device.answer(1, chain.head, 0)
+                }
+            }
+            .Keyboard | .Mouse => if rung & 2 != 0 {
+                // The lights on the keyboard, which the real one manages.
+                while this.slots[i].device.take(1) is .Some(chain) {
+                    this.slots[i].device.answer(1, chain.head, 0)
+                }
+            }
+        }
+        this.pulse(i, before)
+    }
+}
+
+priv fn Machine.collect_input(mut this: Machine) needs { user.sys.Sys, vmm.ram.Ram } {
+    let fresh: [u64; 64] = [0u64; 64]
+    let count = user.sys.vm_input(mut fresh)
+    for i in 0..count {
+        if this.events.len() < EVENTS_MAX {
+            this.events.push(fresh[i])
+        }
+    }
+    while !this.events.is_empty() {
+        let event = this.events[0]
+        let backend: Backend = if vmm.input.of_mouse(event) { .Mouse } else { .Keyboard }
+        let .Some(i) = rs.position(this.slots, { s => s.backend == backend }) else {
+            this.events.clear()
+            return
+        }
+        // Nobody listens yet: what was pressed until now is not for anyone.
+        if !this.slots[i].device.live() {
+            this.events.clear()
+            return
+        }
+        let before = this.slots[i].device.interrupt
+        let given = this.give_event(i, event) && this.give_event(i, 0)
+        this.pulse(i, before)
+        if !given {
+            return
+        }
+        let _ = rs.remove(mut this.events, 0)
+    }
+}
+
+priv fn Machine.give_event(mut this: Machine, i: u64, event: u64) -> bool needs { vmm.ram.Ram } {
+    let .Some(chain) = this.slots[i].device.take(0) else {
+        return false
+    }
+    let n = vmm.virtio.scatter(chain.parts, vmm.input.bytes(event))
+    this.slots[i].device.answer(0, chain.head, n.to_u32())
+    true
+}
+
+priv fn Machine.pulse(mut this: Machine, i: u64, before: u32) {
+    if this.slots[i].device.wants_line(before) {
+        this.apic.pulse(vmm.map.FIRST_LINE + i.to_u8())
+    }
+}
+
+/// Hands frames from the network to the guest. Without room for them in the guest they are dropped.
+priv fn Machine.receive(mut this: Machine) needs { user.sys.Sys, vmm.ram.Ram } {
+    let .Some(i) = rs.position(this.slots, { s => s.backend == .Network }) else {
+        return
+    }
+    let before = this.slots[i].device.interrupt
+    for _ in 0..64 {
+        let count = user.sys.net_receive(mut this.frame)
+        if count <= 0 {
+            break
+        }
+        let .Some(chain) = this.slots[i].device.take(0) else {
+            continue
+        }
+        let packet: Vec<u8> = Vec.filled(NET_HEADER, 0u8)
+        packet[10] = 1
+        for b in this.frame[..count.to_u64()] {
+            packet.push(b)
+        }
+        let written = vmm.virtio.scatter(chain.parts, packet)
+        this.slots[i].device.answer(0, chain.head, written.to_u32())
+    }
+    this.pulse(i, before)
+}
+
+/// One request to a disk: a header, the data, and a last byte for how it went. Returns how much was written for the guest.
+priv fn disk_request(parts: [vmm.virtio.Part], fd: u64, sectors: u64, writable: bool) -> u32 needs { user.sys.Sys, vmm.ram.Ram } {
+    let last = parts.len() - 1
+    let header: [u8; 16] = [0u8; 16]
+    if last == 0 || parts[0].write || parts[0].len != 16 || !parts[last].write || parts[last].len != 1 || !vmm.ram.Ram.get(parts[0].at, mut header) {
+        return 0
+    }
+    let sector = std.bytes.load_u64_le(header, 8)
+    let (status, moved): (u8, u32) = match std.bytes.load_u32_le(header, 0) {
+        0 => transfer(parts[1..last], fd, sector, sectors, true)
+        1 if writable => transfer(parts[1..last], fd, sector, sectors, false)
+        4 => (rs.bool_u8(writable && user.sys.disk_sync(fd) < 0), 0)
+        8 => (0, vmm.virtio.scatter(parts[1..last], rs.bytes_of("bloodos\0")).to_u32())
+        _ => (2, 0)
+    }
+    vmm.ram.Ram.w8(parts[last].at, status)
+    moved + 1
+}
+
+/// Moves the pieces of a request between the image and the guest's memory. 0 is success, 1 a failure.
+priv fn transfer(parts: [vmm.virtio.Part], fd: u64, sector: u64, sectors: u64, read: bool) -> (u8, u32) needs { user.sys.Sys, vmm.ram.Ram } {
+    let total: u64 = 0
+    for p in parts {
+        if p.write != read || p.len.to_u64() % SECTOR != 0 {
+            return (1, 0)
+        }
+        total += p.len.to_u64()
+    }
+    if sector > sectors || total / SECTOR > sectors - sector {
+        return (1, 0)
+    }
+    let offset = sector * SECTOR
+    for p in parts {
+        let done: u64 = 0
+        while done < p.len.to_u64() {
+            let len = std.num.min(TRANSFER, p.len.to_u64() - done)
+            let here = vmm.ram.Ram.here(p.at + done)
+            let result = if read { user.sys.disk_read(fd, offset, here, len) } else { user.sys.disk_write(fd, offset, here, len) }
+            if result != len.to_i64() {
+                return (1, 0)
+            }
+            offset += len
+            done += len
+        }
+    }
+    (0, if read { total.to_u32() } else { 0 })
+}

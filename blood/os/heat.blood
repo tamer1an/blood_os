@@ -1,0 +1,65 @@
+/// How warm the processor is, from its own sensor. Only read when asked; nothing here changes a setting.
+///
+/// Intel: Software Developer's Manual, volume 3, "Thermal Monitoring": the sensor counts down from a limit. AMD, families
+/// 17h and 19h: Processor Programming Reference, register THM_TCON_CUR_TMP, reached through two registers of the first
+/// PCI device.
+namespace os.heat
+
+priv const HYPERVISOR: u32 = 1u32 << 31
+priv const MSR_THERM_STATUS: u32 = 0x19C
+priv const MSR_TEMPERATURE_TARGET: u32 = 0x1A2
+priv const AMD_INDEX: u8 = 0x60
+priv const AMD_DATA: u8 = 0x64
+priv const AMD_CURRENT: u32 = 0x0005_9800
+
+/// Degrees Celsius. None where the sensor is unknown, and inside a virtual machine, which has none.
+pub fn celsius() -> Option<u64> needs { hw.Hw } {
+    if hw.cpuid(1, 0).ecx & HYPERVISOR != 0 {
+        return .None
+    }
+    let (top, maker) = (hw.cpuid(0, 0).eax, hw.cpuid(0, 0).ebx)
+    // "Genu" and "Auth"
+    if maker == 0x756E_6547 && top >= 6 && hw.cpuid(6, 0).eax & 1 != 0 {
+        return from_intel(hw.Hw.rdmsr(MSR_THERM_STATUS), hw.Hw.rdmsr(MSR_TEMPERATURE_TARGET))
+    }
+    let family = family(hw.cpuid(1, 0).eax)
+    if maker == 0x6874_7541 && (family == 0x17 || family == 0x19) {
+        os.drivers.pci.write_config_u32(0, 0, 0, AMD_INDEX, AMD_CURRENT)
+        return from_amd(os.drivers.pci.read_config_u32(0, 0, 0, AMD_DATA))
+    }
+    .None
+}
+
+pub fn family(signature: u32) -> u32 {
+    let base = signature >> 8 & 15
+    if base == 15 { base + (signature >> 20 & 0xFF) } else { base }
+}
+
+pub fn from_intel(status: u64, target: u64) -> Option<u64> {
+    let limit = target >> 16 & 0xFF
+    let below = status >> 16 & 0x7F
+    if status >> 31 & 1 == 0 || limit <= below { .None } else { believable(limit - below) }
+}
+
+pub fn from_amd(raw: u32) -> Option<u64> {
+    if raw == 0xFFFF_FFFF {
+        return .None
+    }
+    // Eighths of a degree, in the second range counted from -49.
+    let degrees = (raw >> 21).to_u64() / 8
+    believable(if raw >> 19 & 1 != 0 { degrees.saturating_sub(49) } else { degrees })
+}
+
+priv fn believable(degrees: u64) -> Option<u64> {
+    if degrees >= 1 && degrees <= 125 { .Some(degrees) } else { .None }
+}
+
+test "the sensors' answers in degrees" {
+    // 100 degrees at most, 46 below that.
+    assert from_intel(0x882E_0000, 0x0064_0000) == .Some(54)
+    assert from_intel(0x002E_0000, 0x0064_0000).is_none() && from_intel(0x882E_0000, 0).is_none()
+    // 54.5 degrees, in both ranges.
+    assert from_amd(436u32 << 21) == .Some(54) && from_amd(828u32 << 21 | 1u32 << 19) == .Some(54)
+    assert from_amd(0).is_none() && from_amd(0xFFFF_FFFF).is_none() && from_amd(2000u32 << 21).is_none()
+    assert family(0x0089_0F02) == 0x17 && family(0x0005_0654) == 6
+}

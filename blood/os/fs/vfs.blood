@@ -424,6 +424,10 @@ pub fn VfsManager.open_handle_in(this: VfsManager, context: os.fs.context.FsCont
     this.state.with({ mut g => g.open_handle(context, target) })
 }
 
+pub fn VfsManager.open_fixed_in(this: VfsManager, context: os.fs.context.FsContext, path: str, writable: bool) -> Result<(os.fs.context.FileTarget, os.fs.fixed.FixedFile), os.fs.error.FsError> needs { hw.Hw } {
+    this.state.with({ mut g => g.open_fixed(context, path, writable) })
+}
+
 pub fn VfsManager.open_with_drive(this: VfsManager, target: str) -> Result<(os.fs.volume.FileReader, os.drivers.block.BlockDevice), os.fs.error.FsError> needs { hw.Hw } {
     let handle = this.open_handle(target)?
     .Ok((handle.reader, handle.drive))
@@ -525,6 +529,36 @@ pub fn VfsManager.write_recovery_marker(this: VfsManager) -> Result<(), os.fs.er
     fs.write_file(drive, 0, RECOVERY_MARKER, b"1")
 }
 
+/// Whether the main folder of the boot volume has an entry of that name.
+pub fn VfsManager.boot_marker(this: VfsManager, name: str) -> bool needs { hw.Hw } {
+    let .Some(drive) = this.state.with({ mut g => g.boot_device() }) else {
+        return false
+    }
+    if !drive.is_online() {
+        return false
+    }
+    let .Ok(fs) = os.fs.fat.FatFs.open(drive) else {
+        return false
+    }
+    os.fs.fat.fs.lookup(mut fs, drive, os.fs.fat.fs.root(fs), name).is_ok()
+}
+
+/// Puts an entry there or takes it away.
+pub fn VfsManager.set_boot_marker(this: VfsManager, name: str, there: bool) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    if this.boot_marker(name) == there {
+        return .Ok(())
+    }
+    let drive = this.state.with({ mut g => g.boot_device().ok_or(os.fs.error.FsError.NoBootVolume) })?
+    let fs = os.fs.fat.FatFs.open(drive)?
+    if there {
+        fs.write_file(drive, 0, name, b"1")?
+    } else {
+        fs.delete_file(drive, 0, name)?
+    }
+    drive.sync()
+    .Ok(())
+}
+
 pub fn VfsManager.take_recovery_marker(this: VfsManager) -> bool needs { hw.Hw } {
     let .Some(drive) = this.state.with({ mut g => g.boot_device() }) else {
         return false
@@ -547,6 +581,21 @@ pub fn VfsManager.take_recovery_marker(this: VfsManager) -> bool needs { hw.Hw }
     true
 }
 
+/// The first bytes of a file in the main folder of the volume the kernel came from.
+pub fn VfsManager.read_boot_file(this: VfsManager, name: str, limit: u64) -> Option<Vec<u8>> needs { hw.Hw } {
+    let drive = this.state.with({ mut g => g.boot_device() })?
+    if !drive.is_online() {
+        return .None
+    }
+    let fs = os.fs.fat.FatFs.open(drive).ok()?
+    let entry = os.fs.fat.fs.lookup(mut fs, drive, os.fs.fat.fs.root(fs), name).ok()?
+    let reader = os.fs.fat.fs.open(mut fs, drive, entry).ok()?
+    let data: Vec<u8> = Vec.filled(limit, 0u8)
+    let n = reader.read(drive, mut data).ok()?
+    data.truncate(n)
+    .Some(data)
+}
+
 /// Writes a file into the main folder of the volume the kernel came from.
 pub fn VfsManager.write_boot_file(this: VfsManager, name: str, data: [u8]) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
     let drive = this.state.with({ mut g => g.boot_device().ok_or(os.fs.error.FsError.NoBootVolume) })?
@@ -555,6 +604,13 @@ pub fn VfsManager.write_boot_file(this: VfsManager, name: str, data: [u8]) -> Re
     }
     let fs = os.fs.fat.FatFs.open(drive)?
     fs.write_file(drive, 0, name, data)
+}
+
+/// What was written there reaches the medium now: the user may pull the stick or the plug at any moment.
+pub fn VfsManager.sync_boot_drive(this: VfsManager) needs { hw.Hw } {
+    if this.state.with({ mut g => g.boot_device() }) is .Some(drive) {
+        drive.sync()
+    }
 }
 
 pub fn VfsManager.write_boot_log(this: VfsManager, data: [u8]) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
@@ -872,6 +928,25 @@ pub fn VfsState.open_handle(mut this: VfsState, context: os.fs.context.FsContext
     .Ok((target, OpenFile { reader, drive }))
 }
 
+/// Opens a file that keeps its place, see `os.fs.fixed`. The caller has to give up the hold.
+pub fn VfsState.open_fixed(mut this: VfsState, context: os.fs.context.FsContext, path: str, writable: bool) -> Result<(os.fs.context.FileTarget, os.fs.fixed.FixedFile), os.fs.error.FsError> needs { hw.Hw } {
+    let (mount, found, parent) = this.find_file(context, path)?
+    if writable && !this.mount_writable(mount) {
+        return .Err(.ReadOnly)
+    }
+    let drive = this.disk_of(mount)?
+    let runs = match this.mounts[mount].fs {
+        .Fat(fat) => os.fs.fixed.of_fat(fat, drive, os.fs.entry.node_cluster(found.node), found.size)?
+        _ => return .Err(.UnsupportedFs)
+    }
+    let key: os.fs.context.MountKey = this.mount_key(mount).ok_or(os.fs.error.FsError.NoMount)?
+    let target = os.fs.context.FileTarget.new(key, parent, move found.name)
+    if !os.fs.fixed.hold(target) {
+        return .Err(.Busy)
+    }
+    .Ok((target, os.fs.fixed.FixedFile { drive, runs, sectors: (found.size / 512).to_u32(), writable }))
+}
+
 pub fn VfsState.find_file(mut this: VfsState, context: os.fs.context.FsContext, target: str) -> Result<(u64, os.fs.entry.FsEntry, u64), os.fs.error.FsError> needs { hw.Hw } {
     let spec = os.fs.path.parse(target)
     if spec.trailing_sep {
@@ -919,6 +994,9 @@ pub fn VfsState.write_target(mut this: VfsState, target: os.fs.context.FileTarge
     if !drive.is_online() {
         return .Err(os.fs.error.FsError.DriveOffline)
     }
+    if os.fs.fixed.held(target) {
+        return .Err(.Busy)
+    }
     this.mounts[mount].fs.write_file(drive, target.dir(), target.name(), data)
 }
 
@@ -930,6 +1008,9 @@ pub fn VfsState.create_stream(mut this: VfsState, target: os.fs.context.FileTarg
     let drive = this.disk_of(mount)?
     if !drive.is_online() {
         return .Err(os.fs.error.FsError.DriveOffline)
+    }
+    if os.fs.fixed.held(target) {
+        return .Err(.Busy)
     }
     let writer = this.mounts[mount].fs.create_writer(drive, target.dir(), target.name())?
     .Ok(OpenStream { drive, writer, finished: false })
@@ -950,6 +1031,9 @@ pub fn VfsState.write_file(mut this: VfsState, context: os.fs.context.FsContext,
     if !drive.is_online() {
         return .Err(os.fs.error.FsError.DriveOffline)
     }
+    if this.mount_key(mount) is .Some(key) && os.fs.fixed.held(os.fs.context.FileTarget.new(key, resolved.dir, name.clone())) {
+        return .Err(.Busy)
+    }
     this.mounts[mount].fs.write_file(drive, resolved.dir, name, data)
 }
 
@@ -967,6 +1051,9 @@ pub fn VfsState.delete_file(mut this: VfsState, context: os.fs.context.FsContext
     let drive = this.disk_of(mount)?
     if !drive.is_online() {
         return .Err(os.fs.error.FsError.DriveOffline)
+    }
+    if this.mount_key(mount) is .Some(key) && os.fs.fixed.held(os.fs.context.FileTarget.new(key, resolved.dir, name.clone())) {
+        return .Err(.Busy)
     }
     this.mounts[mount].fs.delete_file(drive, resolved.dir, name)
 }

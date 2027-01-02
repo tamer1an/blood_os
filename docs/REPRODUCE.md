@@ -57,5 +57,5 @@ Starting is much faster when your user may use `/dev/kvm`. A window cannot show 
 `python run.py --dist` writes `dist/bloodos_usb.img` and `dist/bloodos_usb.zip` with a list of checksums. Secure Boot
 has to be off. `--image mini`, `--image full`, `--with lua,view`, `--without demos` and `--add-file PATH` change what is on
 it; the files then have the name of the image, as in `bloodos_usb_full.img`. The modules `lua` and `view` are downloaded
-in part, once, with pinned hashes. The port has started on one real computer so far, briefly: use one without data you need, run `hwtest`, and please
+in part, once, with pinned hashes. The port has started on two real computers so far, briefly: use one without data you need, run `hwtest`, and please
 report what happened.

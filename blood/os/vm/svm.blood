@@ -1,0 +1,453 @@
+/// The same virtual CPU as in `os.vm.vcpu`, on AMD's SVM instead of Intel's VT-x. Written from AMD's manual, volume 2,
+/// chapter 15 and appendix B. To the program that runs the guest both look alike: reasons, events and the description of
+/// a port access are handed over in Intel's numbers.
+///
+/// Much is simpler here than there. The CPU keeps the guest in its memory whatever its control registers say, so those
+/// ask nobody; and the VMCB is ordinary memory, so reading a field costs nothing.
+namespace os.vm.svm
+
+// The VMCB: first what the kernel controls, from 0x400 on what belongs to the guest.
+priv const EXCEPTIONS: u64 = 0x008
+priv const WATCHED: u64 = 0x00C
+priv const WATCHED_2: u64 = 0x010
+priv const PORT_MAP: u64 = 0x040
+priv const MSR_MAP: u64 = 0x048
+priv const ASID: u64 = 0x058
+priv const FORGET: u64 = 0x05C
+priv const VIRTUAL_INTERRUPT: u64 = 0x060
+priv const SHADOW: u64 = 0x068
+priv const EXIT_CODE: u64 = 0x070
+priv const EXIT_1: u64 = 0x078
+priv const EXIT_2: u64 = 0x080
+priv const EXIT_EVENT: u64 = 0x088
+priv const NESTED_PAGING: u64 = 0x090
+priv const EVENT: u64 = 0x0A8
+priv const NESTED_CR3: u64 = 0x0B0
+priv const NEXT_RIP: u64 = 0x0C8
+/// ES, CS, SS, DS, FS, GS, GDTR, LDTR, IDTR and TR: selector, rights, limit and base in 16 bytes each.
+priv const SEGMENTS: u64 = 0x400
+priv const EFER: u64 = 0x4D0
+priv const CR4: u64 = 0x548
+priv const CR3: u64 = 0x550
+priv const CR0: u64 = 0x558
+priv const DR7: u64 = 0x560
+priv const DR6: u64 = 0x568
+priv const RFLAGS: u64 = 0x570
+priv const RIP: u64 = 0x578
+priv const RSP: u64 = 0x5D8
+priv const PAT: u64 = 0x668
+
+/// Interrupts, NMI, RDPMC, CPUID, INVD, HLT, INVLPGA, ports, model-specific registers, a triple fault.
+priv const WATCH: u32 = 1u32 << 0 | 1u32 << 1 | 1u32 << 15 | 1u32 << 18 | 1u32 << 22 | 1u32 << 24 | 1u32 << 26 | 1u32 << 27 | 1u32 << 28 | 1u32 << 31
+priv const WATCH_WINDOW: u32 = 1u32 << 4
+/// Every SVM instruction - the guest has to run with SVM switched on, and VMSAVE writes to any address of the machine -
+/// then WBINVD, MONITOR, MWAIT and XSETBV.
+priv const WATCH_2: u32 = 0x7F | 1u32 << 9 | 1u32 << 10 | 1u32 << 11 | 1u32 << 13
+
+/// The guest's own interrupt flag holds back only the guest's interrupts.
+priv const OWN_FLAG: u64 = 1 << 24
+/// An interrupt of its own waits, whatever the guest's priority is.
+priv const WAITING: u64 = 1 << 8 | 1 << 20
+
+priv const CODE_DEBUG: u64 = 0x41
+priv const CODE_ALIGNMENT: u64 = 0x51
+priv const CODE_INTERRUPT: u64 = 0x60
+priv const CODE_NMI: u64 = 0x61
+priv const CODE_WINDOW: u64 = 0x64
+priv const CODE_INVLPGA: u64 = 0x7A
+priv const CODE_PORT: u64 = 0x7B
+priv const CODE_MSR: u64 = 0x7C
+priv const CODE_VMMCALL: u64 = 0x81
+priv const CODE_XSETBV: u64 = 0x8D
+priv const CODE_MEMORY: u64 = 0x400
+/// Added to a code nobody here knows, so that it is not taken for one of Intel's reasons.
+priv const UNKNOWN: u64 = 0x4000
+
+priv const MSR_VM_CR: u32 = 0xC001_0114
+priv const MSR_HOST_SAVE: u32 = 0xC001_0117
+priv const MSR_TSC_AUX: u32 = 0xC000_0103
+priv const SWITCHED_OFF: u64 = 1 << 4
+priv const EFER_SVM: u64 = 1 << 12
+
+/// One piece of memory: which ports ask (12 KiB), which registers ask (8 KiB), and room for the kernel's own state.
+priv const REGISTERS_AT: u64 = 12288
+priv const HOST_AT: u64 = 20480
+pub const MAPS_BYTES: u64 = 24576
+
+/// Whether this CPU has SVM at all.
+pub fn present() -> bool needs { hw.Hw } {
+    hw.cpuid(0x8000_0000, 0).eax >= 0x8000_000A && hw.cpuid(0x8000_0001, 0).ecx >> 2 & 1 != 0
+}
+
+/// Only with `present`. Answers in the numbers of `os.vm.vmx`.
+pub fn support() -> u64 needs { hw.Hw } {
+    if hw.Hw.rdmsr(MSR_VM_CR) & SWITCHED_OFF != 0 {
+        return os.vm.vmx.OFF_IN_FIRMWARE
+    }
+    // Nested paging.
+    if hw.cpuid(0x8000_000A, 0).edx & 1 == 0 { os.vm.vmx.TOO_OLD } else { os.vm.vmx.READY }
+}
+
+/// Turns SVM on for the CPU this runs on. It stays on until the machine restarts.
+priv fn enable() -> bool needs { hw.Hw } {
+    let on = os.vm.vmx.ON.at(os.cpu_.current())
+    if on.load() {
+        return true
+    }
+    if support() != os.vm.vmx.READY {
+        return false
+    }
+    let .Some(area) = os.memory.allocate_zeroed_frame() else {
+        return false
+    }
+    hw.Hw.wrmsr(os.vm.vmx.MSR_EFER, hw.Hw.rdmsr(os.vm.vmx.MSR_EFER) | EFER_SVM)
+    hw.Hw.wrmsr(MSR_HOST_SAVE, area)
+    on.store(true)
+    os.utils.bootlog.log("VM: AMD-V on for cpu ${os.cpu_.current()}\n")
+    true
+}
+
+/// Entry of the guest's memory tables for a 2 MiB block. They look like a program's, and every access counts as one.
+pub fn block_entry(block: u64) -> u64 {
+    block | 7 | 1 << 7
+}
+
+/// Where in the map of registers the two bits of one are, for reading and, one higher, writing.
+pub fn register_bits(reg: u32) -> (u64, u64) {
+    let bit = (reg & 0x1FFF).to_u64() * 2 + (if reg >= 0xC000_0000 { 0x800 * 8 } else { 0 })
+    (bit / 8, bit % 8)
+}
+
+/// Every port asks, and every register except those listed in `os.vm.vcpu.FREE_REGISTERS`.
+pub fn make_maps() -> Option<u64> needs { hw.Hw } {
+    let maps = hw.Hw.dma_alloc(MAPS_BYTES, 4096)
+    if maps == 0 {
+        return .None
+    }
+    hw.Hw.mem_fill(maps, 0xFF, HOST_AT)
+    for reg in os.vm.vcpu.FREE_REGISTERS {
+        let (at, bit) = register_bits(reg)
+        // Writing the clock would move it for the whole machine.
+        let free: u8 = if reg == os.vm.vcpu.CLOCK_REGISTER { 1 } else { 3 }
+        let place = maps + REGISTERS_AT + at
+        hw.Hw.w8(place, hw.Hw.r8(place) & ~(free << bit.to_u8()))
+    }
+    .Some(maps)
+}
+
+priv fn segment(vmcb: u64, n: u64, selector: u16, rights: u16, limit: u32, base: u64) needs { hw.Hw } {
+    let at = vmcb + SEGMENTS + n * 16
+    hw.Hw.w16(at, selector)
+    hw.Hw.w16(at + 2, rights)
+    hw.Hw.w32(at + 4, limit)
+    hw.Hw.w64(at + 8, base)
+}
+
+/// The guest starts in 64-bit mode with the tables its loader wrote, in the state `os.vm.vcpu.Vm.boot` describes.
+pub fn boot(vm: os.vm.vcpu.Vm, cr3: u64, gdt: u64, gdt_limit: u64) -> bool needs { hw.Hw } {
+    if !enable() {
+        return false
+    }
+    let c = vm.vmcs
+    // Debug and alignment exceptions without an end would keep the CPU inside the guest for ever. A machine check is not
+    // the guest's to answer: it ends the guest.
+    hw.Hw.w32(c + EXCEPTIONS, 1u32 << 1 | 1u32 << 17 | 1u32 << 18)
+    hw.Hw.w32(c + WATCHED, WATCH)
+    hw.Hw.w32(c + WATCHED_2, WATCH_2)
+    hw.Hw.w64(c + PORT_MAP, vm.bitmap)
+    hw.Hw.w64(c + MSR_MAP, vm.bitmap + REGISTERS_AT)
+    hw.Hw.w32(c + ASID, 1)
+    hw.Hw.w64(c + VIRTUAL_INTERRUPT, OWN_FLAG)
+    hw.Hw.w64(c + NESTED_PAGING, 1)
+    hw.Hw.w64(c + NESTED_CR3, vm.ept)
+    let (data, code) = (0xC93u16, 0xA9Bu16)
+    for n in [0u64, 2, 3, 4, 5] {
+        segment(c, n, 0x18, data, 0xFFFF_FFFF, 0)
+    }
+    segment(c, 1, 0x10, code, 0xFFFF_FFFF, 0)
+    segment(c, 6, 0, 0, gdt_limit.to_u32(), gdt)
+    segment(c, 7, 0, 0, 0, 0)
+    segment(c, 8, 0, 0, 0, 0)
+    segment(c, 9, 0x20, 0x8B, 0xFFFF, 0)
+    hw.Hw.w64(c + EFER, os.vm.vcpu.EFER_LONG | EFER_SVM)
+    hw.Hw.w64(c + CR0, os.vm.vcpu.CR0_START | 1 << 4)
+    hw.Hw.w64(c + CR3, cr3)
+    hw.Hw.w64(c + CR4, os.vm.vcpu.CR4_PAE)
+    hw.Hw.w64(c + DR6, 0xFFFF_0FF0)
+    hw.Hw.w64(c + DR7, 0x400)
+    hw.Hw.w64(c + RFLAGS, 2)
+    hw.Hw.w64(c + PAT, os.vm.vcpu.PAT_START)
+    hw.Hw.w64(vm.state + os.vm.vcpu.AT_HOST_AREA, vm.bitmap + HOST_AT)
+    hw.Hw.w64(vm.state + os.vm.vcpu.AT_BOOTED, 1)
+    true
+}
+
+/// Takes the guest off this CPU: what no switch keeps is the addresses of its breakpoints.
+pub fn leave(state: u64) needs { hw.Hw } {
+    hw.Hw.breakpoints(state + os.vm.vcpu.AT_BREAKPOINTS, false)
+}
+
+/// What `os.vm.vcpu.Vm.run` does, which has already checked `block`.
+pub fn run(vm: os.vm.vcpu.Vm, mut block: [u64]) -> bool needs { hw.Hw } {
+    if !enable() {
+        return false
+    }
+    let (s, c) = (vm.state, vm.vmcs)
+    let hz = os.utils.timer.tsc_hz() ?? 1_000_000_000
+    let cpu = os.cpu_.current()
+    let loaded = os.vm.vcpu.LOADED.at(cpu)
+    if loaded.load() != s {
+        loaded.store(s)
+        hw.Hw.breakpoints(s + os.vm.vcpu.AT_BREAKPOINTS, true)
+    }
+    if hw.Hw.r64(s + os.vm.vcpu.AT_CPU) != cpu {
+        hw.Hw.w64(s + os.vm.vcpu.AT_CPU, cpu)
+        // This CPU may remember the guest's memory from an earlier turn, when it looked different.
+        hw.Hw.w32(c + FORGET, 1)
+    }
+    for i in 0..16 {
+        hw.Hw.w64(s + i * 8, block[i])
+    }
+    hw.Hw.w64(c + RSP, block[os.vm.vcpu.W_RSP])
+    if block[os.vm.vcpu.W_RIP] != hw.Hw.r64(c + RIP) {
+        move_on(c, block[os.vm.vcpu.W_RIP])
+    }
+    hw.Hw.w64(c + RFLAGS, block[os.vm.vcpu.W_RFLAGS] & os.vm.vcpu.FLAGS_KNOWN | 2)
+    // The number RDTSCP returns. The kernel does not use it, so once for the whole run is enough.
+    let numbered = hw.cpuid(0x8000_0001, 0).edx >> 27 & 1 != 0
+    let host_number: u64 = 0
+    if numbered {
+        host_number = hw.Hw.rdmsr(MSR_TSC_AUX)
+        hw.Hw.wrmsr(MSR_TSC_AUX, hw.Hw.r64(s + os.vm.vcpu.AT_NUMBER))
+    }
+    let slice_end = hw.Hw.rdtsc().saturating_add(hz / 1000 * os.vm.vcpu.SLICE_MS)
+    let deadline = if block[os.vm.vcpu.W_DEADLINE] == 0 { std.u64.MAX } else { block[os.vm.vcpu.W_DEADLINE] }
+    let ok = true
+    let reason: u64 = 0
+    // The tick this CPU would have had, while the guest's own deadline comes before it.
+    let tick: Option<(u32, u64)> = .None
+    loop {
+        hw.Hw.cli()
+        // SVM has no timer that ends a turn. The kernel's tick does it, or an interrupt ordered for the deadline.
+        let now = hw.Hw.rdtsc()
+        if now >= deadline || now >= slice_end {
+            reason = if now >= deadline { os.vm.vcpu.REASON_DEADLINE } else { os.vm.vcpu.REASON_SLICE }
+            break
+        }
+        if deadline - now < hz / os.utils.timer.TICK_HZ && os.utils.timer.tsc_hz().is_some() {
+            if tick is .Some((left, since)) {
+                os.interrupts.apic.tick_again(left, now - since, hz)
+            }
+            tick = os.interrupts.apic.wake_in(deadline - now, hz).map({ move left => (left, now) })
+        }
+        deliver(vm, mut block)
+        hw.Hw.svm_enter(s, c)
+        hw.Hw.w32(c + FORGET, 0)
+        hw.Hw.w64(c + EVENT, 0)
+        let code = hw.Hw.r64(c + EXIT_CODE)
+        if code >> 63 != 0 {
+            os.utils.bootlog.log("VM: refused to enter, code 0x${rs.hex(code, 0)}\n")
+            ok = false
+            break
+        }
+        keep_interrupted(vm)
+        match code {
+            CODE_INTERRUPT => {
+                // It is still waiting: letting interrupts in for a moment serves it.
+                hw.Hw.sti()
+                hw.Hw.pause()
+            }
+            // The machine's own NMI was served when the switch let it in again.
+            CODE_NMI | CODE_WINDOW => {}
+            CODE_DEBUG => vm.raise(0x8000_0301, 0)
+            CODE_ALIGNMENT => vm.raise(0x8000_0B11, 0)
+            CODE_XSETBV => if vm.accept_extended_state() {
+                skip(c, code)
+            }
+            CODE_MSR => if !own_register(vm) {
+                reason = intel_reason(code, hw.Hw.r64(c + EXIT_1))
+                break
+            }
+            n if n >= 0x80 && n <= 0x86 && n != CODE_VMMCALL || n == CODE_INVLPGA => vm.raise(os.vm.vcpu.INVALID_OPCODE, 0)
+            _ => {
+                reason = intel_reason(code, hw.Hw.r64(c + EXIT_1))
+                break
+            }
+        }
+    }
+    hw.Hw.cli()
+    if tick is .Some((left, since)) {
+        os.interrupts.apic.tick_again(left, hw.Hw.rdtsc().saturating_sub(since), hz)
+    }
+    if numbered {
+        hw.Hw.w64(s + os.vm.vcpu.AT_NUMBER, hw.Hw.rdmsr(MSR_TSC_AUX))
+        hw.Hw.wrmsr(MSR_TSC_AUX, host_number)
+    }
+    for i in 0..16 {
+        block[i] = hw.Hw.r64(s + i * 8)
+    }
+    block[os.vm.vcpu.W_RSP] = hw.Hw.r64(c + RSP)
+    block[os.vm.vcpu.W_RIP] = hw.Hw.r64(c + RIP)
+    block[os.vm.vcpu.W_RFLAGS] = hw.Hw.r64(c + RFLAGS)
+    block[os.vm.vcpu.W_REASON] = reason
+    block[os.vm.vcpu.W_CR3] = hw.Hw.r64(c + CR3)
+    block[os.vm.vcpu.W_CR4] = hw.Hw.r64(c + CR4)
+    if ok && reason < os.vm.vcpu.REASON_SLICE {
+        let code = hw.Hw.r64(c + EXIT_CODE)
+        block[os.vm.vcpu.W_LENGTH] = length(c, code)
+        if code == CODE_PORT {
+            block[os.vm.vcpu.W_QUALIFICATION] = port_access(hw.Hw.r64(c + EXIT_1))
+        } else if code == CODE_MEMORY {
+            block[os.vm.vcpu.W_PHYSICAL] = hw.Hw.r64(c + EXIT_2)
+        }
+    }
+    ok
+}
+
+/// Intel's number for why the guest stopped.
+pub fn intel_reason(code: u64, detail: u64) -> u64 {
+    match code {
+        0x6F => 15
+        0x72 => os.vm.vmx.REASON_CPUID
+        0x76 => 13
+        0x78 => 12
+        CODE_PORT => os.vm.vmx.REASON_PORT
+        CODE_MSR => if detail & 1 != 0 { os.vm.vmx.REASON_WRMSR } else { os.vm.vmx.REASON_RDMSR }
+        0x7F => 2
+        CODE_VMMCALL => 18
+        0x89 => 54
+        0x8A => 39
+        0x8B | 0x8C => 36
+        CODE_MEMORY => os.vm.vmx.REASON_EPT_VIOLATION
+        _ => UNKNOWN + code % UNKNOWN
+    }
+}
+
+/// A port access as Intel describes it: size less one, direction, string, repeated, and the port from bit 16 on.
+pub fn port_access(detail: u64) -> u64 {
+    let size = detail >> 4 & 7
+    (if size == 0 { 0 } else { size - 1 }) | (detail & 1) << 3 | (detail >> 2 & 3) << 4 | (detail & 0xFFFF_0000)
+}
+
+/// How long the instruction is that stopped the guest. Older CPUs do not say; without prefixes, which no compiler puts
+/// there, these have one length each.
+priv fn length(vmcb: u64, code: u64) -> u64 needs { hw.Hw } {
+    let rip = hw.Hw.r64(vmcb + RIP)
+    let next = if code == CODE_PORT { hw.Hw.r64(vmcb + EXIT_2) } else { hw.Hw.r64(vmcb + NEXT_RIP) }
+    let told = next.wrapping_sub(rip)
+    if told >= 1 && told <= 15 {
+        return told
+    }
+    match code {
+        0x78 => 1
+        CODE_VMMCALL | CODE_XSETBV | 0x8A | 0x8B | 0x8C => 3
+        _ => 2
+    }
+}
+
+/// The instruction at the old place is done, and with it the one moment in which STI still holds interrupts back.
+priv fn move_on(vmcb: u64, rip: u64) needs { hw.Hw } {
+    hw.Hw.w64(vmcb + RIP, rip)
+    hw.Hw.w64(vmcb + SHADOW, hw.Hw.r64(vmcb + SHADOW) & ~1)
+}
+
+priv fn skip(vmcb: u64, code: u64) needs { hw.Hw } {
+    move_on(vmcb, hw.Hw.r64(vmcb + RIP).wrapping_add(length(vmcb, code)))
+}
+
+/// Whether an event that an exit came in between has to be delivered again. For INT, INT3 and INTO the guest stands
+/// before the instruction and simply runs it once more.
+pub fn repeats(event: u64) -> bool {
+    let (vector, kind) = (event & 0xFF, event >> 8 & 7)
+    event >> 31 & 1 != 0 && kind != 4 && !(kind == 3 && (vector == 3 || vector == 4))
+}
+
+priv fn keep_interrupted(vm: os.vm.vcpu.Vm) needs { hw.Hw } {
+    let event = hw.Hw.r64(vm.vmcs + EXIT_EVENT)
+    if repeats(event) {
+        vm.raise((event & 0x8000_0FFF).to_u32(), event >> 32)
+    }
+}
+
+/// Hands the CPU one event for the entry that follows: the kernel's own, or the program's if the guest takes it now.
+/// Otherwise the CPU tells when it would.
+priv fn deliver(vm: os.vm.vcpu.Vm, mut block: [u64]) needs { hw.Hw } {
+    let (s, c) = (vm.state, vm.vmcs)
+    let wait = false
+    let own = hw.Hw.r64(s + os.vm.vcpu.AT_EVENT)
+    let wanted = block[os.vm.vcpu.W_EVENT]
+    if own != 0 {
+        hw.Hw.w64(c + EVENT, own | hw.Hw.r64(s + os.vm.vcpu.AT_EVENT_ERROR) << 32)
+        hw.Hw.w64(s + os.vm.vcpu.AT_EVENT, 0)
+        wait = wanted != 0
+    } else if wanted != 0 {
+        let interrupt = wanted >> 8 & 7 == 0
+        if !interrupt || hw.Hw.r64(c + RFLAGS) & os.vm.vcpu.FLAG_IF != 0 && hw.Hw.r64(c + SHADOW) & 1 == 0 {
+            hw.Hw.w64(c + EVENT, wanted | (block[os.vm.vcpu.W_EVENT_ERROR] & 0xFFFF) << 32)
+            block[os.vm.vcpu.W_EVENT] = 0
+        } else {
+            wait = true
+        }
+    }
+    hw.Hw.w64(c + VIRTUAL_INTERRUPT, OWN_FLAG | (if wait { WAITING } else { 0 }))
+    hw.Hw.w32(c + WATCHED, WATCH | (if wait { WATCH_WINDOW } else { 0 }))
+}
+
+/// EFER and PAT, which the CPU switches. Everything else is the program's business.
+priv fn own_register(vm: os.vm.vcpu.Vm) -> bool needs { hw.Hw } {
+    let c = vm.vmcs
+    let reg = (vm.register(1) & 0xFFFF_FFFF).to_u32()
+    let field = match reg {
+        os.vm.vmx.MSR_EFER => c + EFER
+        os.vm.vmx.MSR_PAT => c + PAT
+        _ => return false
+    }
+    if hw.Hw.r64(c + EXIT_1) & 1 == 0 {
+        // The guest does not see that SVM is on.
+        let value = hw.Hw.r64(field) & ~(if reg == os.vm.vmx.MSR_EFER { EFER_SVM } else { 0 })
+        vm.set_register(0, value & 0xFFFF_FFFF)
+        vm.set_register(2, value >> 32)
+    } else {
+        let value = (vm.register(0) & 0xFFFF_FFFF) | vm.register(2) << 32
+        if !os.vm.vcpu.own_register_valid(reg, value) {
+            vm.raise(os.vm.vcpu.GENERAL_PROTECTION, 0)
+            return true
+        }
+        hw.Hw.w64(field, if reg == os.vm.vmx.MSR_EFER { value | os.vm.vcpu.EFER_LONG | EFER_SVM } else { value })
+    }
+    skip(c, CODE_MSR)
+    true
+}
+
+test "AMD's answers in Intel's words" {
+    assert intel_reason(0x72, 0) == 10 && intel_reason(0x7C, 0) == 31 && intel_reason(0x7C, 1) == 32 && intel_reason(0x400, 4) == 48
+    // Nothing unknown may look like a reason the program acts on.
+    for code in 0x20u64..0x40 {
+        assert intel_reason(code, 0) >= UNKNOWN
+    }
+    // IN AL, 0x71; OUT 0x3F8, AL; a repeated INSD from 0x1F0.
+    assert port_access(0x0071_0011) == 0x0071_0008
+    assert port_access(0x03F8_0010) == 0x03F8_0000
+    assert port_access(0x01F0_004D) == 0x01F0_003B
+}
+
+test "what was interrupted is repeated once, not twice" {
+    assert repeats(0x8000_0030) && repeats(0x8000_0B0E) && repeats(0x8000_0202)
+    assert !repeats(0x0000_0030) && !repeats(0x8000_0480) && !repeats(0x8000_0303) && !repeats(0x8000_0304)
+}
+
+test "only the listed registers are free" {
+    provide { hw.Hw } {
+        let maps = rs.unwrap(make_maps())
+        let free: u64 = 0
+        for i in 0u64..8192 {
+            free += (~hw.Hw.r8(maps + REGISTERS_AT + i)).popcount().to_u64()
+        }
+        // Reading and writing each, but for the clock.
+        assert free == os.vm.vcpu.FREE_REGISTERS.len() * 2 - 1
+        assert rs.all(hw.bytes(maps, REGISTERS_AT), { b => b == 0xFF })
+        let (at, bit) = register_bits(0xC000_0080)
+        assert hw.Hw.r8(maps + REGISTERS_AT + at) >> bit.to_u8() & 3 == 3
+        hw.Hw.dma_free(maps)
+    }
+}

@@ -1,7 +1,7 @@
 namespace os.user.cap
 
 test "every defined capability is known" {
-    assert CapSet.KNOWN == 255
+    assert CapSet.KNOWN == 511
     assert CapSet.all_().bits() == CapSet.KNOWN
     assert CapSet.from_bits(0).bits() == 0
 }
@@ -77,4 +77,11 @@ test "only the network program gets the network" {
     assert all_.for_network().bits() == CAP_NET | CAP_SYS_TTY_CONFIG
     // A program started from a disk cannot hand on what it does not have.
     assert !all_.for_child().for_network().contains(CAP_NET)
+}
+
+test "only the program in the kernel gets the virtual machine" {
+    let all_ = CapSet.all_()
+    assert !all_.for_child().contains(CAP_VM) && !all_.for_network().contains(CAP_VM)
+    assert all_.for_machine().bits() == CAP_VM | CAP_NET | CAP_SYS_TTY_CONFIG
+    assert !all_.for_child().for_machine().contains(CAP_VM)
 }

@@ -1,0 +1,71 @@
+#!/bin/sh
+# One service in the foreground; /etc/inittab starts it again when it ends.
+# With nothing but this in the environment. Keys are handed on there and never in a command line, which every user can read.
+[ -n "$CLEAN" ] || exec env -i CLEAN=1 LANG=C.UTF-8 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin "$0" "$1"
+unset CLEAN
+case $1 in
+  nodered)
+    # Somebody has to choose the password first, and that is the agent.
+    while [ ! -s /run/bloodos/ready ]; do sleep 0.2; done
+    # Every start asks for the password again.
+    rm -f /var/lib/nodered/.sessions.json
+    cd /var/lib/nodered || exit 1
+    export HOME=/var/lib/nodered
+    [ -e /run/bloodos/lan ] && export LAN=1
+    if [ -e /layers/home ]; then
+      # Its first flow knows Home Assistant.
+      while [ ! -e /run/bloodos/prepared ]; do sleep 0.2; done
+      SIDEBAR_KEY=$(cat /run/bloodos/key-nodered)
+      export SIDEBAR_KEY
+    fi
+    exec setpriv --reuid=nodered --regid=nodered --init-groups --no-new-privs \
+      node --max-old-space-size=256 /opt/nodered/node_modules/node-red/red.js --userDir /var/lib/nodered \
+      --settings /opt/bloodos/settings.js > /run/bloodos/nodered.log 2>&1 ;;
+  homeassistant)
+    # The files of the official image, without Docker. It leaves with a code of its own to be started again.
+    [ -e /layers/home ] || exec sleep infinity
+    while [ ! -s /run/bloodos/ready ]; do sleep 0.2; done
+    install -d -o hass -g hass -m 700 /var/lib/homeassistant
+    # Without this work Home Assistant would know the sessions from before. Then it stays off, and Node-RED is there.
+    timeout -s KILL 60 node /opt/bloodos/home/prepare.js > /run/bloodos/prepare.log 2>&1 && ok=1 || ok=
+    : > /run/bloodos/prepared
+    [ -n "$ok" ] || exec sleep infinity
+    # It listens everywhere; the firewall decides who gets there.
+    NODERED_KEY=$(cat /run/bloodos/key-nodered) GROCY_KEY=$(cat /run/bloodos/key-grocy)
+    export NODERED_KEY GROCY_KEY PATH=/usr/local/bin:/usr/bin:/bin HOME=/config PYTHONMALLOC=mimalloc PYTHONUSERBASE=/config/deps \
+      UV_EXTRA_INDEX_URL=https://wheels.home-assistant.io/musllinux-index/ UV_NO_CACHE=true
+    exec /opt/bloodos/box /opt/homeassistant hass /var/lib/homeassistant:/config /opt/bloodos/home:/bloodos:ro /run/login:/run/login \
+      -- /usr/local/bin/python3 -P -m homeassistant --config /config > /run/bloodos/homeassistant.log 2>&1 ;;
+  grocy-php|grocy-web)
+    [ -e /layers/home ] || exec sleep infinity
+    install -d -o grocy -g grocy -m 700 /var/lib/grocy /run/grocy
+    log=/run/bloodos/$1.log
+    # Root writes nothing into these folders itself: a link left there could lead it to a file of its own.
+    as_grocy() { setpriv --reuid=grocy --regid=grocy --clear-groups --no-new-privs sh -c "umask 077; $1"; }
+    if [ "$1" = grocy-php ]; then
+      as_grocy '[ -e /var/lib/grocy/config.php ] || { cp -r --no-preserve=all /opt/grocy/var/www/grocy/data/. /var/lib/grocy/ && cp /opt/grocy/var/www/grocy/config-dist.php /var/lib/grocy/config.php; }'
+      set -- php-fpm85 -F -y /bloodos/grocy-php.conf
+    else
+      (read -r key < /run/bloodos/key-grocy
+      while IFS= read -r line; do case $line in *@KEY@*) line=${line%%@KEY@*}$key${line#*@KEY@} ;; esac; printf '%s\n' "$line"; done) \
+        < /opt/bloodos/home/grocy-web.conf | as_grocy 'cat > /run/grocy/web.conf'
+      set -- nginx -e stderr -c /shared/web.conf
+    fi
+    export PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/tmp
+    exec /opt/bloodos/box /opt/grocy grocy \
+      /var/lib/grocy:/data /run/grocy:/shared /opt/bloodos/home:/bloodos:ro -- "$@" > "$log" 2>&1 ;;
+  seatd) exec seatd -g video > /run/seatd.log 2>&1 ;;
+  network)
+    # Without the firewall there is no network.
+    [ -e /sys/class/net/eth0 ] && [ -e /run/firewall ] || exec sleep infinity
+    ip link set eth0 up
+    exec busybox udhcpc -i eth0 -f -t 4 -T 2 -A 20 -s /opt/bloodos/dhcp > /run/network.log 2>&1 ;;
+  screen)
+    [ -e /dev/dri/card0 ] || exec sleep infinity
+    while [ ! -S /run/seatd.sock ]; do sleep 0.1; done
+    cd /home/screen || exit 1
+    setpriv --reuid=screen --regid=screen --init-groups env -i PATH="$PATH" HOME=/home/screen LANG=C.UTF-8 XDG_RUNTIME_DIR=/run/screen \
+      XDG_SESSION_TYPE=wayland LIBSEAT_BACKEND=seatd WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1 XKB_DEFAULT_LAYOUT=us,ua XKB_DEFAULT_OPTIONS=grp:alt_shift_toggle \
+      cage -s -- /opt/bloodos/browser > /run/screen.log 2>&1
+    sleep 1 ;;
+esac

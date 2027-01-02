@@ -1,0 +1,6 @@
+{
+  "name": "bloodos-nodered",
+  "private": true,
+  "description": "Node-RED as it runs in the Linux guest of Blood OS",
+  "dependencies": { "node-red": "5.0.12" }
+}

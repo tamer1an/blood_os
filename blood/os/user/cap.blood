@@ -17,12 +17,15 @@ pub const CAP_SYS_TTY_CONFIG: u64 = 64
 /// Sending and receiving raw network frames.
 pub const CAP_NET: u64 = 128
 
+/// Running the virtual machine.
+pub const CAP_VM: u64 = 256
+
 @derive(Copy, Eq, Show)
 pub struct CapSet {
     pub f0: u64
 }
 
-pub const CapSet.KNOWN: u64 = CAP_SYS_BOOT | CAP_SYS_RAWIO | CAP_SYS_MOUNT | CAP_SYS_TIME | CAP_KILL | CAP_SYS_PTRACE | CAP_SYS_TTY_CONFIG | CAP_NET
+pub const CapSet.KNOWN: u64 = CAP_SYS_BOOT | CAP_SYS_RAWIO | CAP_SYS_MOUNT | CAP_SYS_TIME | CAP_KILL | CAP_SYS_PTRACE | CAP_SYS_TTY_CONFIG | CAP_NET | CAP_VM
 pub fn CapSet.all_() -> CapSet {
     CapSet { f0: CapSet.KNOWN }
 }
@@ -44,6 +47,11 @@ pub fn CapSet.for_child(this: CapSet) -> CapSet {
 /// What the network program carried in the kernel may do. No program from a disk gets this.
 pub fn CapSet.for_network(this: CapSet) -> CapSet {
     CapSet { f0: this.f0 & (CAP_SYS_TTY_CONFIG | CAP_NET) }
+}
+
+/// What the program that runs the virtual machine may do: it is carried in the kernel too.
+pub fn CapSet.for_machine(this: CapSet) -> CapSet {
+    CapSet { f0: this.f0 & (CAP_SYS_TTY_CONFIG | CAP_NET | CAP_VM) }
 }
 
 pub fn CapSet.contains(this: CapSet, capability: u64) -> bool {

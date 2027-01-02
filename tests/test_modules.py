@@ -12,7 +12,7 @@ from scripts.config import ProjectConfig
 from scripts.fat_check import check_image
 from scripts.mkfat_image import PARTITION_START_LBA, SECTOR, build_disk_image, build_fs_bytes, release_files, room_for
 from scripts.modules import IMAGES, MODULES, NAMES, Selection, UnknownModule, module_files, select
-from scripts.packager import package_all
+from scripts.packager import _deploy_files, package_all
 
 ROOT = Path(__file__).resolve().parents[1]
 ALWAYS = {"EFI/BOOT/BOOTX64.EFI", "README.TXT", "SYSTEM.CFG", "LICENSES/LICENSE.TXT", "LICENSES/NOTICE.TXT"}
@@ -26,6 +26,11 @@ def config(tmp_path: Path) -> ProjectConfig:
     for module in MODULES:
         for _, built in module.programs:
             (made.target_dir / "user" / built).write_bytes(built.encode())
+        for name in module.guest:
+            made.guest_dir.mkdir(exist_ok=True)
+            (made.guest_dir / name).write_bytes(name.encode())
+    (tmp_path / "linux").mkdir()
+    shutil.copy(ROOT / "linux" / "LICENSES.txt", tmp_path / "linux")
     shutil.copytree(ROOT / "modules", tmp_path / "modules")
     for name in ("LICENSE", "NOTICE"):
         shutil.copy(ROOT / name, tmp_path)
@@ -61,13 +66,48 @@ def test_choosing_modules() -> None:
     assert select("core", "view,lua", "demos").names == ("chat", "samples", "lua", "view")
     assert select("full", drop="chat").label == "custom"
     assert select("mini", "chat,demos,samples").label == "core"
-    assert [select(image).suffix for image in IMAGES] == ["_mini", "", "_full"]
+    assert [select(image).suffix for image in IMAGES] == ["_mini", "", "_full", "_linux", "_home"]
     assert select("core", extra=["model.gguf"]).suffix == "_custom"
     assert not select("core").built_apart and select("mini", "lua").built_apart
     with pytest.raises(UnknownModule, match="luna"):
         select("core", "luna")
     with pytest.raises(UnknownModule, match="lua"):
         select("core", "lua", "lua")
+
+
+def test_linux_is_chosen_by_name(config: ProjectConfig) -> None:
+    assert not any(select(image).has_guest for image in ("mini", "core", "full"))
+    names = [name for name, _ in release_files(config, select("linux", "chromium,rust"))]
+    guest = {f"LINUX/{name}" for name in ("VMLINUZ", "BASE.SQF", "DATA.IMG", "LADYBIRD.SQF", "CHROMIUM.SQF", "RUST.SQF")}
+    assert {name for name in names if "LINUX" in name} == guest | {"LICENSES/LINUX.TXT"}
+    home = {name for name, _ in release_files(config, select("home")) if name.startswith("LINUX/")}
+    assert home == {f"LINUX/{name}" for name in ("VMLINUZ", "BASE.SQF", "DATA.IMG", "LADYBIRD.SQF", "CHROMIUM.SQF", "HOME.SQF")}
+    with pytest.raises(UnknownModule, match="home needs the module linux"):
+        select("core", "home")
+    with pytest.raises(UnknownModule, match="chromium needs the module linux"):
+        select("core", "chromium")
+
+
+def test_a_stick_keeps_what_was_done_in_linux(config: ProjectConfig, tmp_path: Path) -> None:
+    stick = tmp_path / "stick"
+    (stick / "LINUX").mkdir(parents=True)
+    (stick / "LINUX" / "DATA.IMG").write_bytes(b"flows of the user")
+    (stick / "LINUX" / "BASE.SQF").write_bytes(b"old")
+    assert _deploy_files(stick, release_files(config, select("linux")), set()) is True
+    assert (stick / "LINUX" / "DATA.IMG").read_bytes() == b"flows of the user"
+    assert (stick / "LINUX" / "BASE.SQF").read_bytes() == b"BASE.SQF"
+
+
+def test_downloads_of_linux_are_pinned() -> None:
+    for name in ("Dockerfile", "kernel.Dockerfile"):
+        text = (ROOT / "linux" / name).read_text(encoding="utf-8")
+        stages = set(re.findall(r" AS (\S+)", text))
+        for image in re.findall(r"(?m)^ARG \w+=(\S+:\S+)$", text) + re.findall(r"(?m)^FROM (\S+)", text):
+            assert image in stages | {"scratch"} or image.startswith("${") or re.search(r"@sha256:[0-9a-f]{64}$", image), image
+        assert text.count("curl -f") == text.count("sha256sum -c")
+    for lock in ("nodered", "home", "check"):
+        text = (ROOT / "linux" / lock / "package-lock.json").read_text(encoding="utf-8")
+        assert text.count('"resolved"') == text.count('"integrity": "sha512-') > 0
 
 
 def test_a_module_that_was_not_built_stops_the_image(config: ProjectConfig) -> None:

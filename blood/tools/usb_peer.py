@@ -3,9 +3,10 @@ protocol to QEMU's `usb-redir` device."""
 import socket
 import struct
 import threading
+import time
 from pathlib import Path
 
-HELLO, CONNECT, INTERFACES, ENDPOINTS = 0, 1, 4, 5
+HELLO, CONNECT, RESET, INTERFACES, ENDPOINTS = 0, 1, 3, 4, 5
 SET_CONFIG, GET_CONFIG, CONFIG_STATUS, SET_ALT, GET_ALT, ALT_STATUS = 6, 7, 8, 9, 10, 11
 START_INTERRUPT, STOP_INTERRUPT, INTERRUPT_STATUS, CANCEL = 15, 16, 17, 21
 CONTROL, BULK = 100, 101
@@ -18,9 +19,12 @@ NO_ENDPOINT, CONTROL_ENDPOINT, BULK_ENDPOINT, INTERRUPT_ENDPOINT = 255, 0, 2, 3
 
 class Peer:
     """`kind` is "hub", four empty ports, or "disk", a drive with the contents of `image`. Nothing is plugged in
-    before `plug`. While `silent` is set, a hub answers nothing and a drive takes commands without answering."""
+    before `plug`. While `silent` is set, a hub answers nothing and a drive takes commands without answering.
+    `pauses` are the seconds a drive needs after its device descriptor and after the head of its configuration.
+    Asked for its configuration sooner, it answers nothing until the next reset of its port."""
 
-    def __init__(self, folder: Path, kind: str, port: int = 0, image: Path | None = None):
+    def __init__(self, folder: Path, kind: str, port: int = 0, image: Path | None = None,
+                 ids: tuple[int, int] = (0x1209, 0x0001), pauses: tuple[float, float] = (0, 0)):
         folder.mkdir(parents=True, exist_ok=True)
         self.path, self.kind, self.port = folder / f"{kind}.usb", kind, port
         self.path.unlink(missing_ok=True)
@@ -29,6 +33,8 @@ class Peer:
         self.open = {}
         self.socket = None
         self.image = image
+        self.ids, self.pauses = ids, pauses
+        self.ready, self.hung, self.hangs = 0.0, False, 0
         self.reset()
 
     def reset(self):
@@ -58,7 +64,7 @@ class Peer:
             types[17] = types[2] = BULK_ENDPOINT
             sizes[17] = sizes[2] = 512
         self.send(ENDPOINTS, 0, bytes(types) + bytes(intervals) + bytes(32) + struct.pack("<32H", *sizes))
-        self.send(CONNECT, 0, struct.pack("<BBBBHH", HIGH_SPEED, device_class, 0, 0, 0x1209, 0x0001))
+        self.send(CONNECT, 0, struct.pack("<BBBBHH", HIGH_SPEED, device_class, 0, 0, *self.ids))
         threading.Thread(target=self.run, daemon=True).start()
 
     def send(self, kind: int, ident: int, body: bytes):
@@ -82,7 +88,12 @@ class Peer:
             pass
 
     def answer(self, kind: int, ident: int, body: bytes):
-        if kind in (SET_CONFIG, GET_CONFIG):
+        if kind == RESET:
+            self.hung, self.ready = False, 0.0
+            self.reset()
+        elif self.hung and kind in (CONTROL, BULK):
+            self.ignore(kind, ident, body[:10])
+        elif kind in (SET_CONFIG, GET_CONFIG):
             self.send(CONFIG_STATUS, ident, bytes([0, 1]))
         elif kind in (SET_ALT, GET_ALT):
             self.send(ALT_STATUS, ident, bytes([0, 0, 0]))
@@ -93,6 +104,11 @@ class Peer:
                 self.ignore(kind, ident, body[:10])
                 return
             endpoint, request, to, _, value, index, length = struct.unpack("<BBBBHHH", body[:10])
+            if self.too_early(to, request, value >> 8, length):
+                self.hung = True
+                self.hangs += 1
+                self.ignore(kind, ident, body[:10])
+                return
             data = self.control(to, request, value, length)
             status = STALL if data is None else 0
             data = data or b""
@@ -117,6 +133,19 @@ class Peer:
                 self.command(body[10:])
             size = len(data) if endpoint & 0x80 else low | high << 16
             self.send(BULK, ident, struct.pack("<BBHIH", endpoint, 0, size & 0xFFFF, stream, size >> 16) + data)
+
+    def too_early(self, to: int, request: int, descriptor: int, length: int) -> bool:
+        if not any(self.pauses) or (to, request) != (0x80, 6):
+            return False
+        now = time.monotonic()
+        if descriptor == 1:
+            self.ready = now + self.pauses[0]
+        elif descriptor == 2:
+            if now < self.ready:
+                return True
+            if length <= 9:
+                self.ready = now + self.pauses[1]
+        return False
 
     def ignore(self, kind: int, ident: int, head: bytes):
         self.unanswered += 1
@@ -172,7 +201,7 @@ class Peer:
     def descriptor(self, kind: int, length: int) -> bytes | None:
         hub = self.kind == "hub"
         if kind == 1:
-            return struct.pack("<BBHBBBBHHHBBBB", 18, 1, 0x200, 9 if hub else 0, 0, 0, 64, 0x1209, 1, 0x100, 0, 0, 0, 1)[:length]
+            return struct.pack("<BBHBBBBHHHBBBB", 18, 1, 0x200, 9 if hub else 0, 0, 0, 64, *self.ids, 0x100, 0, 0, 0, 1)[:length]
         if kind == 2:
             ends = [(0x81, 3, 1, 12)] if hub else [(0x81, 2, 512, 0), (0x02, 2, 512, 0)]
             inside = (9, 0, 0) if hub else (8, 6, 0x50)

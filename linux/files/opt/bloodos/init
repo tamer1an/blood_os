@@ -1,0 +1,29 @@
+#!/bin/sh
+# First program of the guest: puts the images on top of each other and hands over to busybox init. That one by name:
+# /sbin/init becomes systemd as soon as a package wants it, as Chromium does.
+# /dev/vda is the base, /dev/vdb keeps what changes, the rest are options.
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+mount -t proc proc /proc
+mount -t tmpfs -o mode=755 tmpfs /run
+layers=/
+for disk in /dev/vd[c-z]; do
+  [ -b "$disk" ] || continue
+  at=/run/layers/${disk##*/}
+  mkdir -p "$at" && mount -t squashfs -o ro "$disk" "$at" && layers=$at:$layers
+done
+mkdir -p /run/data /run/root
+e2fsck -p /dev/vdb >/run/fsck.log 2>&1
+if ! mount -t ext4 -o noatime /dev/vdb /run/data; then
+  echo "bloodos: the data image cannot be used; changes are lost at the end"
+  mount -t tmpfs tmpfs /run/data
+fi
+mkdir -p /run/data/upper /run/data/work
+if ! mount -t overlay -o "lowerdir=$layers,upperdir=/run/data/upper,workdir=/run/data/work" overlay /run/root; then
+  echo "bloodos: no root file system"
+  exec sh
+fi
+cd /run/root || exit 1
+mkdir -p .below && chmod 700 .below
+mount --move /dev dev
+pivot_root . .below
+exec chroot . /bin/busybox init </dev/console >/dev/console 2>&1

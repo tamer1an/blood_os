@@ -23,6 +23,7 @@ logs. The user-facing overview is in [README](../README.md).
 - [USB stack](#usb-stack)
 - [Network](#network)
 - [Ring 3 user space](#ring-3-user-space)
+- [Linux in a virtual machine](#linux-in-a-virtual-machine)
 - [Terminal, logs and diagnostics](#terminal-logs-and-diagnostics)
 - [MindLM inference engine](#mindlm-inference-engine)
 - [Installing to an internal ESP](#installing-to-an-internal-esp)
@@ -42,17 +43,20 @@ blood_os/
 │   │   ├── terminal/      # Terminal, editor, pager, dashboard, recovery commands
 │   │   ├── user/          # ELF loader, Ring 3 processes, capabilities, syscalls
 │   │   ├── units/         # Tests that need several parts, fuzzing
-│   │   └── utils/         # Timer, ACPI, AML, CMOS, logging, serial
+│   │   ├── utils/         # Timer, ACPI, AML, CMOS, logging, serial
+│   │   └── vm/            # VT-x and AMD-V: one virtual CPU, its memory, its screen
 │   ├── hw/                # The service through which the kernel touches the machine, locks
 │   ├── rt/                # Assembly and C: boot, interrupt and syscall entry, runtime host symbols
 │   ├── common/            # Shared by the kernel and Ring 3: messages, commands, palette
 │   ├── user/              # Ring 3 programs: shell, chat, demos and syscall wrappers
 │   ├── net/               # Network protocols: DHCP, DNS, TCP, HTTP
 │   ├── lm/                # MindLM inference engine
+│   ├── vmm/               # Devices of the virtual machine as pure code: interrupts, virtio, boot parameters
 │   ├── host/              # MindLM on the development machine (not part of BOOTX64.EFI)
 │   ├── rs/                # Helpers for text, numbers and lists
 │   ├── assets/fonts/      # Bitmap fonts from u8g2
 │   └── tools/             # Toolchain container, build helpers, boot and VM tests
+├── linux/                 # Linux for the virtual machine: kernel configuration, files, Node-RED, a check from outside
 ├── modules/               # Optional programs for the image, a workspace of its own
 ├── scripts/               # Build console, QEMU stand, image and release tooling
 ├── tests/                 # Python tests of the tooling, images and source rules
@@ -212,6 +216,39 @@ failures also switches to recovery.
 - The 2 MiB user mappings are used for large `mmap_file` regions so model weights stay zero-copy
   and page-table overhead stays small.
 
+## Linux in a virtual machine
+
+[ADR 0007](adr/0007-linux-in-a-virtual-machine.md) explains the division.
+
+- `os/vm/svm.blood` and `rt/svm.S` do on AMD processors what the next point says for Intel, in the same numbers
+  ([ADR 0009](adr/0009-amd-processors.md)); `rt/vm.inc` is what both switches share.
+- `os/vm/vmx.blood` and `rt/vmx.S` turn VT-x on and switch into the guest and back. `os/vm/vcpu.blood` holds the one virtual
+  CPU: memory in 2 MiB blocks behind EPT, the registers the switch does not swap by itself, and the exits the kernel
+  settles alone (control registers, EFER, PAT, XSETBV). Every other exit goes to the program.
+- `SYS_VM` (47) needs `CAP_VM`: make the machine, run it until the next exit, its picture, input, messages and the lock.
+  `SYS_DISK` (48) opens a file as a disk. `os/fs/fixed.blood` works out once where its sectors lie; until it is closed
+  nobody can delete or replace it.
+- `blood/vmm` has the local APIC in x2APIC mode with its timer, an I/O APIC, the 16550 serial port, virtio over MMIO
+  (disk, network, keyboard and mouse), the decoder for the few instructions Linux uses on device memory, the answers to
+  CPUID, and the boot parameters.
+- `blood/user/linux` is the program. Called as `machine` it runs Linux; called with anything else it hands the words to the
+  one that runs. Both meet in two mailboxes in the kernel (`os/vm/post.blood`).
+- Inside, `/opt/bloodos/init` stacks the images with overlayfs, busybox starts the services, and `agent.js` talks to the
+  program over the second serial port: a letter, a length, a text. Node-RED runs as user `nodered`, the browser as user
+  `screen` in the compositor `cage`, and commands as user `blood`, who may use `sudo` as in WSL.
+- Ctrl+Alt+B is caught in the keyboard driver (`os/vm/input.blood`), before Linux sees it. While the system is locked it does
+  nothing.
+- The password is made in the guest at its first start, shown once, and kept as a salted scrypt hash. One guess is
+  checked at a time, and a wrong one takes a second. Only the agent can read the hash; the services ask it over the socket
+  `/run/login/check.sock`. Every start ends the sessions of the screen.
+- With the module `home` ([ADR 0008](adr/0008-home-assistant-without-docker.md)), `/opt/bloodos/box` starts Home Assistant as user `hass` and
+  Grocy as user `grocy` from root folders of their own. `linux/home/prepare.js` writes their first files and accounts before each start. Logs
+  are in `/run/bloodos`: `linux sudo tail /run/bloodos/homeassistant.log`. Before Linux ends, `stop` gives them up to 20 seconds to save.
+- Linux gets the network only after `net on` or with `linux start lan`. Its firewall lets nothing in; `lan` opens port 1880, and 8123 with `home`.
+
+To update Linux, change the versions and hashes in `linux/Dockerfile`, `linux/kernel.Dockerfile` and
+`linux/nodered/package-lock.json` or `linux/home/package-lock.json`, then run `python run.py --linux-guest`.
+
 ## Terminal, logs and diagnostics
 
 - The terminal has a dashboard mode and a transcript mode, EN/UK message catalogues, line editing
@@ -222,6 +259,9 @@ failures also switches to recovery.
   mascot, which fills up with the progress. After boot the `toon` theme draws a landscape of flat shapes with
   the colours of `blood/common/palette.blood` (rules in [BRAND](BRAND.md)); `theme classic` uses a flat
   background. Both themes share the same redraw path.
+- Everything is drawn upright into the copy of the screen in RAM; `KernelDisplay.fb` has that shape and `KernelDisplay.screen`
+  the one the firmware set. `rotate` changes `os.turn.WANTED`, the main loop then makes a turned display and a new layout, and
+  only `flush_turned` and the picture of Linux know about the turn. Without the copy in RAM the picture cannot be turned.
 - `BLOODOS.LOG` is written by the UEFI stage before `ExitBootServices`. `BOOT.LOG` is a kernel
   snapshot written at terminal readiness and refreshed with late snapshots while input is idle;
   `log` shows the live ring in RAM and `savelog` writes a snapshot on demand. Logs always go to the
@@ -233,6 +273,7 @@ failures also switches to recovery.
   USB or from a removable drive. It keeps one number, the drive that may be written, and
   `BlockDevice.write_sectors` asks for it, so no file system or command can go around it. Firmware variables are
   refused in `os/efi.blood`. If the boot drive cannot be told apart from another one, nothing may be written.
+- `os/heat.blood` reads the processor's temperature sensor when `hwtest` asks.
 - `os/hwtest.blood` builds the hardware report from what the drivers already know and saves it as `HWTEST.TXT`.
 - `os/pace.blood` times the steps of the main loop (USB ports, pointer, keyboard, programs, screen,
   journal). One loop serves keyboard and
@@ -354,6 +395,10 @@ programs in `APPS` and the files that go with them, and the kernel knows nothing
    `package.lock` back to `modules/`.
 4. Run `make -C blood modules-fetch modules-test modules`.
 
+The modules `linux`, `home`, `chromium` and `rust` are different: they are files for the virtual machine, built with Docker from
+`linux/` and put into the folder `LINUX`. `full` does not include them, `--image linux` and `--image home` do. Copying a newer version to a
+stick with `--usb` leaves `LINUX/DATA.IMG` alone.
+
 ## QEMU stand and tests
 
 - `python run.py --test` builds the EFI image, creates a FAT32 disk, boots QEMU/OVMF headless,
@@ -366,6 +411,11 @@ programs in `APPS` and the files that go with them, and the kernel knows nothing
 - `blood/tools/dev make -C blood vm-test` uses the system in QEMU like a person would: every kind of disk and
   USB controller, hot-plug, exFAT and NTFS, programs, a hostile program, the editor, the mouse, recovery,
   installation, the network with a web server and with a hostile peer (`tools/net_peer.py`), and `chat` compared with the host tool when `target/models` has the model.
+- `blood/tools/dev python3 blood/tools/linux_test.py target/blood` starts Linux inside Blood OS inside QEMU, and needs `/dev/kvm`
+  with nested VT-x (only its test `amd`, run alone with `NO_KVM=1`, uses an AMD processor QEMU imitates): signing in with a wrong and the right password in both browsers, the lock, a crash and a restart of
+  the guest, Rust, and the same with Home Assistant, also when it does not start. `linux/check/run home` opens Home
+  Assistant, Node-RED and Grocy from outside, before and after a restart. `linux/check/run` looks at Node-RED from a second container with Puppeteer, compares the sign-in page
+  with `linux/check/sign-in.png`, and checks that a flow survives a restart.
 - `blood/tools/dev python3 -m pytest tests/` checks the tooling, the images and rules about the source.
 - `python -m scripts.ui_probe` drives the QEMU monitor to send keys, capture screens and check the
   terminal; `scripts/timer_check.py` verifies the 100 Hz tick against the RTC second.

@@ -141,7 +141,15 @@ pub fn lines(vfs: os.fs.vfs.VfsManager, lang: common.i18n.Lang) -> Vec<(str, com
     out.push((common.i18n.text(.HwTitle, lang).clone(), .Title))
     let screen = SCREEN.load()
     out.push(row(.HwScreen, .Works, "${screen >> 32}x${screen & 0xFFFF_FFFF}", lang))
-    out.push(row(.HwCpu, .Works, "${os.sysinfo.CPU_BRAND.get().trim()}, x${os.interrupts.smp.ap_count() + 1}", lang))
+    let heat = rs.map_or(os.heat.celsius(), "", { degrees => ", ${degrees} °C" })
+    out.push(row(.HwCpu, .Works, "${os.sysinfo.CPU_BRAND.get().trim()}, x${os.interrupts.smp.ap_count() + 1}${heat}", lang))
+    let kind = if os.vm.svm.present() { "AMD-V" } else { "VT-x" }
+    out.push(match os.vm.vcpu.support() {
+        os.vm.vmx.READY => row(.HwVirtual, .Found, kind, lang)
+        os.vm.vmx.OFF_IN_FIRMWARE => row(.HwVirtual, .Missing, common.i18n.text(.LinuxVtxOff, lang), lang)
+        os.vm.vmx.TOO_OLD => row(.HwVirtual, .Missing, common.i18n.text(.LinuxVtxOld, lang), lang)
+        _ => row(.HwVirtual, .Missing, "", lang)
+    })
     let (usable, total) = os.sysinfo.memory_bytes()
     out.push(row(.HwMemory, .Works, "${usable >> 20} / ${total >> 20} MB", lang))
     let clock = os.utils.cmos.now()
@@ -153,6 +161,13 @@ pub fn lines(vfs: os.fs.vfs.VfsManager, lang: common.i18n.Lang) -> Vec<(str, com
     let usb = os.drivers.usb.dashboard_stats()
     let usb_state: State = if usb.controllers.is_empty() { .Missing } else if usb.devices > 0 { .Works } else { .Found }
     out.push(row(.HwUsb, usb_state, if usb.controllers.is_empty() { "" } else { "${rs.join(usb.controllers, ", ")}, ${usb.devices}" }, lang))
+    if vfs.boot_drive_id().is_none() {
+        // No file can be saved then, so a photo of the screen has to say it all.
+        out.push(("    ${rs.join(os.drivers.usb.names(), " ")}", .Muted))
+    }
+    for trouble in os.drivers.usb.trouble.lines() {
+        out.push(row(.HwUsb, .Failed, trouble, lang))
+    }
     let ps2_keys = os.drivers.keyboard.present()
     let usb_keys = usb.keyboards > 0
     out.push(row(.HwKeyboard, input_state(ps2_keys || usb_keys, KEYS_PS2.load() + KEYS_USB.load(), .WaitKey),

@@ -48,6 +48,7 @@ pub fn poll(mut hosts: [os.drivers.usb.host.UsbHost]) -> bool needs { hw.Hw } {
     let changed = !removed.is_empty() || !attached.is_empty()
     for (index, location) in removed {
         forget(index, location)
+        os.drivers.usb.trouble.forget(hosts[index].location(), location)
         let (bus, device, function) = hosts[index].location()
         let name = hosts[index].name()
         let released: Vec<os.drivers.usb.device.DeviceKey> = hosts[index].release_port(location)

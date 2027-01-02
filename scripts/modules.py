@@ -5,6 +5,9 @@ from pathlib import Path
 from scripts.config import APPS_DIR, ProjectConfig
 
 SAMPLES = "samples"
+GUEST_DIR = "LINUX"
+# What the user changes in Linux. Nothing of ours may replace it on a stick.
+GUEST_DATA = "DATA.IMG"
 
 
 @dataclass(frozen=True)
@@ -15,6 +18,9 @@ class Module:
     programs: tuple[tuple[str, str], ...] = ()
     # Folder below modules/ for the ones built there; its files/ goes to the root of the image.
     source: str | None = None
+    # Files of the Linux guest below target/linux; they go to LINUX/ on the image.
+    guest: tuple[str, ...] = ()
+    needs: str | None = None
 
 
 MODULES = (
@@ -34,11 +40,19 @@ MODULES = (
     Module(SAMPLES, "files to try names, languages and binary data with"),
     Module("lua", "programs in Lua 5.1 (lua FILE)", (("LUA.MXE", "luarun.elf"),), "luarun"),
     Module("view", "Markdown laid out on the screen (view FILE)", (("VIEW.MXE", "view.elf"),), "view"),
+    Module("linux", "Linux with Node.js, Node-RED and the browser Ladybird (linux); needs Intel VT-x",
+           guest=("VMLINUZ", "BASE.SQF", "LADYBIRD.SQF", GUEST_DATA)),
+    Module("chromium", "the browser Chromium for linux, used instead of Ladybird", guest=("CHROMIUM.SQF",), needs="linux"),
+    Module("home", "Home Assistant with Node-RED and Grocy in its sidebar, for linux", guest=("HOME.SQF",), needs="linux"),
+    Module("rust", "Rust and Cargo for linux", guest=("RUST.SQF",), needs="linux"),
 )
 NAMES = tuple(module.name for module in MODULES)
 
 # `mini` is the system alone: the kernel file already holds the shell, the editor and the network program.
-IMAGES = {"mini": (), "core": ("chat", "demos", SAMPLES), "full": NAMES}
+# `full` is everything of our own; Linux is a gigabyte of other people's work and has images of its own.
+CORE = ("chat", "demos", SAMPLES)
+IMAGES = {"mini": (), "core": CORE, "full": tuple(module.name for module in MODULES if not module.guest), "linux": (*CORE, "linux"),
+          "home": (*CORE, "linux", "chromium", "home")}
 DEFAULT_IMAGE = "core"
 
 
@@ -74,6 +88,10 @@ class Selection:
     def built_apart(self) -> bool:
         return any(module.source for module in self.modules)
 
+    @property
+    def has_guest(self) -> bool:
+        return any(module.guest for module in self.modules)
+
 
 def _checked(names: list[str]) -> set[str]:
     unknown = sorted(set(names) - set(NAMES))
@@ -93,6 +111,9 @@ def select(image: str = DEFAULT_IMAGE, add: str | None = None, drop: str | None 
     if added & dropped:
         raise UnknownModule(f"both added and left out: {', '.join(sorted(added & dropped))}")
     chosen = (set(IMAGES[image]) | added) - dropped
+    for module in MODULES:
+        if module.name in chosen and module.needs and module.needs not in chosen:
+            raise UnknownModule(f"{module.name} needs the module {module.needs}")
     return Selection(tuple(name for name in NAMES if name in chosen), tuple(Path(path) for path in extra))
 
 
@@ -102,4 +123,7 @@ def module_files(config: ProjectConfig, module: Module) -> list[tuple[str, Path]
     if module.source:
         folder = config.root_dir / "modules" / module.source / "files"
         files += [(path.relative_to(folder).as_posix(), path) for path in sorted(folder.rglob("*")) if path.is_file()]
+    files += [(f"{GUEST_DIR}/{name}", config.guest_dir / name) for name in module.guest]
+    if module.name == "linux":
+        files.append(("LICENSES/LINUX.TXT", config.root_dir / "linux" / "LICENSES.txt"))
     return files

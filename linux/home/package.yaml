@@ -1,0 +1,41 @@
+# What Home Assistant's `default_config` has, without what this machine cannot do (USB, Bluetooth, raw network packets)
+# and without the cloud.
+assist_pipeline:
+conversation:
+energy:
+history:
+homeassistant_alerts:
+logbook:
+media_source:
+mobile_app:
+my:
+ssdp:
+sun:
+webhook:
+zeroconf:
+
+# The disk is a USB stick: written twice a minute instead of every five seconds.
+recorder:
+  commit_interval: 30
+  purge_keep_days: 7
+
+logger:
+  default: warning
+
+# The apps in the sidebar. A key tells each of them that the request comes from a user who has signed in here.
+ingress:
+  nodered:
+    title: Node-RED
+    icon: mdi:sitemap
+    url: http://127.0.0.1:1880
+    require_admin: true
+    headers:
+      x-bloodos-key: !env_var NODERED_KEY
+  # For administrators: its pages share an address with Home Assistant, so what a user puts there could act for whoever opens it.
+  grocy:
+    title: Grocy
+    icon: mdi:fridge-outline
+    url: http://127.0.0.1:8099
+    require_admin: true
+    headers:
+      x-bloodos-key: !env_var GROCY_KEY

@@ -1,0 +1,10 @@
+#!/bin/sh
+# What udhcpc learned becomes the address, the route and the name servers.
+case $1 in
+  # The way for calls to all devices, see rc, goes with the last address.
+  deconfig) ip addr flush dev "$interface"; ip route replace 224.0.0.0/4 dev "$interface" ;;
+  bound|renew)
+    ip addr replace "$ip/${mask:-24}" dev "$interface"
+    for gateway in $router; do ip route replace default via "$gateway"; break; done
+    { for server in $dns; do echo "nameserver $server"; done; } > /etc/resolv.conf ;;
+esac

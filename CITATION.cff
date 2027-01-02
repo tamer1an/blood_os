@@ -6,8 +6,8 @@ abstract: >-
   by Andrii Diakun, from Rust to the Blood programming language. It covers the
   UEFI loader, the kernel, file systems, storage and USB drivers, isolated
   user programs and the MindLM inference engine. Defects found on the way are
-  fixed and listed. The port has been tested in QEMU and started twice,
-  briefly, on one real PC. It is not the original project and not endorsed by its author.
+  fixed and listed. The port has been tested in QEMU and started a few
+  times, briefly, on two real computers. It is not the original project and not endorsed by its author.
 authors:
   - family-names: Trybynenko
     given-names: Andrii
@@ -16,9 +16,9 @@ type: software
 license: GPL-3.0-only
 repository-code: "https://github.com/tamer1an/blood_os"
 url: "https://github.com/tamer1an/blood_os"
-version: 0.2.1
-doi: 10.5281/zenodo.25876508
-date-released: 2027-01-01
+version: 0.3.0
+doi: 10.5281/zenodo.25887076
+date-released: 2027-01-02
 keywords:
   - operating system
   - Blood programming language

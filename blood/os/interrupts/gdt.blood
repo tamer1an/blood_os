@@ -10,6 +10,8 @@ pub const USER_DATA: u16 = 0x1B
 
 pub const USER_CODE: u16 = 0x23
 
+pub const TASK: u16 = 0x28
+
 pub const IST_DOUBLE_FAULT: u8 = 1
 
 pub const IST_NMI: u8 = 2
@@ -72,6 +74,11 @@ pub fn init_cpu(index: u64) -> bool needs { hw.Hw } {
     os.memory.paging.kpti.set_syscall_stack_top(syscall_top)
     os.memory.paging.kpti.set_iret_stack_top(syscall_top + PAGE)
     true
+}
+
+/// Address of the task segment of CPU `index`.
+pub fn task_base(index: u64) -> u64 needs { hw.Hw } {
+    AREAS.at(index).load() + TSS_AT
 }
 
 /// What a program's page tables must map of CPU `index`: the tables read-only, the stacks writable.

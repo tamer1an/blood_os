@@ -1,0 +1,45 @@
+/// Turning the picture: what was asked for, and where it is kept.
+namespace os.turn
+
+priv const FILE: str = "SCREEN.CFG"
+priv const FILE_LIMIT: u64 = 32
+
+/// Quarter turns clockwise. The main loop turns the display when this changes.
+pub const WANTED: hw.AtomicU8 = hw.AtomicU8 { slot: 163 }
+
+/// The copy of the picture in memory, which turning needs, or 0; and the size the firmware set.
+pub const BUFFER: hw.AtomicU64 = hw.AtomicU64 { slot: 164 }
+priv const SIZE: hw.AtomicU64 = hw.AtomicU64 { slot: 165 }
+
+pub fn wanted() -> common.turn.Turn needs { hw.Hw } {
+    common.turn.Turn.from_quarters(WANTED.load().to_u64())
+}
+
+pub fn possible() -> bool needs { hw.Hw } {
+    BUFFER.load() != 0
+}
+
+/// Notes the screen at the start, and what the boot drive says about it.
+pub fn start(fb: os.drivers.display.FrameBufferConfig, backbuffer: u64, vfs: os.fs.vfs.VfsManager) needs { hw.Hw } {
+    BUFFER.store(backbuffer)
+    SIZE.store(fb.width << 32 | fb.height)
+    if backbuffer == 0 {
+        return
+    }
+    if vfs.read_boot_file(FILE, FILE_LIMIT) is .Some(data) {
+        let turn = common.turn.from_record(std.text.from_utf8_lossy(data), fb.width, fb.height)
+        WANTED.store(turn.quarters().to_u8())
+        os.utils.bootlog.log("SCREEN: turned by ${turn.degrees()} degrees, as kept in ${FILE}\n")
+    }
+}
+
+/// Turns the picture from now on. An error says why it will be forgotten at the next start.
+pub fn choose(turn: common.turn.Turn) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    WANTED.store(turn.quarters().to_u8())
+    os.utils.bootlog.log("SCREEN: turned by ${turn.degrees()} degrees\n")
+    let size = SIZE.load()
+    let vfs = os.fs.vfs.shared().ok_or(os.fs.error.FsError.NoBootVolume)?
+    vfs.write_boot_file(FILE, std.bytes.of_str(turn.record(size >> 32, size & 0xFFFF_FFFF)))?
+    vfs.sync_boot_drive()
+    .Ok(())
+}

@@ -1,0 +1,21 @@
+flush ruleset
+table inet bloodos {
+  set open { type inet_service; }
+  chain input {
+    type filter hook input priority 0; policy drop;
+    iif lo accept
+    ct state established,related accept
+    ct state invalid drop
+    icmp type echo-request accept
+    icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-advert } accept
+    udp sport 67 udp dport 68 accept
+    tcp dport @open accept
+  }
+  # Nobody else can offer a sign-in page in their place: hass 900, nodered 996, grocy 901, see linux/Dockerfile.
+  chain output {
+    type filter hook output priority 0; policy accept;
+    tcp sport 8123 meta skuid != 900 drop
+    tcp sport 1880 meta skuid != 996 drop
+    tcp sport 8099 meta skuid != 901 drop
+  }
+}

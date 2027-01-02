@@ -1,0 +1,32 @@
+#!/bin/sh
+# Runs a program in a root folder of its own, as a user of its own, without Docker:
+#   box ROOT USER [OUTSIDE:INSIDE[:ro]]... -- COMMAND...
+# It sees no other program and no files but those of its root and those named here.
+if [ -z "$IN_BOX" ]; then
+  IN_BOX=1 exec unshare --mount --pid --fork --kill-child -- "$0" "$@"
+fi
+unset IN_BOX
+set -e
+root=$1 user=$2
+shift 2
+mount --make-rprivate /
+mount -t proc -o nosuid,nodev,noexec proc "$root/proc"
+mount -t tmpfs -o nosuid,mode=755,size=64k tmpfs "$root/dev"
+for name in null zero full random urandom; do : > "$root/dev/$name"; mount --bind "/dev/$name" "$root/dev/$name"; done
+ln -s /proc/self/fd "$root/dev/fd"; ln -s fd/0 "$root/dev/stdin"; ln -s fd/1 "$root/dev/stdout"; ln -s fd/2 "$root/dev/stderr"
+mkdir "$root/dev/shm"
+mount -t tmpfs -o nosuid,nodev,mode=1777 tmpfs "$root/dev/shm"
+mount -t tmpfs -o nosuid,nodev,mode=1777 tmpfs "$root/tmp"
+mount -t tmpfs -o nosuid,nodev,mode=755 tmpfs "$root/run"
+for file in resolv.conf hosts; do
+  [ -f "$root/etc/$file" ] && mount --bind "/etc/$file" "$root/etc/$file"
+done
+while [ "$1" != -- ]; do
+  from=${1%%:*} to=${1#*:}
+  mkdir -p "$root${to%:ro}"
+  mount --bind "$from" "$root${to%:ro}"
+  case $to in *:ro) mount -o remount,bind,ro "$root${to%:ro}" ;; esac
+  shift
+done
+shift
+exec setpriv --no-new-privs /usr/sbin/chroot --userspec="$(id -u "$user"):$(id -g "$user")" --groups="$(id -G "$user" | tr ' ' ,)" "$root" "$@"

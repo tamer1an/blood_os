@@ -56,6 +56,28 @@ pub fn theme(rest: str, lang: common.i18n.Lang) needs { user.sys.Sys } {
     user.output.prefixed(common.style.Style.Success, common.i18n.Msg.ThemeNowPrefix, kind.name(), lang)
 }
 
+pub fn rotate(rest: str, lang: common.i18n.Lang) needs { user.sys.Sys } {
+    let now = common.turn.Turn.from_quarters(std.num.max(user.sys.screen_turn(), 0).to_u64())
+    if rest.trim().is_empty() {
+        user.output.prefixed(common.style.Style.Text, common.i18n.Msg.TurnNowPrefix, now.degrees(), lang)
+        user.output.message(common.style.Style.Hint, common.i18n.Msg.UsageRotate, lang)
+        return
+    }
+    let .Some(turn) = now.parse(rest) else {
+        user.output.message(common.style.Style.Error, common.i18n.Msg.UsageRotate, lang)
+        return
+    }
+    let result = user.sys.turn_screen(turn.quarters())
+    if result < 0 {
+        user.output.error("rotate", result, lang)
+        return
+    }
+    user.output.prefixed(common.style.Style.Success, common.i18n.Msg.TurnNowPrefix, turn.degrees(), lang)
+    if result > 0 {
+        user.output.message(common.style.Style.Hint, common.i18n.Msg.TurnNotKept, lang)
+    }
+}
+
 priv fn layout_label(id: u64) -> str {
     if id == 1 { "UK" } else { "EN" }
 }
@@ -88,6 +110,7 @@ pub fn keys(rest: str, lang: common.i18n.Lang) needs { user.sys.Sys } {
 
 /// Asks for a restart; it only returns when the kernel would not.
 priv fn leave(command: str, message: common.i18n.Msg, mode: u64, lang: common.i18n.Lang) needs { user.sys.Sys } {
+    user.shell.linux.stop(lang)
     user.output.message(common.style.Style.Error, message, lang)
     let result = user.sys.reboot(mode)
     if result < 0 {

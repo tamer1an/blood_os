@@ -55,6 +55,9 @@ pub const X2APIC: hw.AtomicBool = hw.AtomicBool { slot: 54 }
 
 pub const FREQUENCY: hw.AtomicU64 = hw.AtomicU64 { slot: 55 }
 
+/// The clock's next tick on this CPU comes from a single shot; after it the regular ones have to be set up again.
+pub const SINGLE: hw.AtomicsBool = hw.AtomicsBool { slot: 251, len: 32 }
+
 pub const CPU_IDS: hw.AtomicsU32 = hw.AtomicsU32 { slot: 56, len: 32 }
 
 priv const MSR_APIC_BASE: u32 = 0x1B
@@ -247,6 +250,39 @@ pub fn start_cpu() -> bool needs { hw.Hw } {
     write_reg(REG_TIMER_ICR, initial)
     write_reg(REG_LVT_TIMER, TIMER_VECTOR.to_u32() | LVT_PERIODIC)
     true
+}
+
+/// An interrupt `cycles` of the time stamp from now, in place of this CPU's next tick. None when that tick comes sooner
+/// anyway. `tick_again` gives the tick back. Interrupts must be off.
+pub fn wake_in(cycles: u64, hz: u64) -> Option<u32> needs { hw.Hw } {
+    let steps = timer_steps(cycles, FREQUENCY.load(), hz)
+    let left = read_reg(REG_TIMER_CCR)
+    if steps >= left {
+        return .None
+    }
+    write_reg(REG_LVT_TIMER, RESCHEDULE_VECTOR.to_u32())
+    write_reg(REG_TIMER_ICR, steps)
+    .Some(left)
+}
+
+/// The tick comes when it would have come, `spent` cycles after `wake_in` found `left`.
+pub fn tick_again(left: u32, spent: u64, hz: u64) needs { hw.Hw } {
+    SINGLE.at(os.cpu_.current()).store(true)
+    write_reg(REG_LVT_TIMER, TIMER_VECTOR.to_u32())
+    write_reg(REG_TIMER_ICR, std.num.max(left.saturating_sub(timer_steps(spent, FREQUENCY.load(), hz)), 1))
+}
+
+/// Cycles of the time stamp in steps of the timer, rounded up. Longer than a second counts as a second.
+pub fn timer_steps(cycles: u64, frequency: u64, hz: u64) -> u32 {
+    let steps = std.num.min(cycles, hz) * frequency / hz + 1
+    std.num.min(steps, 0xFFFF_FFFF).to_u32()
+}
+
+test "the timer never fires before its time" {
+    // 2.8 GHz and a timer of 6.25 MHz: 448 cycles are one step.
+    assert timer_steps(0, 6_250_000, 2_800_000_000) == 1
+    assert timer_steps(447, 6_250_000, 2_800_000_000) == 1 && timer_steps(448, 6_250_000, 2_800_000_000) == 2
+    assert timer_steps(std.u64.MAX, 6_250_000, 2_800_000_000) == 6_250_001
 }
 
 pub fn verify() -> bool needs { hw.Hw } {

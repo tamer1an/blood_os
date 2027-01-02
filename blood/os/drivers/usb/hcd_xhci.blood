@@ -819,11 +819,7 @@ pub fn XhciHost.open_bulk(mut this: XhciHost, target: os.drivers.usb.device.UsbT
     }
     let slot = this.slot_id(target.address)?
     let dci = endpoint_id(endpoint)
-    let ep_type: u32 = if endpoint & 0x80 != 0 {
-        EP_TYPE_BULK_IN
-    } else {
-        EP_TYPE_BULK_OUT
-    }
+    let ep_type = bulk_type(endpoint)
     let ring = TrbRing.new()?
     let dequeue = ring.base()
     if this.configure_endpoint(target, dci, ep_type, max_packet, 0, dequeue) is .Err(error) {
@@ -854,7 +850,7 @@ pub fn XhciHost.start_stream(mut this: XhciHost, pipe: u8) -> bool needs { hw.Hw
     if this.pipes[index].interrupt.is_some() {
         return this.recover_pipe(pipe).is_ok()
     }
-    let buffers = os.drivers.usb.dma.DmaMemory.new(STREAM_PAGES)
+    let buffers = os.drivers.usb.dma.DmaMemory.for_transfers(STREAM_PAGES)
     let .Some(memory) = buffers else {
         return false
     }
@@ -982,8 +978,26 @@ pub fn XhciHost.abort_pipe(mut this: XhciHost, pipe: u8) -> Result<(), os.driver
     this.recover_pipe(pipe)
 }
 
+/// The device starts counting its packets anew after its endpoint was cleared. The controller does so only when the
+/// endpoint is taken out and put in again (xHCI 4.6.8); otherwise it throws away every second packet.
 pub fn XhciHost.reset_toggle(mut this: XhciHost, pipe: u8) needs { hw.Hw } {
-    let _ = this.recover_pipe(pipe)
+    if this.recover_pipe(pipe).is_err() {
+        return
+    }
+    let index = pipe.to_u64()
+    let (target, endpoint, max_packet, kind) = (this.pipes[index].pipe.target, this.pipes[index].pipe.endpoint, this.pipes[index].pipe.max_packet, this.pipes[index].pipe.kind)
+    if kind != os.drivers.usb.device.PipeKind.Bulk {
+        return
+    }
+    let (dequeue, cycle) = this.pipes[index].ring.next_dequeue()
+    let dci = endpoint_id(endpoint)
+    if this.put_endpoint(target, dci, bulk_type(endpoint), max_packet, 0, dequeue | rs.bool_u64(cycle), true) is .Err(error) {
+        os.utils.bootlog.log("USB: xHCI dci${dci}: packet count not reset (${error})\n")
+    }
+}
+
+priv fn bulk_type(endpoint: u8) -> u32 {
+    if endpoint & 0x80 != 0 { EP_TYPE_BULK_IN } else { EP_TYPE_BULK_OUT }
 }
 
 pub fn XhciHost.set_budget(mut this: XhciHost, budget: os.drivers.usb.Budget) {
@@ -1446,7 +1460,21 @@ pub fn XhciHost.configure_endpoint(
     ep_type: u32,
     max_packet: u16,
     interval: u8,
+    ring: u64,
+) -> Result<(), os.drivers.usb.error.UsbError> needs { hw.Hw } {
+    this.put_endpoint(target, dci, ep_type, max_packet, interval, ring | EP_DCS.to_u64(), false)
+}
+
+/// `dequeue` is where the ring goes on, with its cycle bit. `again` takes the endpoint out first.
+priv fn XhciHost.put_endpoint(
+    mut this: XhciHost,
+    target: os.drivers.usb.device.UsbTarget,
+    dci: u8,
+    ep_type: u32,
+    max_packet: u16,
+    interval: u8,
     dequeue: u64,
+    again: bool,
 ) -> Result<(), os.drivers.usb.error.UsbError> needs { hw.Hw } {
     let index = target.address.to_u64()
     let (input, context_size, slot_id, slot_ctx, entries) = {
@@ -1458,7 +1486,7 @@ pub fn XhciHost.configure_endpoint(
     }
     let entries = std.num.max(entries, dci)
     slot_ctx[0] = slot_ctx[0] & ~(SLOT_CONTEXT_ENTRIES_MASK << SLOT_CONTEXT_ENTRIES_SHIFT) | entries.to_u32() << SLOT_CONTEXT_ENTRIES_SHIFT
-    write_dword(input, 0)
+    write_dword(input, if again { 1u32 << dci.to_u32() } else { 0 })
     write_dword(input + 4, SLOT_FLAG | 1u32 << dci.to_u32())
     for word in 0..slot_ctx.len() {
         let value = slot_ctx[word]
@@ -1467,8 +1495,9 @@ pub fn XhciHost.configure_endpoint(
     let endpoint = input + (dci.to_u64() + 1) * context_size
     write_dword(endpoint, interval.to_u32() << EP_INTERVAL_SHIFT)
     write_dword(endpoint + 4, ep_type << EP_TYPE_SHIFT | 3u32 << EP_CERR_SHIFT | max_packet.to_u32() << EP_MAX_PACKET_SHIFT)
-    write_qword(endpoint + 8, dequeue | EP_DCS.to_u64())
-    write_dword(endpoint + 16, 0)
+    write_qword(endpoint + 8, dequeue)
+    // The usual length of a transfer must not be 0 (xHCI 4.14.1.1).
+    write_dword(endpoint + 16, if ep_type == EP_TYPE_BULK_IN || ep_type == EP_TYPE_BULK_OUT { 3072 } else { max_packet.to_u32() })
     let _ = this.execute_command("configure endpoint", Trb.command(TRB_CONFIGURE_ENDPOINT, slot_id, input, 0))?
     this.slots[index].entries = entries
     this.slots[index].slot_ctx = slot_ctx
@@ -1488,6 +1517,11 @@ pub fn XhciHost.control_transfer(
             os.utils.bootlog.log("USB: xHCI control transfer lost (${error}), ${setup_display(setup)}, recovering endpoint\n")
             this.recover_control_endpoint(target)?
             this.control_transfer_once(target, setup, length, direction_in)
+        }
+        // A refused request stops the controller's side too. Left like that, the next request gets no answer.
+        .Err(.Halted) => {
+            this.recover_control_endpoint(target)?
+            .Err(.Halted)
         }
         .Err(error) => .Err(error)
     }
@@ -2383,7 +2417,7 @@ pub fn init(controller: os.drivers.pci.UsbController, budget: os.drivers.usb.Bud
     let command = TrbRing.new()?
     let event = EventRing.new()?
     let data = os.drivers.usb.dma.DmaMemory.new(2)?
-    let bulk = os.drivers.usb.dma.DmaMemory.new(BULK_BUFFER_PAGES)?
+    let bulk = os.drivers.usb.dma.DmaMemory.for_transfers(BULK_BUFFER_PAGES)?
     let scratchpads: Option<Scratchpads> = if scratchpad_count == 0 {
         .None
     } else {

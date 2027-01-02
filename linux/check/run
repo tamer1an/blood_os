@@ -1,0 +1,47 @@
+#!/bin/sh
+# Starts Blood OS with Linux in QEMU, opened to the network, and looks at it with Puppeteer from a second container.
+# "run" looks at Node-RED alone, "run home" at Home Assistant with its apps, and again after a restart of Linux.
+# Needs /dev/kvm, a built kernel and built guest files.
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+out=$root/target/blood/vm/linux-web
+name=blood-os-check-$$
+test=lan
+[ "${1:-}" = home ] && test=home_lan
+rm -rf "$out"
+mkdir -p "$out"
+chmod 777 "$out"
+[ -f "$root/linux/check/sign-in.png" ] && cp "$root/linux/check/sign-in.png" "$out/reference.png"
+docker build -q -t blood-os-check -f "$root/linux/Dockerfile" --target check "$root/linux" >/dev/null
+
+BLOOD_DEV_NAME=$name "$root/blood/tools/dev" python3 blood/tools/linux_test.py target/blood $test &
+machine=$!
+trap 'docker stop -t 2 "$name" >/dev/null 2>&1 || true' EXIT
+
+# Waits for a file from the machine's side.
+when() {
+  while [ ! -s "$out/$1" ]; do
+    kill -0 "$machine" 2>/dev/null || { wait "$machine"; exit 1; }
+    sleep 1
+  done
+}
+# look RESULT COMMAND...
+look() {
+  result=$1
+  shift
+  if docker run --rm --network "container:$name" -v "$out:/out" blood-os-check node "$@"; then
+    echo ok > "$out/$result"
+  else
+    echo failed > "$out/$result"
+  fi
+}
+
+when password
+if [ $test = lan ]; then
+  look result /check/check.js http://127.0.0.1:18800 /out/password /out
+else
+  look result-first /check/home.js http://127.0.0.1:18823 http://127.0.0.1:18800 /out/password /out
+  when again
+  look result-second /check/home.js http://127.0.0.1:18823 http://127.0.0.1:18800 /out/password /out second
+fi
+wait "$machine"

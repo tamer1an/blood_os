@@ -618,6 +618,7 @@ pub fn Keyboard.apply(mut this: Keyboard, report: [u8; 8]) needs { hw.Hw } {
     if this.repeat_usage != 0 && !rs.has(current, this.repeat_usage) {
         this.repeat_usage = 0
     }
+    os.vm.input.usb(previous, this.keys, this.modifiers, current)
     this.started = true
     this.keys = current
 }

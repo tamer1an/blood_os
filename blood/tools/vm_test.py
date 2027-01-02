@@ -174,6 +174,18 @@ def test_programs():
         command(m, 'cp "two words.txt" target.txt')
         m.shot("overwrite")
         command(m, "n")
+        # Tab finishes a folder, a file in it, a file of the folder the shell stands in, and a program from anywhere.
+        command(m, "mkdir papers")
+        command(m, "write papers/letter.txt found by tab")
+        command(m, "cp pap\tle\t tabbed.txt")
+        command(m, "cd papers")
+        command(m, "cp let\t copy.txt")
+        command(m, "cat \t", 0.5)
+        m.key("ctrl", "a")
+        m.key("backspace")
+        command(m, "hel\tl\t", 1)
+        m.shot("tab")
+        command(m, "cd /")
         # Esc at the question, then yes: the copy is made and the file it replaces is not lost.
         command(m, "write esc.txt old")
         command(m, 'cp "two words.txt" esc.txt')
@@ -199,6 +211,8 @@ def test_programs():
     assert run("mtype", "-i", path, "::/USER.TXT") == "blood os file io\n"
     assert run("mtype", "-i", path, "::/two words.txt") == "kept text\n"
     assert run("mtype", "-i", path, "::/target.txt") == "other\n"
+    assert run("mtype", "-i", path, "::/tabbed.txt") == "found by tab\n"
+    assert run("mtype", "-i", path, "::/papers/copy.txt") == "found by tab\n"
     assert run("mtype", "-i", path, "::/esc.txt") == "kept text\n"
 
 
@@ -576,6 +590,90 @@ def test_theme():
         healthy(m)
 
 
+def test_rotate():
+    """The picture turned each way is the upright one of a screen of that shape, turned; it stays so after a restart."""
+    path = disk("rotate")
+    args = [*drive(path, "d0"), "-device", "nvme,serial=A,drive=d0"]
+    back = {90: Image.Transpose.ROTATE_90, 180: Image.Transpose.ROTATE_180, 270: Image.Transpose.ROTATE_270}
+    sky, moon = (35, 20, 43), (52, 31, 61)
+
+    def upright(m: Machine, name: str, degrees: int) -> Image.Image:
+        shot = Image.open(m.shot(name)).convert("RGB")
+        assert shot.size == (1280, 800), shot.size
+        picture = shot.transpose(back[degrees]) if degrees else shot
+        picture.save(OUT / "vm" / f"rotate-{name}.png")
+        # The moon stands at 80 % of the width and 32 % of the height.
+        w, h = picture.size
+        assert picture.getpixel((w * 80 // 100, h * 32 // 100)) == moon, (name, "no moon")
+        assert picture.getpixel((5, h // 4)) == sky and picture.getpixel((5, h - 5)) == (26, 13, 33), (name, "sky or hills")
+        return picture
+
+    def text_rows(picture: Image.Image) -> int:
+        """Rows at the left edge of the text that hold something light."""
+        part = picture.crop((40, 90, 200, picture.size[1] // 2)).convert("L")
+        return sum(max(part.crop((0, y, part.size[0], y + 1)).getdata()) > 150 for y in range(part.size[1]))
+
+    with Machine(OUT, "rotate", args) as m:
+        m.wait("USER: prompt")
+        time.sleep(0.5)
+        command(m, "theme toon")
+        command(m, "clear")
+        before = upright(m, "before", 0)
+        for line, degrees in [("rotate right", 90), ("rotate flip", 270), ("rotate 180", 180), ("rotate left", 90)]:
+            command(m, line, 1)
+            assert f"SCREEN: turned by {degrees} degrees" in m.text(), m.text()[-500:]
+            picture = upright(m, line.replace(" ", "-"), degrees)
+            assert picture.size == ((1280, 800) if degrees == 180 else (800, 1280)), picture.size
+            assert text_rows(picture) > 5, f"{line}: no text"
+        command(m, "rotate 45")
+        assert m.text().count("SCREEN: turned") == 4
+        healthy(m)
+        command(m, "shutdown", 0)
+        m.process.wait(20)
+    run("fsck.vfat", "-n", path)
+    assert run("mtype", "-i", path, "::/SCREEN.CFG") == "90 1280x800\n"
+    with Machine(OUT, "rotate-again", args) as m:
+        m.wait("USER: prompt")
+        time.sleep(0.5)
+        assert "turned by 90 degrees, as kept" in m.text()
+        upright(m, "kept", 90)
+        command(m, "rotate 0", 1)
+        command(m, "clear")
+        after = upright(m, "after", 0)
+        # All but the header, where the clock and the memory change.
+        box = (0, 90, 1280, 700)
+        assert before.crop(box).tobytes() == after.crop(box).tobytes(), "upright again, but not the same picture"
+        healthy(m)
+    # The same stick in a computer with another screen starts upright.
+    run("mdel", "-i", path, "::/SCREEN.CFG")
+    path.with_suffix(".cfg").write_text("90 800x1280\n")
+    run("mcopy", "-i", path, path.with_suffix(".cfg"), "::/SCREEN.CFG")
+    with Machine(OUT, "rotate-other", args) as m:
+        recovery(m)
+        assert "turned by 0 degrees, as kept" in m.text()
+        command(m, "rotate right", 1)
+        upright(m, "recovery", 90)
+        healthy(m)
+
+
+def test_rotate_panel():
+    """A panel built in sideways, 800 by 1280 like the Steam Deck's: `rotate right` makes it a usual broad screen."""
+    path = disk("panel")
+    args = [*drive(path, "d0"), "-device", "nvme,serial=A,drive=d0", "-vga", "none", "-device", "VGA,edid=on,xres=800,yres=1280"]
+    with Machine(OUT, "panel", args) as m:
+        m.wait("USER: prompt")
+        time.sleep(0.5)
+        assert "GOP: mode 800x1280" in m.text(), "the firmware did not take the size"
+        command(m, "rotate right", 1)
+        command(m, "hwtest", 1)
+        picture = Image.open(m.shot("right")).convert("RGB").transpose(Image.Transpose.ROTATE_90)
+        picture.save(m.dir / "upright.png")
+        assert picture.size == (1280, 800), picture.size
+        # The same places as in test_theme: this is the picture of any screen of that size.
+        assert [picture.getpixel(p) for p in [(5, 100), (990, 240), (1155, 300), (5, 795)]] == [(35, 20, 43), (52, 31, 61), (44, 26, 53), (26, 13, 33)]
+        healthy(m)
+
+
 def test_pictures():
     """Takes the pictures for docs/screenshots: the start, the shell and the recovery console."""
     path = disk("pictures")
@@ -705,6 +803,55 @@ def test_slow_stick():
     typed = run("mtype", "-i", image, "::/typed.txt").strip()
     assert typed == letters, typed
     assert "SAFE:" in run("mtype", "-i", image, "::/BOOT.LOG")
+
+
+def tired_stick(name: str, pauses: tuple[float, float], ids: tuple[int, int] = (0x1209, 0x0001)) -> str:
+    """Starts from a scripted stick that needs `pauses` from the kernel on, and returns the kernel's log from it."""
+    path = stick(name)
+    script = UsbPeer(OUT / "vm" / name, "disk", image=path, ids=ids)
+    args = ["-device", "qemu-xhci,id=xhci", "-device", "usb-kbd,bus=xhci.0", *script.arguments()]
+    with Machine(OUT, name, args) as m:
+        script.plug()
+        m.wait("BOOT: journal enabled", 120)
+        script.pauses = pauses
+        m.wait("USER: prompt", 90)
+        m.wait("Verdict.BootOnly", 30)
+        command(m, "hwtest", 3)
+        m.shot("hwtest")
+        healthy(m)
+        command(m, "shutdown", 0)
+        m.process.wait(60)
+    return run("mtype", "-i", f"{path}@@{ESP_START * 512}", "::/BOOT.LOG")
+
+
+def test_tired_stick():
+    """A Silicon Motion stick needs pauses while it is set up, or it stops answering. Linux knows it by its number;
+    this one failed on two real computers."""
+    log = tired_stick("tiredstick", (1.9, 0.18), (0x090C, 0x1000))
+    assert "SAFE:" in log and "pid 0x1000" in log
+
+
+def test_unknown_tired_stick():
+    """Any other stick that stops answering while it is set up gets more time at the next try."""
+    log = tired_stick("unknowntired", (0.4, 0.18))
+    assert "SAFE:" in log and "pid 0x0001" in log
+
+
+def test_dead_stick():
+    """A boot stick that never gets through its setup: the system starts without it, stays usable, and `hwtest` names
+    the stick and the step, as no file can be saved then."""
+    path = stick("deadstick")
+    script = UsbPeer(OUT / "vm" / "deadstick", "disk", image=path, ids=(0x090C, 0x1000))
+    args = ["-device", "qemu-xhci,id=xhci", "-device", "usb-kbd,bus=xhci.0", *script.arguments()]
+    with Machine(OUT, "deadstick", args) as m:
+        script.plug()
+        m.wait("BOOT: journal enabled", 120)
+        script.pauses = (99, 99)
+        m.wait("USER: prompt", 90)
+        m.wait("giving up after 5 attempt(s)", 60)
+        command(m, "hwtest", 3)
+        m.shot("hwtest")
+        healthy(m)
 
 
 def test_foreign_volumes():

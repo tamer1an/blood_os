@@ -33,6 +33,30 @@ void hw_mmio_w64(uint64_t a, uint64_t v) { *(volatile uint64_t *)a = v; }
 void hw_mem_get(uint64_t from, uint8_t *to, size_t n) { if (n) memcpy(to, (void *)from, n); }
 void hw_mem_put(uint64_t to, const uint8_t *from, size_t n) { if (n) memcpy((void *)to, from, n); }
 void hw_mem_copy(uint64_t to, uint64_t from, uint64_t n) { if (n) memmove((void *)to, (void *)from, n); }
+uint8_t hw_copy_changed(uint64_t screen, uint64_t shadow, uint64_t from, uint64_t n, uint8_t swap, uint8_t always) {
+    uint8_t any = 0;
+    for (uint64_t at = 0; at + 4 <= n; at += 64) {
+        uint64_t count = n - at < 64 ? (n - at) / 4 : 16, differ = always;
+        uint32_t now[16];
+        /* Somebody may be drawing there: each pixel is read once. */
+        for (uint64_t i = 0; i < count; i++) {
+            uint32_t v = ((const volatile uint32_t *)(from + at))[i];
+            if (swap) v = (v & 0xFF00FF00) | (v >> 16 & 0xFF) | (v & 0xFF) << 16;
+            now[i] = v;
+            differ |= v ^ ((const uint32_t *)(shadow + at))[i];
+        }
+        if (!differ) continue;
+        any = 1;
+        for (uint64_t i = 0; i < count; i++) {
+            ((uint32_t *)(shadow + at))[i] = now[i];
+            ((volatile uint32_t *)(screen + at))[i] = now[i];
+        }
+    }
+    return any;
+}
+void hw_gather32(uint64_t to, uint64_t from, uint64_t step, uint64_t n) {
+    for (uint64_t i = 0; i < n; i++) ((uint32_t *)to)[i] = *(const uint32_t *)(from + i * step);
+}
 void hw_mem_fill(uint64_t to, uint8_t v, uint64_t n) { if (n) memset((void *)to, v, n); }
 
 void hw_fill32(uint64_t to, uint32_t v, uint64_t n) { for (uint64_t i = 0; i < n; i++) ((uint32_t *)to)[i] = v; }
@@ -96,3 +120,15 @@ uint64_t hw_symbol(uint64_t w) { (void)w; return 0; }
 uint64_t hw_heap_size(void) { return 32u << 20; }
 uint64_t hw_heap_used(void) { return 1u << 20; }
 uint64_t hw_heap_peak(void) { return 2u << 20; }
+
+/* No test CPU has VT-x or AMD-V. */
+uint8_t hw_vmxon(uint64_t a) { (void)a; return 0; }
+uint8_t hw_vmclear(uint64_t a) { (void)a; return 0; }
+uint8_t hw_vmptrld(uint64_t a) { (void)a; return 0; }
+uint64_t hw_vmread(uint64_t f) { (void)f; return 0; }
+uint8_t hw_vmwrite(uint64_t f, uint64_t v) { (void)f; (void)v; return 0; }
+uint8_t hw_invept(uint64_t p) { (void)p; return 0; }
+uint8_t hw_vm_enter(uint64_t s, uint8_t r) { (void)s; (void)r; return 0; }
+void hw_svm_enter(uint64_t s, uint64_t c) { (void)s; (void)c; }
+void hw_breakpoints(uint64_t a, uint8_t l) { (void)a; (void)l; }
+void hw_nmi(void) {}

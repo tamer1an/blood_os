@@ -1,0 +1,219 @@
+/// Which of the two systems the screen, the keyboard and the mouse belong to. The guest draws into its own memory; while
+/// it is in front the console copies from there what has changed. The pixels are only copied, never understood.
+namespace os.vm.screen
+
+priv const LARGE: u64 = 2097152
+/// An empty file of this name in the main folder of the boot drive: nothing before the sign-in in the guest.
+priv const LOGIN_MARKER: str = "LOGIN.ON"
+
+/// States of the guest as its program reports them.
+pub const OFF: u64 = 0
+pub const STARTING: u64 = 1
+pub const READY: u64 = 2
+
+pub struct Picture {
+    /// The machine's own addresses of the 2 MiB blocks the picture lies in, and where in the first it begins.
+    pub blocks: Vec<u64>
+    pub offset: u64
+    pub width: u64
+    pub height: u64
+    pub stride: u64
+}
+
+pub const PICTURE: hw.Lock<Option<Picture>> = hw.Lock<Option<Picture>> { slot: 155, key: std.hot.box_key<Option<Picture>>() }
+pub const FRONT: hw.AtomicBool = hw.AtomicBool { slot: 156 }
+pub const LOCKED: hw.AtomicBool = hw.AtomicBool { slot: 157 }
+pub const STATE: hw.AtomicU64 = hw.AtomicU64 { slot: 158 }
+/// Width and height of the real screen, 32 bits each.
+pub const SIZE: hw.AtomicU64 = hw.AtomicU64 { slot: 159 }
+
+pub fn front() -> bool needs { hw.Hw } {
+    FRONT.load()
+}
+
+pub fn locked() -> bool needs { hw.Hw } {
+    LOCKED.load()
+}
+
+pub fn state() -> u64 needs { hw.Hw } {
+    STATE.load()
+}
+
+pub fn set_state(next: u64) needs { hw.Hw } {
+    STATE.store(next)
+}
+
+/// Brings one of the two to the front. While the system is locked the guest stays there.
+pub fn show(guest: bool) needs { hw.Hw } {
+    let next = guest && state() != OFF || locked()
+    if FRONT.swap(next) && !next {
+        os.vm.input.STATE.with({ mut s => s.let_go() })
+    }
+}
+
+pub fn change_sides() needs { hw.Hw } {
+    show(!front())
+}
+
+/// Blood OS opens only after a sign-in from now on.
+pub fn lock() needs { hw.Hw } {
+    LOCKED.store(true)
+    FRONT.store(true)
+}
+
+/// Somebody signed in. Opens this system if it was waiting for that, and says whether it was.
+pub fn signed_in() -> bool needs { hw.Hw } {
+    let waited = LOCKED.swap(false)
+    if waited {
+        show(false)
+    }
+    waited
+}
+
+/// The guest's memory is about to go: nobody copies from it any more.
+pub fn detach() needs { hw.Hw } {
+    PICTURE.set(.None)
+    set_state(OFF)
+    show(false)
+}
+
+/// Whether a picture of that form lies inside `bytes` of memory.
+pub fn fits(at: u64, width: u64, height: u64, stride: u64, bytes: u64) -> bool {
+    width > 0 && height > 0 && width <= 16384 && height <= 16384 && stride >= width * 4 && stride <= 65536 && stride % 4 == 0 && at % 4096 == 0
+        && at <= bytes && stride * height <= bytes - at
+}
+
+/// Where the piece of a picture that starts `done` bytes into it lies, and how many bytes follow in one piece.
+pub fn Picture.piece(this: Picture, done: u64) -> Option<(u64, u64)> {
+    let from = this.offset + done
+    let block = rs.at(this.blocks, from / LARGE)?
+    .Some((block + from % LARGE, LARGE - from % LARGE))
+}
+
+/// Brings the picture to the screen. `all_`: also what has not changed since the last time.
+pub fn paint(display: os.drivers.display.KernelDisplay, all_: bool) -> bool needs { hw.Hw } {
+    if state() != READY {
+        return false
+    }
+    PICTURE.with({ mut p =>
+        if p is .Some(picture) {
+            let swap = match display.fb.format {
+                .Bgr => false
+                .Rgb => true
+                .Masked { red, .. } => red.shift == 0
+            }
+            if all_ && (picture.width < display.fb.width || picture.height < display.fb.height) {
+                // Made for the screen before it was turned: nothing old may show beside it.
+                display.fill_rect(0, 0, display.width(), display.height(), common.palette.rgb(0, 0, 0))
+                display.flush_all()
+            }
+            // A turned picture goes to the copy in memory first, and from there the rows that changed.
+            let turned = display.turn != .Upright
+            let screen = if turned { display.target } else { display.fb.base }
+            let first: Option<u64> = .None
+            let bytes = std.num.min(picture.width, display.fb.width) * 4
+            for y in 0..std.num.min(picture.height, display.fb.height) {
+                let done: u64 = 0
+                let changed = false
+                while done < bytes {
+                    let .Some((from, room)) = picture.piece(y * picture.stride + done) else {
+                        break
+                    }
+                    let n = std.num.min(room, bytes - done)
+                    let to = y * display.fb.stride * 4 + done
+                    changed = hw.Hw.copy_changed(screen + to, display.target + to, from, n, swap, all_ || display.is_direct()) || changed
+                    done += n
+                }
+                if turned && changed && first.is_none() {
+                    first = .Some(y)
+                }
+                if !changed && first is .Some(start) {
+                    display.flush_rect(0, start.to_i32(), display.width(), (y - start).to_i32())
+                    first = .None
+                }
+            }
+            if first is .Some(start) {
+                display.flush_rect(0, start.to_i32(), display.width(), display.height())
+            }
+            true
+        } else {
+            false
+        }
+    })
+}
+
+/// What stands on the screen until the guest has something to show.
+pub fn paint_waiting(display: os.drivers.display.KernelDisplay) needs { hw.Hw } {
+    display.fill_background()
+    let (w, h) = (display.width(), display.height())
+    let first = if state() == OFF && locked() { common.i18n.Msg.LinuxGone } else { common.i18n.Msg.LinuxStarting }
+    let second = if locked() { common.i18n.Msg.LinuxLockHint } else { common.i18n.Msg.LinuxKeyHint }
+    for (message, face, y, color) in [(first, os.font.Face.Title, h * 45 / 100, os.terminal.theme.text()), (second, os.font.Face.Large, h * 54 / 100, os.terminal.theme.note())] {
+        let text = os.utils.i18n.tr(message)
+        let _ = os.font.draw(display, face, (w - os.font.width(face, text)) / 2, y, text, color)
+    }
+    display.flush_all()
+}
+
+/// Called once at the start: locks the system when its owner chose that.
+pub fn lock_if_chosen(vfs: os.fs.vfs.VfsManager) -> bool needs { hw.Hw } {
+    if !vfs.boot_marker(LOGIN_MARKER) {
+        return false
+    }
+    let support = os.vm.vcpu.support()
+    os.utils.bootlog.log("VM: sign-in wanted, virtual CPU ${support}\n")
+    // Nobody could ever sign in on this machine.
+    if support != os.vm.vmx.READY {
+        return false
+    }
+    lock()
+    true
+}
+
+pub fn login_chosen() -> bool needs { hw.Hw } {
+    os.fs.vfs.shared().map_or(false, { move v => v.boot_marker(LOGIN_MARKER) })
+}
+
+pub fn choose_login(on: bool) -> Result<(), os.fs.error.FsError> needs { hw.Hw } {
+    os.fs.vfs.shared().ok_or(os.fs.error.FsError.NoBootVolume)?.set_boot_marker(LOGIN_MARKER, on)
+}
+
+test "a picture has to lie inside the guest's memory" {
+    let memory: u64 = 256u64 << 20
+    assert fits(memory - 1280 * 800 * 4, 1280, 800, 5120, memory)
+    assert !fits(memory - 1280 * 800 * 4 + 4096, 1280, 800, 5120, memory)
+    assert !fits(std.u64.MAX & ~4095, 1280, 800, 5120, memory) && !fits(0, 1280, 800, 5119, memory)
+    assert !fits(0, 0, 800, 5120, memory) && !fits(0, std.u64.MAX, 1, 5120, memory) && !fits(512, 1280, 800, 5120, memory)
+}
+
+test "pieces end at the borders of the blocks" {
+    let p = Picture { blocks: [0x1000_0000u64, 0x3000_0000], offset: 4096, width: 1, height: 1, stride: 4 }
+    assert p.piece(0) == .Some((0x1000_1000u64, LARGE - 4096))
+    assert p.piece(LARGE - 4096) == .Some((0x3000_0000u64, LARGE))
+    assert p.piece(2 * LARGE).is_none()
+}
+
+test "the lock holds until somebody signs in" {
+    provide { hw.Hw } {
+        os.vm.input.STATE.set(os.vm.input.State.new())
+        PICTURE.set(.None)
+        set_state(OFF)
+        LOCKED.store(false)
+        FRONT.store(false)
+        show(true)
+        assert !front()
+        lock()
+        change_sides()
+        assert front() && locked()
+        detach()
+        assert front() && locked()
+        set_state(READY)
+        assert signed_in()
+        assert !front() && !locked()
+        show(true)
+        assert !signed_in()
+        assert front()
+        detach()
+        assert !front()
+    }
+}

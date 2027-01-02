@@ -27,6 +27,8 @@ pub enum Kind {
     File
     Stream
     Dir
+    /// Keeps its place, see `os.fs.fixed`.
+    Disk
 }
 
 /// `offset` counts bytes in a file and entries in a directory. `readers` holds at most the one
@@ -37,6 +39,7 @@ pub struct Entry {
     pub target: os.fs.context.FileTarget
     pub readers: Vec<os.fs.vfs.OpenFile>
     pub streams: Vec<os.fs.vfs.OpenStream>
+    pub disks: Vec<os.fs.fixed.FixedFile>
     pub listing: Vec<os.fs.entry.FsEntry>
     pub data: Vec<u8>
     pub offset: u64
@@ -44,7 +47,7 @@ pub struct Entry {
 }
 
 priv fn Entry.new(kind: Kind, access: Access, move target: os.fs.context.FileTarget, dirty: bool) -> Entry {
-    Entry { kind, access, target, readers: Vec.new(), streams: Vec.new(), listing: Vec.new(), data: Vec.new(), offset: 0, dirty }
+    Entry { kind, access, target, readers: Vec.new(), streams: Vec.new(), disks: Vec.new(), listing: Vec.new(), data: Vec.new(), offset: 0, dirty }
 }
 
 priv fn no_target() -> os.fs.context.FileTarget {
@@ -56,6 +59,13 @@ priv fn Entry.finish(move this: Entry) -> Result<(), u64> needs { hw.Hw } {
     match this.kind {
         .File if this.dirty && this.access.writable() => vfs()?.write_target(this.target, this.data).map_err({ move e => fs_errno(e) })
         .Stream => this.streams[0].finish().map_err({ move e => fs_errno(e) })
+        .Disk => {
+            os.fs.fixed.let_go(this.target)
+            if this.disks[0].writable {
+                this.disks[0].drive.sync()
+            }
+            .Ok(())
+        }
         _ => .Ok(())
     }
 }
@@ -112,6 +122,9 @@ pub fn FileTable.flush(mut this: FileTable) needs { hw.Hw } {
 pub const TABLE: hw.Locks<FileTable> = hw.Locks<FileTable> { slot: 475, len: 32, key: std.hot.box_key<FileTable>() }
 
 pub const FS: hw.Locks<os.fs.context.FsContext> = hw.Locks<os.fs.context.FsContext> { slot: 507, len: 32, key: std.hot.box_key<os.fs.context.FsContext>() }
+
+/// The folder of the program that asks for a line, for the Tab key: while it waits, it runs on no CPU.
+pub const PROMPT: hw.Lock<os.fs.context.FsContext> = hw.Lock<os.fs.context.FsContext> { slot: 166, key: std.hot.box_key<os.fs.context.FsContext>() }
 
 /// The folder of the running program. One that was started before any drive was found has none, and gets the
 /// system's as soon as there is one.
@@ -315,7 +328,7 @@ priv fn read_in(mut t: FileTable, fd: u64, mut out: [u8]) -> Result<u64, u64> ne
         return .Err(os.user.abi.EBADF)
     }
     match t.entries[i].kind {
-        .Stream => return .Err(os.user.abi.EINVAL)
+        .Stream | .Disk => return .Err(os.user.abi.EINVAL)
         .Dir => return .Err(os.user.abi.EISDIR)
         _ => {}
     }
@@ -366,6 +379,9 @@ priv fn write_in(mut t: FileTable, fd: u64, data: [u8]) -> Result<u64, u64> need
     if !t.entries[i].access.writable() {
         return .Err(os.user.abi.EBADF)
     }
+    if t.entries[i].kind == .Disk {
+        return .Err(os.user.abi.EINVAL)
+    }
     if t.entries[i].kind == .Stream {
         return t.entries[i].streams[0].write(data).map_err({ move e => fs_errno(e) })
     }
@@ -385,6 +401,34 @@ priv fn write_in(mut t: FileTable, fd: u64, data: [u8]) -> Result<u64, u64> need
     t.entries[i].offset = end
     t.entries[i].dirty = true
     .Ok(data.len())
+}
+
+/// Opens an image for the virtual machine: from the volume this system started from, whatever drive the shell is on. Only
+/// when that volume was not found, as with a stick the kernel has no driver for, from the shell's drive.
+pub fn open_disk(path: str, writable: bool) -> Result<u64, u64> needs { hw.Hw } {
+    let files = vfs()?
+    let place = files.boot_context() ?? context()
+    let (target, disk) = files.open_fixed_in(place, path, writable).map_err({ move e => fs_errno(e) })?
+    let entry = Entry.new(.Disk, if writable { .ReadWrite } else { .Read }, target.clone(), false)
+    entry.disks.push(disk)
+    let table = TABLE.at(os.cpu_.current())
+    let (lease, t) = table.lock()
+    let fd = t.insert(entry)
+    table.unlock(lease, t)
+    if fd.is_err() {
+        os.fs.fixed.let_go(target)
+    }
+    fd
+}
+
+/// Runs `f` with an image opened by `open_disk`.
+pub fn with_disk(fd: u64, f: (os.fs.fixed.FixedFile) -> Result<(), os.fs.error.FsError>) -> Result<(), u64> needs { hw.Hw } {
+    with_table({ mut t =>
+        match t.at(fd) {
+            .Ok(i) if t.entries[i].kind == .Disk => f(t.entries[i].disks[0]).map_err({ move e => fs_errno(e) })
+            _ => .Err(os.user.abi.EBADF)
+        }
+    })
 }
 
 pub fn reserve(fd: u64, size: u64) -> Result<(), u64> needs { hw.Hw } {
